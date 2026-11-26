@@ -382,7 +382,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		role: i % 2 ? "assistant" : "user",
 		content: `对话内容第${i}句`,
 	}))
-	await mem.summarizeIfNeeded(messages, async () => "这是一份总结\n===MEM===\n{\"items\":[]}")
+	await mem.summarizeIfNeeded(messages, async () => "[1] 话题：对话内容\n===MEM===\n{\"items\":[]}")
 	await mem.flushMemoryPersist()
 	const first = JSON.parse(files.get("memory.json"))
 	check("M3: 无 ts 时退回下标区间指纹 (sum-0-25)", first.summaries[0]?.id === "sum-0-25",
@@ -562,15 +562,40 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	check("A3: unpin 后 pinned 标签已摘掉", !(after?.tags ?? []).includes("pinned"))
 	check("A3: unpin 后 explicit 标签保留", (after?.tags ?? []).includes("explicit"))
 
-	// 对照: 一条普通(非 explicit)记忆 unpin 后应恢复类型默认衰减 —— 不能一刀切全永久
+	// 对照: 普通记忆原本永久，取消固定也不能凭类型推测成有限期限。
 	resetDisk()
 	seedDisk([mkMem("a3b", "喜欢下雨天", {type: "preference", tags: [], decayDays: null})])
 	mem.reloadMemory()
 	mem.pinMemory("a3b", true)
 	mem.pinMemory("a3b", false)
 	const plain = mem.listAll().memories[0]
-	check("A3 对照: 普通记忆 unpin 后恢复类型默认衰减 (90)",
-		plain?.decayDays === 90, `got=${JSON.stringify(plain?.decayDays)}`)
+	check("A3 对照: 普通记忆 unpin 后保留原永久策略",
+		plain?.decayDays === null, `got=${JSON.stringify(plain?.decayDays)}`)
+
+	// 自定义有限期限跨重启恢复，重复固定不应覆盖保存的原值。
+	resetDisk()
+	seedDisk([mkMem("a3finite", "喜欢靛蓝色", {tags: [], decayDays: 17})])
+	mem.reloadMemory()
+	mem.pinMemory("a3finite", true)
+	mem.pinMemory("a3finite", true)
+	await mem.flushMemoryPersist()
+	mem.__resetMemorySessionForTest()
+	mem.reloadMemory()
+	mem.pinMemory("a3finite", false)
+	await mem.flushMemoryPersist()
+	mem.__resetMemorySessionForTest()
+	mem.reloadMemory()
+	check("A3 有限期限: 重启后取消固定恢复原来的17天", mem.listAll().memories[0]?.decayDays === 17)
+	check("A3 有限期限: 取消固定清除原值快照", mem.listAll().memories[0]?.retentionBeforePin === undefined)
+
+	resetDisk()
+	seedDisk([mkMem("a3legacy", "喜欢薄荷绿", {tags: ["pinned"], decayDays: null})])
+	mem.reloadMemory()
+	mem.pinMemory("a3legacy", false)
+	await mem.flushMemoryPersist()
+	mem.__resetMemorySessionForTest()
+	mem.reloadMemory()
+	check("A3 旧固定记录: 原策略未知时保留当前永久策略", mem.listAll().memories[0]?.decayDays === null)
 
 	// 对照: core 类 (「记住：X」) unpin 后仍永久
 	resetDisk()
@@ -1238,7 +1263,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	for (let round = 0; round < 120; round += 1) {
 		messages.push({role: "user", content: `u${round}`, ts: clock++})
 		messages.push({role: "assistant", content: `a${round}`, ts: clock++})
-		const summarized = await mem.summarizeIfNeeded(messages, async () => "【摘要】压缩片段。\n===MEM===\n{\"items\":[]}")
+		const summarized = await mem.summarizeIfNeeded(messages, async prompt => `[1] 话题：${prompt.match(/: ([ua]\d+)$/m)[1]}\n===MEM===\n{"items":[]}`)
 		await mem.flushMemoryPersist()
 		// 仅在摘要成功后裁剪 —— 与 App.vue `if (summarized && cfg.trimHistory && ...)` 一致;
 		// P5 起裁剪量由 safeTrimDrop 给出 (只裁"已进过摘要的前缀"), 并登记被裁条数
@@ -1359,7 +1384,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	clearTestDisk()
 	const conv = Array.from({length: 50}, (_, i) => ({
 		role: i % 2 ? "assistant" : "user",
-		content: `数数 ${i}`,
+		content: i % 2 ? `数数 ${i}` : `BB 本次新写的摘要。数数 ${i}`,
 		ts: 1_700_000_000_000 + i,
 	}))
 	// 磁盘上先放一条覆盖 [0,24] 的摘要 (即本次将要生成的那一段)
@@ -1374,7 +1399,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	mem.reloadMemory()
 	mem.__setSummaryCursorForTest(0)
 	// 这里**不** flush: 避免 adoptFromDisk 把游标改写掉
-	const did = await mem.summarizeIfNeeded(conv, async () => "BB 本次新写的摘要\n===MEM===\n{\"items\":[]}")
+	const did = await mem.summarizeIfNeeded(conv, async () => "[1] 话题：BB\n===MEM===\n{\"items\":[]}")
 	check("T24: 写入侧总结确实发生", did === true)
 	const nowIds = mem.listAll().summaries
 	check("T24: 写入侧同段摘要被替换而非并存 (只留 1 条)",
@@ -1481,14 +1506,14 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		p.includes("记忆库管理员") ? JSON.stringify({memory: []}) : JSON.stringify({facts: []}))
 	check("T26-B: 重复发言不弹'记住了'", rDup.tips.length === 0, `tips=${JSON.stringify(rDup.tips)}`)
 
-	/* C. 近重复 (换说法) 走 AI 判重: UPDATE 吸收, 不并存两条 */
+	/* C. NONE 的事实关联不是语义证明；无法确认的换说法保留原条，避免吞掉新信息。 */
 	clearTestDisk()
 	seedDisk([mkMem("t26c", "我在准备考研考试", {type: "project", importance: 0.8})])
 	mem.reloadMemory()
-	const cRes = await mem.applyLlmMemoryDecision([fact26("我准备考研")], async () =>
-		JSON.stringify({memory: [{id: "t26c", text: "我在准备考研考试", event: "UPDATE"}]}))
-	check("T26-C: 近重复被判重并吸收 (added=0)", cRes.added === 0 && cRes.usedLlm === true, JSON.stringify(cRes))
-	check("T26-C: 库里仍只有 1 条 (换说法不再并存)", mem.listAll().memories.length === 1,
+	const cRes = await mem.applyLlmMemoryDecision([{...fact26("我准备考研"), id: "c-fact"}], async () =>
+		JSON.stringify({memory: [{id: "t26c", text: "我在准备考研考试", event: "NONE", factIds: ["c-fact"]}]}))
+	check("T26-C: 无确定等价证据的 NONE 保留新事实 (added=1)", cRes.added === 1 && cRes.usedLlm === true, JSON.stringify(cRes))
+	check("T26-C: 新旧说法均保留供用户核对", mem.listAll().memories.length === 2,
 		JSON.stringify(mem.listAll().memories.map(m => m.content)))
 
 	/* D. 反向守卫: 相似度高但**内容更短**的 UPDATE 不改写旧条 (避免信息退化) */
@@ -1502,22 +1527,21 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		dList.length === 1 && dList[0].content === "我的名字叫小明，是个前端工程师",
 		JSON.stringify(dList.map(m => m.content)))
 
-	/* E. 决策 NONE (库里已有同一件事) 也必须吸收, 否则又并存两条;
-	 *    **只吸收被点名的那个事实**, 同批里真正的新事实照常入库 */
+	/* E. NONE 指向的换说法无法确认时保留；同批独立新事实也必须入库。 */
 	clearTestDisk()
 	seedDisk([mkMem("t26e", "我在准备考研考试", {type: "project", importance: 0.8})])
 	mem.reloadMemory()
 	const eRes = await mem.applyLlmMemoryDecision(
-		[fact26("我准备考研", "project"), fact26("我周末想去打羽毛球", "event")],
-		async () => JSON.stringify({memory: [{id: "t26e", event: "NONE"}]}),
+		[{...fact26("我准备考研", "project"), id: "e-fact"}, fact26("我周末想去打羽毛球", "event")],
+		async () => JSON.stringify({memory: [{id: "t26e", event: "NONE", factIds: ["e-fact"]}]}),
 	)
 	const eList = mem.listAll().memories
-	check("T26-E: 决策 NONE 时近重复事实被吸收 (added=1, 只加了真正的新事实)",
-		eRes.added === 1, JSON.stringify(eRes))
-	check("T26-E: 库内 = 旧条 + 新事实 (没有变成 3 条)",
-		eList.length === 2, JSON.stringify(eList.map(m => m.content)))
-	check("T26-E: 近重复说法没有并存",
-		!eList.some(m => m.content === "我准备考研"), JSON.stringify(eList.map(m => m.content)))
+	check("T26-E: NONE 不能未经确认吞掉事实 (added=2)",
+		eRes.added === 2, JSON.stringify(eRes))
+	check("T26-E: 库内保留旧条与两个新事实",
+		eList.length === 3, JSON.stringify(eList.map(m => m.content)))
+	check("T26-E: 换说法仍保留，避免误判重丢数据",
+		eList.some(m => m.content === "我准备考研"), JSON.stringify(eList.map(m => m.content)))
 }
 
 /* ============ T27 句尾语气词导致的"同一件事两条" (2026-09-26 用户实测反馈) ============
@@ -1622,7 +1646,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	check("T28: 删目标时确实调了 LLM (1 次)", calls === 1, `calls=${calls}`)
 	await mem.flushMemoryPersist()
 	check("T28: 落盘后也不在 (不会复活)",
-		!(JSON.parse(files.get("memory.json")).memories ?? []).some(m => m.id === "g1"),
+		(JSON.parse(files.get("memory.json")).memories ?? []).some(m => m.id === "g1" && m.invalidAt && m.goalOutcome === "completed"),
 		JSON.stringify((JSON.parse(files.get("memory.json")).memories ?? []).map(m => m.id)))
 
 	/* ② 只是提到进度 → 不删 */
@@ -1802,8 +1826,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		JSON.stringify(mem.listAll(true).memories.map(m => [m.id, !!m.invalidAt])))
 	// 60 条 > RAW_WINDOW(20) + SUMMARIZE_THRESHOLD(25), 否则摘要根本不会触发
 	const msgCount = 60
-	const history = Array.from({length: msgCount}, (_, i) => ({role: i % 2 ? "assistant" : "user", content: `第${i}句闲聊`, ts: Date.now() + i}))
-	const reflow = await mem.summarizeIfNeeded(history, async () => "这段时间聊了些家常。\n**记忆要点**：我叫小明\n", false)
+	const history = Array.from({length: msgCount}, (_, i) => ({role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句闲聊` : "我叫小明。这段时间聊了些家常。记住：我周末要去看电影。", ts: Date.now() + i}))
+	const reflow = await mem.summarizeIfNeeded(history, async () => "[1] 话题：看电影\n**记忆要点**：我叫小明\n", false)
 	check("T29-C: 摘要生成成功 (前置)", reflow === true)
 	await mem.flushMemoryPersist()
 	const cActive = mem.listAll().memories
@@ -1818,7 +1842,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	seedDisk([mkMem("nm3", "我叫小明", {type: "fact", importance: 0.9, tags: ["identity"], decayDays: null})])
 	mem.reloadMemory()
 	mem.invalidateMemory("nm3")
-	await mem.summarizeIfNeeded(history, async () => "这段时间聊了些家常。\n**记忆要点**：记住：我周末要去看电影\n", false)
+	await mem.summarizeIfNeeded(history, async () => "[1] 话题：看电影\n**记忆要点**：记住：我周末要去看电影\n", false)
 	await mem.flushMemoryPersist()
 	check("T29-C: 反例 — 与作废条无关的要点照常回流",
 		mem.listAll().memories.some(m => m.content.includes("看电影")),
@@ -2276,11 +2300,12 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 /* ============ T31-② 摘要通道产出记忆块 (P2: 双写, 主生产通道) ============ */
 {
 	/** 造 n 条带 ts 的历史 (需 ≥ RAW_WINDOW(20)+SUMMARIZE_THRESHOLD(25) = 45 条才触发总结) */
-	const mkMsgs = (n, baseTs = 1_800_000_000_000) => Array.from({length: n}, (_, i) => ({
-		role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: baseTs + i * 1000,
+	// Model output is anchored to actual user messages; structural tests must not invent facts.
+	const mkMsgs = (n, baseTs = 1_800_000_000_000, evidence = "这是摘要正文。") => Array.from({length: n}, (_, i) => ({
+		role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : evidence, ts: baseTs + i * 1000,
 	}))
 	/** 模拟模型的"摘要 + ===MEM=== + JSON"两段式输出 */
-	const memOut = (obj) => `这是摘要正文。\n===MEM===\n${JSON.stringify(obj)}`
+	const memOut = (obj, source = 1) => `[${source}] 话题：这是摘要正文\n===MEM===\n${JSON.stringify(obj)}`
 
 	/* A. 主通道: 哨兵 + JSON → 条目入库 + 建块 */
 	resetDisk()
@@ -2289,7 +2314,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		{content: "我不喜欢下雨天", type: "preference", importance: 0.6},
 		{content: "记住我的生日是 3 月 2 号", type: "core", importance: 0.95},
 	]})
-	const didA = await mem.summarizeIfNeeded(mkMsgs(45), callA)
+	const didA = await mem.summarizeIfNeeded(mkMsgs(45, undefined, "这是摘要正文。我叫小明。我不喜欢下雨天。记住我的生日是 3 月 2 号。"), callA)
 	await mem.flushMemoryPersist()
 	const stA = JSON.parse(files.get("memory.json"))
 	check("T31-②A1: 摘要通道产出条目 (3 条入库)",
@@ -2317,8 +2342,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	const callB = async () => memOut({topic: "又说了一遍", items: [
 		{content: "我叫小明", type: "fact", importance: 0.9},
 		{content: "我最近在准备考研", type: "project", importance: 0.7},
-	]})
-	const didB = await mem.summarizeIfNeeded(mkMsgs(70, 1_800_100_000_000), callB)
+	]}, 2)
+	const didB = await mem.summarizeIfNeeded(mkMsgs(70, 1_800_100_000_000, "这是摘要正文。我叫小明。我最近在准备考研。"), callB)
 	await mem.flushMemoryPersist()
 	const stB = JSON.parse(files.get("memory.json"))
 	check("T31-②B1: 跨块重复条目不再入库 (总量 3 → 4, 不是 5)",
@@ -2338,7 +2363,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		{content: "我想买冰激凌", type: "project", importance: 0.6},
 		{content: "我不买冰激凌了", type: "preference", importance: 0.6},
 	]})
-	await mem.summarizeIfNeeded(mkMsgs(45), callC)
+	await mem.summarizeIfNeeded(mkMsgs(45, undefined, "这是摘要正文。我想买冰激凌。我不买冰激凌了。"), callC)
 	await mem.flushMemoryPersist()
 	const activeC = mem.listAll().memories.map(m => m.content)
 	const invalidC = mem.listInvalidMemories().map(m => m.content)
@@ -2353,11 +2378,11 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	/* D. 跨块改口: 后一块推翻前一块 → 旧条作废且可还原 */
 	resetDisk()
 	const callD1 = async () => memOut({topic: "想养猫", items: [{content: "我想养猫", type: "project", importance: 0.6}]})
-	await mem.summarizeIfNeeded(mkMsgs(45), callD1)
+	await mem.summarizeIfNeeded(mkMsgs(45, undefined, "这是摘要正文。我想养猫。"), callD1)
 	await mem.flushMemoryPersist()
 	const oldIdD = mem.listAll().memories.find(m => m.content === "我想养猫").id
-	const callD2 = async () => memOut({topic: "不养了", items: [{content: "我不想养猫了", type: "preference", importance: 0.6}]})
-	await mem.summarizeIfNeeded(mkMsgs(70, 1_800_200_000_000), callD2)
+	const callD2 = async () => memOut({topic: "不养了", items: [{content: "我不想养猫了", type: "preference", importance: 0.6}]}, 2)
+	await mem.summarizeIfNeeded(mkMsgs(70, 1_800_200_000_000, "这是摘要正文。我不想养猫了。"), callD2)
 	await mem.flushMemoryPersist()
 	check("T31-②D1: 跨块改口把旧条作废 (生效列表只剩新说法)",
 		mem.listAll().memories.length === 1 && mem.listAll().memories[0].content === "我不想养猫了",
@@ -2369,8 +2394,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 	/* E. 降级三态: ① 没哨兵 ② 哨兵后 JSON 坏 ③ 哨兵后没有条目 */
 	resetDisk()
-	const callE1 = async () => "只有一段老式摘要, 没有哨兵。"
-	await mem.summarizeIfNeeded(mkMsgs(45), callE1)
+	const callE1 = async () => "[1] 话题：没有哨兵"
+	await mem.summarizeIfNeeded(mkMsgs(45, undefined, "只有一段老式摘要, 没有哨兵。"), callE1)
 	await mem.flushMemoryPersist()
 	const stE1 = JSON.parse(files.get("memory.json"))
 	check("T31-②E1: 没有哨兵 → 整段当摘要, 不建块 (不写半块)",
@@ -2379,8 +2404,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		`blocks=${(stE1.blocks ?? []).length} mem=${stE1.memories.length}`)
 
 	resetDisk()
-	const callE2 = async () => "摘要还在。\n===MEM===\n{\"topic\":\"坏 JSON\", items: [oops"
-	await mem.summarizeIfNeeded(mkMsgs(45), callE2)
+	const callE2 = async () => "[1] 话题：摘要还在\n===MEM===\n{\"topic\":\"坏 JSON\", items: [oops"
+	await mem.summarizeIfNeeded(mkMsgs(45, undefined, "摘要还在。"), callE2)
 	await mem.flushMemoryPersist()
 	const stE2 = JSON.parse(files.get("memory.json"))
 	check("T31-②E2: JSON 坏 → 摘要照留, 不建块, 不抛错",
@@ -2400,8 +2425,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 	/* F. 降级通道仍可用: 老式「记忆要点」文本 → 规则提取回流 (兼容旧格式) */
 	resetDisk()
-	const callF = async () => "老式摘要正文。\n记忆要点：\n- 我叫小明\n- 我喜欢钢琴"
-	await mem.summarizeIfNeeded(mkMsgs(45), callF)
+	const callF = async () => "[1] 话题：钢琴\n记忆要点：\n- 我叫小明\n- 我喜欢钢琴"
+	await mem.summarizeIfNeeded(mkMsgs(45, undefined, "老式摘要正文。我叫小明。我喜欢钢琴。"), callF)
 	await mem.flushMemoryPersist()
 	const stF = JSON.parse(files.get("memory.json"))
 	check("T31-②F1: 「记忆要点」文本通道仍能把条目回流进库 (降级路径未丢)",
@@ -2416,7 +2441,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	seedDisk([mkMem("inv1", "我叫小明", {type: "fact", invalidAt: Date.now(), updatedAt: Date.now()})])
 	mem.reloadMemory()
 	const callG = async () => memOut({topic: "旧对话", items: [{content: "我叫小明", type: "fact", importance: 0.9}]})
-	await mem.summarizeIfNeeded(mkMsgs(45), callG)
+	await mem.summarizeIfNeeded(mkMsgs(45, undefined, "这是摘要正文。我叫小明。"), callG)
 	await mem.flushMemoryPersist()
 	check("T31-②G1: 已作废的旧说法不从块通道回流成活记忆",
 		mem.listAll().memories.length === 0 && mem.listInvalidMemories().length === 1,
@@ -2451,9 +2476,9 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	/* C. 端到端: 关掉 AI 整理时, 条目仍由**免费的关键词规则**提取入库 (老契约不变) */
 	resetDisk()
 	const msgsC = Array.from({length: 45}, (_, i) => ({
-		role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: 1_800_300_000_000 + i * 1000,
+		role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : "摘要正文。我叫小明。我喜欢钢琴。我喜欢数数。", ts: 1_800_300_000_000 + i * 1000,
 	}))
-	const didC = await mem.summarizeIfNeeded(msgsC, async () => "摘要正文。\n记忆要点：\n- 我叫小明\n- 我喜欢钢琴", false)
+	const didC = await mem.summarizeIfNeeded(msgsC, async () => "[1] 话题：钢琴\n记忆要点：\n- 我叫小明\n- 我喜欢钢琴", false)
 	await mem.flushMemoryPersist()
 	const stC = JSON.parse(files.get("memory.json"))
 	check("T31-③C1: 关掉 AI 整理 → 条目仍由关键词规则提取入库 (不再逐句跑)",
@@ -2468,7 +2493,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	let calls = 0
 	const counting = async () => {
 		calls += 1
-		return `摘要正文。\n===MEM===\n${JSON.stringify({topic: "数次数", items: [{content: "我喜欢数数", type: "preference", importance: 0.5}]})}`
+		return `[1] 话题：数数\n===MEM===\n${JSON.stringify({topic: "数次数", items: [{content: "我喜欢数数", type: "preference", importance: 0.5}]})}`
 	}
 	await mem.summarizeIfNeeded(msgsC, counting)
 	await mem.flushMemoryPersist()
@@ -2482,10 +2507,10 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 /* ============ T31-④ 「立即整理」(force) + 待整理进度 (P4) ============ */
 {
 	const mkMsgsN = (n, baseTs = 1_800_400_000_000) => Array.from({length: n}, (_, i) => ({
-		role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: baseTs + i * 1000,
+		role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : "摘要正文。我喜欢随手整理。", ts: baseTs + i * 1000,
 	}))
 	const outN = (topic, content) =>
-		`摘要正文。\n===MEM===\n${JSON.stringify({topic, items: [{content, type: "preference", importance: 0.5}]})}`
+		`[1] 话题：随手整理\n===MEM===\n${JSON.stringify({topic, items: [{content, type: "preference", importance: 0.5}]})}`
 
 	/* A. 25 条消息 = 5 条待整理 (不足阈值 25) → 自动整理不动手, 「立即整理」动手 */
 	resetDisk()
@@ -2538,7 +2563,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		}
 		const call = async (prompt) => {
 			const tss = [...prompt.matchAll(/第(\d+)句/g)].map(m => Number(m[1]))
-			return `摘要正文。\n===MEM===\n${JSON.stringify({topic: "段",
+			return `[1] 话题：第${tss[0]}句\n===MEM===\n${JSON.stringify({topic: "段",
 				items: [{content: `覆盖 ${Math.min(...tss)}-${Math.max(...tss)}`, type: "fact", importance: 0.5}]})}`
 		}
 		for (let r = 0; r < rounds; r += 1) {
@@ -2583,7 +2608,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	check("T31-⑤B1: 从没摘要过 → 安全裁剪量为 0 (不许删没进记忆的消息)",
 		mem.safeTrimDrop(60) === 0, String(mem.safeTrimDrop(60)))
 	await mem.summarizeIfNeeded(Array.from({length: 45}, (_, i) => ({role: "user", content: `第${i}句`, ts: 1_900_000_000_000 + i})),
-		async () => "摘要。\n===MEM===\n{\"items\":[]}")
+		async () => "[1] 话题：第0句\n===MEM===\n{\"items\":[]}")
 	check("T31-⑤B2: 摘要过 25 条 → 最多裁那 25 条 (不碰近端窗口)",
 		mem.safeTrimDrop(45) === 25 && mem.safeTrimDrop(30) === 10 && mem.safeTrimDrop(20) === 0,
 		`45→${mem.safeTrimDrop(45)} 30→${mem.safeTrimDrop(30)} 20→${mem.safeTrimDrop(20)}`)
@@ -2631,10 +2656,10 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 /* ============ T31-⑥ 记忆去重: 提示词硬约束 + 喂「已经记住的内容」(2026-09-28) ============ */
 {
-	const mkMsgsK = (n, baseTs = 1_800_500_000_000) => Array.from({length: n}, (_, i) => ({
-		role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: baseTs + i * 1000,
+	const mkMsgsK = (n, baseTs = 1_800_500_000_000, evidence = "摘要正文。") => Array.from({length: n}, (_, i) => ({
+		role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : evidence, ts: baseTs + i * 1000,
 	}))
-	const outK = (items) => `摘要正文。\n===MEM===\n${JSON.stringify({topic: "去重", items})}`
+	const outK = (items, source = 1) => `[${source}] 话题：摘要正文\n===MEM===\n${JSON.stringify({topic: "去重", items})}`
 
 	/* A. 提示词契约 (②): 硬约束 + 用户实机那对反例 */
 	const pA = core.buildSummaryPrompt([{role: "user", content: "你好"}], true)
@@ -2689,7 +2714,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 	/* E. 行为不回退: 段内改口 / 跨块改口 仍然正确 (喂清单不能把改口判据搞坏) */
 	resetDisk()
-	await mem.summarizeIfNeeded(mkMsgsK(45), async () => outK([
+	await mem.summarizeIfNeeded(mkMsgsK(45, undefined, "摘要正文。我想买冰激凌。我不买冰激凌了。"), async () => outK([
 		{content: "我想买冰激凌", type: "project", importance: 0.6},
 		{content: "我不买冰激凌了", type: "preference", importance: 0.6},
 	]))
@@ -2697,12 +2722,12 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		mem.listAll().memories.length === 1 && mem.listAll().memories[0].content === "我不买冰激凌了",
 		JSON.stringify(mem.listAll().memories.map(m => m.content)))
 	resetDisk()
-	await mem.summarizeIfNeeded(mkMsgsK(45), async () => outK([{content: "我想养猫", type: "project", importance: 0.6}]))
+	await mem.summarizeIfNeeded(mkMsgsK(45, undefined, "摘要正文。我想养猫。"), async () => outK([{content: "我想养猫", type: "project", importance: 0.6}]))
 	const oldIdK = mem.listAll().memories[0].id
 	let secondPrompt = ""
-	await mem.summarizeIfNeeded(mkMsgsK(70, 1_800_600_000_000), async (prompt) => {
+	await mem.summarizeIfNeeded(mkMsgsK(70, 1_800_600_000_000, "摘要正文。我不想养猫了。"), async (prompt) => {
 		secondPrompt = prompt
-		return outK([{content: "我不想养猫了", type: "preference", importance: 0.6}])
+		return outK([{content: "我不想养猫了", type: "preference", importance: 0.6}], 2)
 	})
 	check("T31-⑥E2: 第二次总结的提示词带上了上一次记住的内容",
 		secondPrompt.includes("- 我想养猫"), secondPrompt.slice(0, 100))
@@ -2815,17 +2840,29 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	mem.reloadMemory()
 	check("T32-G3: 重启后回收站里也没有了", !mem.listDeletedMemories().some(m => m.id === "del1"))
 
-	/* H. 回收站上限 20: 删 25 条只留最近 20 */
+	/* H. 普通删除不截断回收站: 删25条，重启后仍全部可还原。 */
 	resetDisk()
 	seedDisk(Array.from({length: 25}, (_, i) => mkMem(`bin${i}`, `第${i}条要被删的记忆`)))
 	mem.reloadMemory()
 	for (let i = 0; i < 25; i += 1) mem.deleteMemory(`bin${i}`)
 	await mem.flushMemoryPersist()
 	const binH = mem.listDeletedMemories()
-	check("T32-H1: 回收站最多留 20 条", binH.length === 20, `n=${binH.length}`)
-	check("T32-H2: 留的是最近删的 (最早删的 bin0..bin4 被挤出)",
-		binH.some(m => m.id === "bin24") && !binH.some(m => m.id === "bin0"),
-		JSON.stringify(binH.map(m => m.id).slice(0, 3)))
+	check("T32-H1: 回收站完整保留25条", binH.length === 25, `n=${binH.length}`)
+	check("T32-H2: 最早与最近删除的记忆都保留",
+		binH.some(m => m.id === "bin24") && binH.some(m => m.id === "bin0"))
+	mem.__resetMemorySessionForTest()
+	mem.reloadMemory()
+	check("T32-H3: 冷重载后25条仍在回收站", mem.listDeletedMemories().length === 25)
+	for (let i = 0; i < 25; i += 1) {
+		check(`T32-H4-${i}: 每条均可还原`, mem.restoreDeletedMemory(`bin${i}`))
+	}
+	await mem.flushMemoryPersist()
+	mem.__resetMemorySessionForTest()
+	mem.reloadMemory()
+	check("T32-H5: 还原后冷重载保留全部内容且回收站为空",
+		mem.listAll().memories.length === 25 && mem.listDeletedMemories().length === 0 &&
+		Array.from({length: 25}, (_, i) => i).every(i =>
+			mem.listAll().memories.some(m => m.id === `bin${i}` && m.content === `第${i}条要被删的记忆`)))
 
 	/* I. 双实例落盘合并: 收起标记不被"还没收起"的副本赢回去; 回收站并集 */
 	const mI = core.mergeStores(
@@ -2847,6 +2884,35 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	)
 	check("T32-I3: 回收站**不按墓碑过滤** (否则删了就没法还原)",
 		(mI3.deletedBin ?? []).some(m => m.id === "x"), JSON.stringify((mI3.deletedBin ?? []).map(m => m.id)))
+
+	// 两个窗口各删除一批组合状态记录，合并、文件重载及还原都不丢原状态。
+	const combined = Array.from({length: 26}, (_, i) => mkMem(`combined${i}`, `组合状态资料${i}`, {
+		tags: ["pinned"], decayDays: null, retentionBeforePin: i % 2 ? 17 : null,
+		fadedAt: 100, fadedReason: "manual", invalidAt: 200, deletedAt: 300 + i,
+	}))
+	const emptyStore = {schemaVersion: 2, memories: [], summaries: [], blocks: [], summarizedMsgCount: 0}
+	const combinedStore = core.mergeStores(
+		{...emptyStore, deletedBin: combined.slice(0, 13)},
+		{...emptyStore, deletedBin: combined.slice(13)},
+	)
+	check("T32-I4: 两窗口回收站合并不按20条截断", combinedStore.deletedBin.length === 26)
+	resetDisk()
+	files.set("memory.json", JSON.stringify(combinedStore))
+	mem.reloadMemory()
+	check("T32-I5: 序列化文件载入保留全部组合状态", mem.listDeletedMemories().length === 26 &&
+		mem.listDeletedMemories().every(m => m.fadedAt === 100 && m.invalidAt === 200 && m.tags.includes("pinned")))
+	for (const m of combined) mem.restoreDeletedMemory(m.id)
+	await mem.flushMemoryPersist()
+	mem.__resetMemorySessionForTest()
+	mem.reloadMemory()
+	const restoredCombined = JSON.parse(files.get("memory.json")).memories
+	check("T32-I6: 还原只解除删除，固定/作废/收起/原保留策略不丢",
+		restoredCombined.length === 26 && combined.every(original => {
+			const m = restoredCombined.find(x => x.id === original.id)
+			return m?.content === original.content && m.fadedAt === 100 && m.fadedReason === "manual" &&
+				m.invalidAt === 200 && m.tags.includes("pinned") && m.decayDays === null &&
+				m.retentionBeforePin === original.retentionBeforePin && m.deletedAt === undefined
+		}))
 
 	/* J. 作废与收起互不干扰: 作废条不会因"再次提到"复活 */
 	resetDisk()
@@ -2900,8 +2966,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 /* ============ T33 写入门槛 (S2, 2026-09-28): 只留值得长期记住的 ============ */
 {
-	const mkMsgs33 = (n, baseTs = 1_800_700_000_000) => Array.from({length: n}, (_, i) => ({
-		role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: baseTs + i * 1000,
+	const mkMsgs33 = (n, baseTs = 1_800_700_000_000, evidence = "摘要正文。") => Array.from({length: n}, (_, i) => ({
+		role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : evidence, ts: baseTs + i * 1000,
 	}))
 	/* A. 判据本体 (确定性兜底) */
 	check("T33-A1: event 低重要度 (0.4) 不值得记", core.isWorthRemembering({type: "event", importance: 0.4}) === false)
@@ -2937,8 +3003,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 	/* C. 端到端: 混着垃圾的一批 → 只有值得的进库 */
 	resetDisk()
-	const out33 = (items) => `摘要正文。\n===MEM===\n${JSON.stringify({topic: "混批", items})}`
-	await mem.summarizeIfNeeded(mkMsgs33(45), async () => out33([
+	const out33 = (items) => `[1] 话题：摘要正文\n===MEM===\n${JSON.stringify({topic: "混批", items})}`
+	await mem.summarizeIfNeeded(mkMsgs33(45, undefined, "摘要正文。我有点困，准备去睡觉。今天下雨了。我叫小桧。我最近在准备考研。"), async () => out33([
 		{content: "我有点困，准备去睡觉", type: "event", importance: 0.3},      // 垃圾 → 挡下
 		{content: "今天下雨了", type: "event", importance: 0.4},                // 垃圾 → 挡下
 		{content: "我叫小桧", type: "fact", importance: 0.9},                   // 值得 → 进库
@@ -2958,7 +3024,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 	/* D. 全是被挡下的垃圾 → 不建块、不写条目, 但摘要还在 */
 	resetDisk()
-	await mem.summarizeIfNeeded(mkMsgs33(45), async () => out33([
+	await mem.summarizeIfNeeded(mkMsgs33(45, undefined, "摘要正文。我有点困，准备去睡觉。我还没吃饭。"), async () => out33([
 		{content: "我有点困，准备去睡觉", type: "event", importance: 0.2},
 		{content: "我还没吃饭", type: "event", importance: 0.1},
 	]))
@@ -2972,7 +3038,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 	/* E. 门槛不误伤: 明确要求记住的低重要度条目照样进 (走 core) */
 	resetDisk()
-	await mem.summarizeIfNeeded(mkMsgs33(45), async () => out33([
+	await mem.summarizeIfNeeded(mkMsgs33(45, undefined, "摘要正文。记住：我不吃香菜。"), async () => out33([
 		{content: "记住：我不吃香菜", type: "core", importance: 0.9},
 	]))
 	await mem.flushMemoryPersist()
@@ -3118,14 +3184,14 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		/* 「清除示例」必须**连反例一起清** —— 用提示词实证, 不只看字段 */
 		seedEx({builtAt: 1, basedOn: 2, pos: ["我喜欢第0种点心"], neg: ["我有点困，准备去睡觉"]})
 		let promptBefore = ""
-		await mem.summarizeIfNeeded(mkMsgs34(45), async (p) => { promptBefore = p; return "摘要。\n===MEM===\n{\"items\":[]}" })
+		await mem.summarizeIfNeeded(mkMsgs34(45), async (p) => { promptBefore = p; return "[1] 话题：第0句\n===MEM===\n{\"items\":[]}" })
 		check("T34-M5: 清除前提示词里 该记/不该记 都在",
 			promptBefore.includes("该记：") && promptBefore.includes("不该记："),
 			JSON.stringify({n: promptBefore.length}))
 		mem.clearMemoryExamples()
 		await mem.flushMemoryPersist()
 		let promptAfter = ""
-		await mem.summarizeIfNeeded(msgs34b(70), async (p) => { promptAfter = p; return "摘要。\n===MEM===\n{\"items\":[]}" })
+		await mem.summarizeIfNeeded(msgs34b(70), async (p) => { promptAfter = p; return "[1] 话题：第25句\n===MEM===\n{\"items\":[]}" })
 		check("T34-M6: 「清除示例」连反例一起清 (提示词里 该记/不该记 都不再出现)",
 			promptAfter.length > 100 && !promptAfter.includes("该记：") && !promptAfter.includes("不该记："),
 			JSON.stringify({captured: promptAfter.length, hasPos: promptAfter.includes("该记："), hasNeg: promptAfter.includes("不该记：")}))
@@ -3266,9 +3332,9 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	mem.setDiagEnabled(true)
 	mem.clearDiag()
 	const msgs37 = (n, base = 1_810_000_000_000) => Array.from({length: n}, (_, i) => ({
-		role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: base + i * 1000,
+		role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : "主人聊了准备考试的事。我在准备考试。我有点困，准备去睡觉。", ts: base + i * 1000,
 	}))
-	const llm37 = async () => "主人聊了准备考试的事。\n===MEM===\n" + JSON.stringify({
+	const llm37 = async () => "[1] 话题：准备考试\n===MEM===\n" + JSON.stringify({
 		topic: "备考",
 		items: [
 			{content: "我在准备考试", type: "project", importance: 0.8},       // 该记
@@ -3472,8 +3538,8 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	check("T39-A1f: parseBlockOutput 解出 kw", JSON.stringify(seeded.items[0]?.kw) === JSON.stringify(["考研", "那场考试"]),
 		JSON.stringify(seeded.items[0]?.kw))
 	mem.reloadMemory()
-	const msgs39 = Array.from({length: 45}, (_, i) => ({role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: 1_810_000_000_000 + i * 1000}))
-	const did39 = await mem.summarizeIfNeeded(msgs39, async () => "主人聊了备考。\n===MEM===\n" + JSON.stringify({
+	const msgs39 = Array.from({length: 45}, (_, i) => ({role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : "主人聊了备考。我在准备考研。", ts: 1_810_000_000_000 + i * 1000}))
+	const did39 = await mem.summarizeIfNeeded(msgs39, async () => "[1] 话题：备考\n===MEM===\n" + JSON.stringify({
 		topic: "备考", items: [{content: "我在准备考研", type: "project", importance: 0.8, kw: ["考研", "那场考试"]}],
 	}), true, false)
 	await mem.flushMemoryPersist()   // 落盘是防抖的, 读磁盘前必须刷一次
@@ -3667,7 +3733,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 			mem.diagEnabled() === false && h.injects === 0 && h.lastInject === null && h.active === 2)
 
 		// 整理成功后: 上次成功整理时间来自**持久化**的摘要, 且登记了成败
-		const didH = await mem.summarizeIfNeeded(msgs39, async () => "主人聊了备考。\n===MEM===\n{\"items\":[]}", true, false)
+		const didH = await mem.summarizeIfNeeded(msgs39, async () => "[1] 话题：备考\n===MEM===\n{\"items\":[]}", true, false)
 		const h2 = mem.memoryHealth()
 		check("T39-A3m: 整理成功后 lastSummaryAt 来自摘要 (重启后仍在的持久来源)",
 			didH === true && typeof h2.lastSummaryAt === "number" && h2.lastSummaryAt > 0 && h2.summaries === 1,

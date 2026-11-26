@@ -41,7 +41,7 @@ const store = (memories = [], extra = {}) => ({schemaVersion: 2, memories, summa
 const seed = data => files.set("memory.json", JSON.stringify(data))
 const disk = () => JSON.parse(files.get("memory.json"))
 const messages = text => Array.from({length: 45}, (_, i) => ({role: i % 2 ? "assistant" : "user", content: i === 0 ? text : `闲聊${i}`, ts: 1000 + i}))
-const valid = (summary = "普通聊天。", items = []) => `${summary}\n===MEM===\n${JSON.stringify({topic: "聊天", items})}`
+const valid = (summary, items = []) => `[1] ${summary}\n===MEM===\n${JSON.stringify({topic: "聊天", items})}`
 let passed = 0, failed = 0
 const test = async (name, fn) => {
 	files.clear(); failFile = ""; interfere = null
@@ -123,7 +123,7 @@ await test("他人、假设、老家、职业、不同兴趣不会被单值规�
 await test("默认整理纠正姓名并停用含旧值的摘要，历史查询明确标记旧说法", async () => {
 	seed(store([item("old", "我叫小明", {sourceTs: 500})], {summaries: [core.makeSummary("用户名叫小明。", 1, "s-old")]}))
 	const m = await module("memory")
-	assert.equal(await m.summarizeIfNeeded(messages("我叫小红"), async () => valid("用户更换了称呼。", [{content: "我叫小红", type: "fact", importance: 0.9}])), true)
+	assert.equal(await m.summarizeIfNeeded(messages("我叫小红"), async () => valid("用户叫小红。", [{content: "我叫小红", type: "fact", importance: 0.9}])), true)
 	assert.equal(m.listInvalidMemories()[0].id, "old")
 	assert.equal(m.summaryBlock().includes("小明"), false)
 	assert.equal(m.recallForQuery("以前的名字叫什么").includes("仅供历史回顾"), true)
@@ -158,7 +158,7 @@ await test("自动收起的新证据仍送给整理模型，手动收起的叙�
 await test("自动收起只因之后的新证据恢复", async () => {
 	seed(store([item("cat", "喜欢猫", {fadedAt: 5000, fadedReason: "expired", type: "preference"})]))
 	const m = await module("memory")
-	await m.summarizeIfNeeded(messages("我喜欢猫"), async () => valid("闲聊。", [{content: "喜欢猫", type: "preference", importance: 0.8}]))
+	await m.summarizeIfNeeded(messages("我喜欢猫"), async () => valid("用户喜欢猫。", [{content: "喜欢猫", type: "preference", importance: 0.8}]))
 	assert.equal(m.listAll().memories.length, 0)
 	m.addMemoriesFromText("我喜欢猫")
 	assert.equal(m.listAll().memories[0].id, "cat")
@@ -244,7 +244,7 @@ await test("清库代次胜过旧窗口和清库前的异步整理", async () =>
 	let resolve
 	const waiting = a.summarizeIfNeeded(messages("旧信息"), () => new Promise(r => { resolve = r }))
 	a.clearMemory(); await a.flushMemoryPersist()
-	resolve(valid("旧信息。", [{content: "旧信息", type: "fact", importance: 0.9}]))
+	resolve(valid("话题：旧信息", [{content: "旧信息", type: "fact", importance: 0.9}]))
 	assert.equal(await waiting, false)
 	b.mergeLlmMemories([item("stale", "陈旧窗口写入")]); await b.flushMemoryPersist()
 	assert.equal(disk().memories.length, 0)
@@ -290,12 +290,12 @@ await test("提取失败保留原文游标，自动重试有上限，手动成�
 	seed(store())
 	const m = await module("memory"), msgs = messages("我叫小红")
 	let calls = 0
-	const bad = async () => { calls++; return '摘要已生成。\n===MEM===\n{"items":' }
+	const bad = async () => { calls++; return '[1] 用户叫小红。\n===MEM===\n{"items":' }
 	for (let i = 0; i < 4; i++) assert.equal(await m.summarizeIfNeeded(msgs, bad), false)
 	assert.equal(calls, 3)
 	assert.equal(m.safeTrimDrop(msgs.length), 0)
 	assert.match(m.memoryHealth().lastOrganize.note, /部分完成/)
-	assert.equal(await m.summarizeIfNeeded(msgs, async () => valid(), true, true), true)
+	assert.equal(await m.summarizeIfNeeded(msgs, async () => valid("用户叫小红。"), true, true), true)
 	assert.equal(m.safeTrimDrop(msgs.length), 25)
 	await m.flushMemoryPersist()
 })
@@ -319,11 +319,12 @@ await test("空输出与调用失败也限制自动重试；原文和游标不�
 await test("长消息末尾进入提示词；单条分段有界，不丢尾段", async () => {
 	seed(store())
 	const m = await module("memory"), seen = []
-	const msgs = messages("闲聊".repeat(5100) + "我叫小红")
-	assert.equal(await m.summarizeIfNeeded(msgs, async p => { seen.push(p); return valid() }), true)
+	const msgs = messages("种花".repeat(5100) + "。我叫小红。")
+	assert.equal(await m.summarizeIfNeeded(msgs, async p => { seen.push(p); return valid(p.includes("我叫小红") ? "用户叫小红。" : "话题：种花") }), true)
 	assert.equal(seen.length, 2)
 	assert.ok(seen[1].includes("我叫小红"))
 	assert.ok(seen.every(p => p.length < 12000))
+	assert.equal(m.listAll().summaries[0].content, "聊到种花。\n用户叫小红。")
 	await m.flushMemoryPersist()
 })
 await test("同步远端游标后仍保留手动整理和规则模式参数", async () => {
@@ -333,7 +334,7 @@ await test("同步远端游标后仍保留手动整理和规则模式参数", as
 	seed(store([], {summarizedMsgCount: 10}))
 	let calls = 0
 	const ok = await m.summarizeIfNeeded(messages("普通对话"), async prompt => {
-		calls++; assert.equal(prompt.includes("===MEM==="), false); return "普通聊天摘要。"
+		calls++; assert.equal(prompt.includes("===MEM==="), false); return "[1] 话题：闲聊10"
 	}, false, true)
 	assert.equal(ok, true); assert.equal(calls, 1)
 	await m.flushMemoryPersist()

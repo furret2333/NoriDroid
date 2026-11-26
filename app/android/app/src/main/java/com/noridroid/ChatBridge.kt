@@ -58,6 +58,17 @@ class ChatBridge(private val appContext: Context) {
 
     private val cr get() = appContext.contentResolver
 
+    /** Every WebView publishes through the same process-wide file lock and public replicas. */
+    private val memoryCoordinator by lazy {
+        MemoryStoreCoordinator(
+            read = { name ->
+                val state = readFileStateUnlocked(name)
+                state.optString("status") to state.optString("content")
+            },
+            write = { name, content -> writeFileUnlocked(name, content, durable = true) },
+        )
+    }
+
     fun attach(v: WebView) { webView = v; PomodoroEngine.ensure(appContext); PomodoroEngine.attach(v) }
 
     // ---- 番茄钟 (计时本体在 PomodoroEngine; 同步返回状态 JSON) ----
@@ -487,11 +498,48 @@ class ChatBridge(private val appContext: Context) {
     }
 
     @android.webkit.JavascriptInterface
-    fun readFile(name: String): String = synchronized(FILE_LOCK) { readFileUnlocked(name) }
+    fun readFile(name: String): String = synchronized(FILE_LOCK) {
+        if (safeName(name) == MemoryStoreCoordinator.PRIMARY) memoryCoordinator.readState().optString("content")
+        else readFileUnlocked(name)
+    }
 
     /** 记忆主库必须区分“确实不存在”和“暂时读不到”，否则空缓存会覆盖旧资料。 */
     @android.webkit.JavascriptInterface
-    fun readFileState(name: String): String = synchronized(FILE_LOCK) { readFileStateUnlocked(name).toString() }
+    fun readFileState(name: String): String = synchronized(FILE_LOCK) {
+        if (safeName(name) == MemoryStoreCoordinator.PRIMARY) memoryCoordinator.readState().toString()
+        else readFileStateUnlocked(name).toString()
+    }
+
+    @android.webkit.JavascriptInterface
+    fun readMemoryStore(): String = synchronized(FILE_LOCK) { memoryCoordinator.readState().toString() }
+
+    @android.webkit.JavascriptInterface
+    fun memoryDispatchToken(): String = synchronized(FILE_LOCK) { memoryCoordinator.dispatchToken() }
+
+    private fun profileInChatEnabled(): Boolean = runCatching {
+        JSONObject(readFileUnlocked(SETTINGS_FILE)).opt("memoryProfileInChat") == true
+    }.getOrDefault(false)
+
+    @android.webkit.JavascriptInterface
+    fun memoryProfileDispatchToken(): String = synchronized(FILE_LOCK) {
+        if (!profileInChatEnabled()) ""
+        else memoryCoordinator.dispatchToken().takeIf { it.isNotEmpty() }?.let { "profile:$it" }.orEmpty()
+    }
+
+    private fun requireCurrentMemorySnapshot(expected: String?) {
+        if (expected == null) return
+        synchronized(FILE_LOCK) {
+            val profile = expected.startsWith("profile:")
+            if (profile && !profileInChatEnabled()) throw java.io.IOException("聊天画像已关闭，请重试")
+            if (memoryCoordinator.canDispatch(expected.removePrefix("profile:"))) return
+            throw java.io.IOException("记忆在等待发送时发生变化，请重试")
+        }
+    }
+
+    @android.webkit.JavascriptInterface
+    fun commitMemoryStore(expected: String, content: String): String = synchronized(FILE_LOCK) {
+        memoryCoordinator.commit(expected, content)
+    }
 
     private fun readFileStateUnlocked(name: String): JSONObject {
         val n = safeName(name)
@@ -565,18 +613,22 @@ class ChatBridge(private val appContext: Context) {
     }
 
     @android.webkit.JavascriptInterface
-    fun writeFile(name: String, content: String): String = synchronized(FILE_LOCK) { writeFileUnlocked(name, content) }
+    fun writeFile(name: String, content: String): String = synchronized(FILE_LOCK) {
+        if (MemoryStoreCoordinator.manages(safeName(name))) "err:casRequired"
+        else writeFileUnlocked(name, content)
+    }
 
     /** 两个 WebView 共享同一锁；校验和替换必须处在同一临界区。 */
     @android.webkit.JavascriptInterface
     fun writeFileIfUnchanged(name: String, expected: String, content: String): String = synchronized(FILE_LOCK) {
+        if (name == MemoryStoreCoordinator.PRIMARY) return@synchronized memoryCoordinator.commit(expected, content)
         ConditionalFileWrite.run(name, expected, content, read = {
             val state = readFileStateUnlocked(name)
             state.optString("status") to state.optString("content")
-        }, write = { writeFileUnlocked(name, it) })
+        }, write = { writeFileUnlocked(name, it, durable = true) })
     }
 
-    private fun writeFileUnlocked(name: String, content: String): String {
+    private fun writeFileUnlocked(name: String, content: String, durable: Boolean = false): String {
         val n = safeName(name)
         return runCatching {
             val storedContent = if (n == SETTINGS_FILE) secureSettingsForWrite(content) else content
@@ -590,7 +642,7 @@ class ChatBridge(private val appContext: Context) {
                 //    也会在删不掉时 insert 出 `xxx (1).json` 这种应用永远读不到的垃圾副本。
                 val existing = findOwnFileUri(n)
                 if (existing != null) {
-                    cr.openOutputStream(existing, "wt")?.use { it.write(bytes) } ?: return "err:stream"
+                    writeMediaStoreBytes(existing, bytes, durable)
                     return "ok"
                 }
                 // 2) MediaStore 里没有, 但**磁盘上有** (卸载重装 / 别的包名写过 / 行被系统清掉):
@@ -601,7 +653,7 @@ class ChatBridge(private val appContext: Context) {
                     val prior = runCatching { onDisk.readText() }.getOrDefault("")
                     val adopted = importIntoMediaStore(n, prior, onDisk.lastModified())
                     if (adopted != null) {
-                        cr.openOutputStream(adopted, "wt")?.use { it.write(bytes) } ?: return "err:stream"
+                        writeMediaStoreBytes(adopted, bytes, durable)
                         return "ok"
                     }
                 }
@@ -625,7 +677,7 @@ class ChatBridge(private val appContext: Context) {
                     val renamed = runCatching { cr.update(uri, fix, null, null) > 0 }.getOrDefault(false)
                     if (!renamed) return "err:nameTaken:$actual"
                 }
-                cr.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: return "err:stream"
+                writeMediaStoreBytes(uri, bytes, durable)
                 "ok"
             } else {
                 if (!isStorageReady()) return "err:perm"
@@ -633,6 +685,17 @@ class ChatBridge(private val appContext: Context) {
                 writeFileDirect(n, storedContent)
             }
         }.getOrElse { "err:${it.message}" }
+    }
+
+    private fun writeMediaStoreBytes(uri: Uri, bytes: ByteArray, durable: Boolean) {
+        if (durable) {
+            val descriptor = cr.openFileDescriptor(uri, "rwt") ?: error("无法打开记忆文件")
+            android.os.ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { stream ->
+                stream.write(bytes)
+                stream.flush()
+                descriptor.fileDescriptor.sync()
+            }
+        } else cr.openOutputStream(uri, "wt")?.use { it.write(bytes) } ?: error("无法打开文件")
     }
 
     @android.webkit.JavascriptInterface
@@ -722,12 +785,21 @@ class ChatBridge(private val appContext: Context) {
 
     @android.webkit.JavascriptInterface
     fun chatRequest(requestId: String, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String) {
+        enqueueChatRequest(requestId, baseUrl, apiKey, model, messagesJson, thinkingMode, null)
+    }
+
+    @android.webkit.JavascriptInterface
+    fun chatRequestWithMemory(requestId: String, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String) {
+        enqueueChatRequest(requestId, baseUrl, apiKey, model, messagesJson, thinkingMode, expected)
+    }
+
+    private fun enqueueChatRequest(requestId: String, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?) {
         val pending = PendingChat()
         pendingChats[requestId] = pending
         ioExecutor.execute {
             try {
                 if (pending.cancelled) return@execute
-                val result = chatSync(baseUrl, apiKey, model, messagesJson, thinkingMode, pending)
+                val result = chatSync(baseUrl, apiKey, model, messagesJson, thinkingMode, pending, expected)
                 if (!pending.cancelled) postToJs("__noriChatRes", JSONObject(result).put("requestId", requestId).toString())
             } finally {
                 pending.connection.getAndSet(null)?.disconnect()
@@ -753,11 +825,20 @@ class ChatBridge(private val appContext: Context) {
 
     @android.webkit.JavascriptInterface
     fun chatStream(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String) {
+        enqueueChatStream(baseUrl, apiKey, model, messagesJson, thinkingMode, null)
+    }
+
+    @android.webkit.JavascriptInterface
+    fun chatStreamWithMemory(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String) {
+        enqueueChatStream(baseUrl, apiKey, model, messagesJson, thinkingMode, expected)
+    }
+
+    private fun enqueueChatStream(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?) {
         val token = chatToken.incrementAndGet()
         latestStartedToken.set(token)
         chatConnection.getAndSet(null)?.disconnect()
         ioExecutor.execute {
-            chatStreamSync(token, baseUrl, apiKey, model, messagesJson, thinkingMode)
+            chatStreamSync(token, baseUrl, apiKey, model, messagesJson, thinkingMode, expected)
         }
     }
 
@@ -806,7 +887,7 @@ class ChatBridge(private val appContext: Context) {
         }
     }
 
-    private fun chatStreamSync(token: Long, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String) {
+    private fun chatStreamSync(token: Long, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?) {
         var conn: HttpURLConnection? = null
         var reader: BufferedReader? = null
         try {
@@ -818,14 +899,20 @@ class ChatBridge(private val appContext: Context) {
             // DeepSeek 思考模式: 前端已按"端点含 deepseek"算好三态 (见 web 侧 resolveThinking)。
             // 「关」也要显式传 disabled —— DeepSeek 的默认是**打开**的, 不传等于不生效。
             putThinking(req, thinkingMode)
-            val active = open(base + "/chat/completions", "POST", apiKey, "application/json", req.toString())
+            val active = open(base + "/chat/completions", "POST", apiKey, "application/json", req.toString(), onConnection = { connection ->
+                conn = connection
+                requireCurrentMemorySnapshot(expected)
+                if (token != chatToken.get()) throw java.io.IOException("已停止")
+                chatConnection.set(connection)
+                if (token != chatToken.get()) throw java.io.IOException("已停止")
+            })
             conn = active
             if (token != chatToken.get()) {
                 active.disconnect()
                 return
             }
-            chatConnection.set(active)
             val code = active.responseCode
+            if (expected != null) postChat("__noriChatDispatched", "", token)
             if (code !in 200..299) {
                 val msg = runCatching { active.errorStream?.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrElse { "" }
                 postChat("__noriChatError", JSONObject().put("message", "HTTP $code ${msg.orEmpty().take(300)}").toString(), token)
@@ -1614,7 +1701,7 @@ class ChatBridge(private val appContext: Context) {
         }
     }
 
-    private fun chatSync(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, pending: PendingChat? = null): String {
+    private fun chatSync(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, pending: PendingChat? = null, expected: String? = null): String {
         return runCatching {
             val base = normalizeBase(baseUrl)
             val req = JSONObject()
@@ -1624,6 +1711,7 @@ class ChatBridge(private val appContext: Context) {
             putThinking(req, thinkingMode)
             val conn = open(base + "/chat/completions", "POST", apiKey, "application/json", req.toString(), onConnection = { connection ->
                 pending?.connection?.set(connection)
+                requireCurrentMemorySnapshot(expected)
                 if (pending?.cancelled == true) {
                     connection.disconnect()
                     throw java.io.IOException("已停止")

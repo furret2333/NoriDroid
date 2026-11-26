@@ -1,4 +1,4 @@
-// ../src/services/sfx.ts
+// src/services/sfx.ts
 var volume = 0.5;
 var SFX_TOTAL = 5;
 var getSfxVolume = () => volume;
@@ -20,7 +20,7 @@ if (typeof window !== "undefined") {
   window.__noriSfxDownloadRes = onDownloadResult;
 }
 
-// ../src/services/live2d/petAudio.ts
+// src/services/live2d/petAudio.ts
 var PET_AUDIO_LEVEL = 0.35;
 var PET_AUDIO_VX_FULL = 1;
 var PET_TOUCH_PROFILE = { level: 0.35, brightness: 0.15 };

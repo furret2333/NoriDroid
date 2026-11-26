@@ -4,7 +4,7 @@
  * 可拖动、双指缩放; 尺寸/位置自动记忆.
  * 表演: 聊天气泡传来的 【表情:xxx】【动作:xxx】 标记驱动 Nori 表情/动作 (与主 App 同规则);
  *       无互动一段时间后自动播中性待机动作.
- * 模型区域: 上报模型身体矩形给原生 → 只在模型身上点按才弹聊天气泡 (透明区不误触).
+ * 模型区域: 上报身体矩形给原生，轻点身体时用本地动作和问候气泡回应。
  */
 import {onBeforeUnmount, onMounted, ref} from "vue"
 import {createLive2D, normalizeFps, normalizeRenderScale} from "../services/live2d"

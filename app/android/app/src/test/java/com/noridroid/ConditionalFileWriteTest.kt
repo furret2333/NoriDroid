@@ -8,7 +8,7 @@ class ConditionalFileWriteTest {
     @Test fun diaryPrimaryBackupAndSourceCanBeCreatedAndReplacedOnDisk() {
         val dir = Files.createTempDirectory("nori-file-contract").toFile()
         try {
-            for (name in listOf("memory.json", "nori-diary.json", "nori-diary.json.bak", "nori-diary-src.json")) {
+            for (name in listOf("memory.json", "chat.json", "nori-diary.json", "nori-diary.json.bak", "nori-diary-src.json")) {
                 val file = java.io.File(dir, name)
                 fun save(expected: String, content: String) = ConditionalFileWrite.run(name, expected, content,
                     read = { if (file.exists()) "ok" to file.readText() else "missing" to "" },

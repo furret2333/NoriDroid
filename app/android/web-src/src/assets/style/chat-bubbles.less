@@ -1,0 +1,88 @@
+.bubble-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; animation: msg-land 0.26s ease-out both; }
+@keyframes msg-land {
+	0% { opacity: 0; transform: translateY(10px) scale(0.97); }
+	100% { opacity: 1; transform: none; }
+}
+.bubble-wrap.user { align-items: flex-end; }
+.bubble-wrap.assistant { align-items: flex-start; }
+.bubble {
+	min-width: 0;
+	max-width: var(--bubble-w, 82%);
+	padding: 9px 12px;
+	border-radius: var(--ui-radius-card);
+	font-size: 1em;
+	white-space: pre-wrap;
+	/* 中文按字自然换行 (与微信等一致): 之前的 keep-all 会让无标点长句整段不可断,
+	   到气泡边缘被迫在任意位置硬切 —— 这正是"长句中间被强制换行"的根源;
+	   line-break: strict 保留标点禁则 (。！？等不出现在行首), 英文长单词由
+	   overflow-wrap 只在整行放不下时才拆 */
+	word-break: normal;
+	line-break: strict;
+	overflow-wrap: break-word;
+	color: var(--fg);
+}
+.bubble-wrap.user .bubble {
+	/* 扁平着色 (配合面板级毛玻璃): 气泡不再各自开 backdrop-filter */
+	background: linear-gradient(135deg, rgba(56, 189, 248, 0.55) 0%, rgba(99, 102, 241, 0.55) 100%);
+	border: 1px solid var(--line);
+	color: #fff;
+	text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+	border-bottom-right-radius: 4px;
+}
+.bubble-wrap.assistant .bubble {
+	/* 面板透明后, Nori 的气泡自己承担"可读又可透"的平衡:
+	   底色由 0.62 降到 0.34 (纯填充, 不产生合成层, 不采样背景 → 零 backdrop-filter 成本),
+	   并补一层文字投影 —— 半透明底压到模型亮部时, 光靠底色对比不够. */
+	background: rgba(30, 41, 59, 0.34);
+	border: 1px solid var(--line-strong);
+	color: #e8eef7;
+	text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+	border-bottom-left-radius: 4px;
+}
+
+.chat-input {
+	display: flex; gap: 8px;
+	padding: 10px 12px 4px;
+	border-top: 1px solid var(--line-soft);
+}
+
+.chat-input input {
+	flex: 1;
+	min-width: 0;
+	background: rgba(30, 41, 59, 0.9);
+	border: 1px solid var(--line-strong);
+	border-radius: var(--ui-radius-ctl);
+	padding: 10px 12px;
+	color: var(--fg);
+	font-size: 14px;
+	outline: none;
+}
+.chat-input .send {
+	flex-shrink: 0;
+	padding: 0 16px;
+	border-radius: var(--ui-radius-ctl);
+	background: linear-gradient(135deg, var(--accent-strong) 0%, #6366f1 100%);
+	color: #fff;
+	font-size: 14px;
+	font-weight: 600;
+	&:disabled { opacity: 0.4; }
+}
+
+.sea-dots {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	span {
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--accent);
+		animation: sea-dot 1.2s ease-in-out infinite;
+		&:nth-child(2) { animation-delay: 0.15s; }
+		&:nth-child(3) { animation-delay: 0.3s; }
+	}
+}
+@keyframes sea-dot {
+	0%, 60%, 100% { opacity: 0.25; transform: translateY(0); }
+	30% { opacity: 1; transform: translateY(-3px); }
+}

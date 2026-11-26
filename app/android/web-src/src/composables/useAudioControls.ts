@@ -8,6 +8,7 @@ import {setAmbientEnabled} from "../services/ambient"
 import type {AppSettings} from "./useAppSettings"
 
 interface AudioControlsOptions {
+	radioActive?: () => boolean
 	cfg: AppSettings
 	persistSettings: () => string
 	notify: (message: string, ms?: number) => void
@@ -16,7 +17,7 @@ interface AudioControlsOptions {
 }
 
 /** UI audio controls; App explicitly preserves native, TTS and foreground ordering. */
-export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, cancelPomoSulk}: AudioControlsOptions) => {
+export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, radioActive = () => false, cancelPomoSulk}: AudioControlsOptions) => {
 	const bgmNowName = ref("")
 	const bgmState = ref<BgmState>("missing")
 	const bgmPct = ref(0)
@@ -159,14 +160,14 @@ export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, 
 	/** ambient 总闸: 设置开关 × 安静模式 × 番茄钟专注 (唯一入口, 任何重评估都走这里) */
 	const ambientAllowed = (): boolean => cfg.ambientEnabled && !quietActive() && !pomoFocusMuted()
 	/** 现在是否应当"保持安静"(不主动搭话 / BGM 不出声): 安静模式 或 番茄钟专注期静音 */
-	const bgmHeld = (): boolean => quietActive() || pomoFocusMuted()
+	const bgmHeld = (): boolean => quietActive() || pomoFocusMuted() || radioActive()
 	let quietTimer = 0
 	const applyQuiet = (): void => {
-		const q = quietActive()
-		bgmQuietHold.value = q || pomoFocusMuted()
+
+		bgmQuietHold.value = bgmHeld()
 		setAmbientEnabled(ambientAllowed())
-		if (q || pomoFocusMuted()) pauseBgm()
-		else if (cfg.bgmEnabled) resumeBgm()
+		if (bgmHeld()) pauseBgm()
+		else resumeBgm()
 	}
 	const onQuietModeChange = (): void => {
 		cancelPomoSulk()

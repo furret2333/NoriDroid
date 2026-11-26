@@ -6,7 +6,7 @@
 // 这里只做再导出, 保持既有调用方 (App.vue 等) 的 import 路径不变。
 import {normalizeCloneVoices, type CosyCloneVoice} from "../tts/cosy-models"
 import {normalizeRenderScale} from "../live2d/renderScale"
-import {formatLocalTime, isValidTimestamp} from "../time"
+import {formatLocalTime, formatMessageTime, isValidTimestamp} from "../time"
 import type {PomoConfig} from "../pomodoro"
 // 界面字体 (system / wenkai / kuaile): 纯逻辑放零依赖模块, 这里只借它的归一化
 import {normalizeUiFont, type UiFontChoice} from "../ui-font"
@@ -136,6 +136,7 @@ export interface Settings {
 	 * 之前所有"提示词是否被遵守"的结论都只能标"推测"，就是因为设备上看不到这些。
 	 */
 	memoryDiagnostics: boolean
+	memoryProfileInChat: boolean
 	/** 用 LLM 语义召回记忆 (更准, 每次对话多一次小调用; 默认开) */
 	smartRecall: boolean
 	/** 用 LLM 选择回复表情 (更生动, 每次回复多花少量 token; 默认开) */
@@ -251,6 +252,7 @@ export const DEFAULT_SETTINGS: Settings = {
 	memoryRealtimeExtract: false,
 	memoryAutoTuneExamples: false,
 	memoryDiagnostics: false,
+	memoryProfileInChat: false,
 	smartRecall: true,
 	emotionLlm: true,
 	deepseekThinking: true,
@@ -264,21 +266,9 @@ export const DEFAULT_SETTINGS: Settings = {
 	presenceEnabled: true,
 }
 
-export interface ChatMsg {
-	role: "user" | "assistant" | "system"
-	content: string
-	ts: number
-	/** 多模态请求内容。仅用于本轮请求，落盘时会被剥离。 */
-	parts?: ChatContentPart[]
-	/** 界面错误提示气泡 (⚠ …): 只显示, 不落盘、不进模型上下文 */
-	error?: boolean
-	/** 裁剪占位符 (更早的对话已压缩…): 落盘且重启后保留 (FE-M4) */
-	placeholder?: boolean
-}
-
-export type ChatContentPart =
-	| {type: "text"; text: string}
-	| {type: "image_url"; image_url: {url: string}}
+export {createChatMessage} from "./history"
+export type {ChatMsg, ChatContentPart} from "./history"
+import {createChatHistory, type ChatMsg, type ChatContentPart} from "./history"
 
 export interface ImagePickedResult {
 	ok: boolean
@@ -294,8 +284,10 @@ interface NoriChat {
 	fetchModels: (baseUrl: string, apiKey: string) => void
 	chat: (baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string) => void
 	chatRequest?: (requestId: string, baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string) => void
+	chatRequestWithMemory?: (requestId: string, baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string, token: string) => void
 	chatRequestStop?: (requestId: string) => void
 	chatStream: (baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string) => void
+	chatStreamWithMemory?: (baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string, token: string) => void
 	chatStop: () => void
 	readFile: (name: string) => string
 	readFileState?: (name: string) => string
@@ -317,6 +309,7 @@ interface NoriChat {
 	checkCosyBalance: (apiKey: string, baseUrl: string) => void
 	listVoices: (apiKey: string, baseUrl: string) => void
 	cosyTtsStream: (baseUrl: string, apiKey: string, model: string, voice: string, format: string, sampleRate: number, rate: number, text: string) => void
+	ttsStop?: () => void
 	cosyTtsStop: () => void
 	/** 声音克隆: 系统文件选择器选音频 */
 	pickVoiceFile: () => void
@@ -377,6 +370,7 @@ export const loadSettings = (): Settings => {
 		merged.cosyCloneVoices = normalizeCloneVoices((parsed as {cosyCloneVoices?: unknown})?.cosyCloneVoices)
 		// 界面字体: 老设置文件没有这个字段 → 系统默认; 手改坏的值也归一到 system
 		merged.uiFont = normalizeUiFont((parsed as {uiFont?: unknown})?.uiFont)
+		merged.memoryProfileInChat = parsed?.memoryProfileInChat === true
 		return merged
 	} catch {
 		return {...DEFAULT_SETTINGS}
@@ -622,166 +616,14 @@ export const saveSettings = (s: Settings): boolean => saveSettingsRaw(s) === "ok
 
 
 
-/** chat.json 存储格式: v1 = {cutoff 裁剪边界, msgs 消息}; 旧版本是裸数组 (读时兼容) */
-interface ChatFile {
-	v?: 1
-	/** 裁剪边界: ts 低于它的消息视为"已删除", 双实例共享取最大 (FE-M1) */
-	cutoff: number
-	msgs: ChatMsg[]
-}
-
-/** 裁剪占位符识别 (FE-M4): 之前写盘保留、读盘却过滤, 重启后"更早已压缩"提示消失 */
-const PLACEHOLDER_PREFIX = "（更早的对话已压缩"
-const isPlaceholderMsg = (m: ChatMsg): boolean =>
-	m.role === "system" && (m.placeholder === true || m.content.startsWith(PLACEHOLDER_PREFIX))
-
-/** 读盘消息过滤: 错误气泡 (error 标记 + 旧版 ⚠ 前缀兜底) 不回读; 占位符只保留**第一条**。
- *
- *  为什么占位符要限一条: 裁剪每发生一次就 unshift 一条新占位符 (ts 用 Date.now()),
- *  而归并按 (ts, content) 判重 —— 同文案不同 ts 会被当成两条不同消息都留下。
- *  实测 33 轮裁剪后磁盘累积了 33 条同样的"更早的对话已压缩"占位符, 在聊天界面里
- *  显示成一长串重复气泡, 还挤占 HISTORY_KEEP 的真实消息名额。
- *  占位符只是"更早的已压缩"标记, 语义上全局只需一条。 */
-const filterChatMsgs = (arr: unknown[]): ChatMsg[] => {
-	let placeholderKept = false
-	return arr.filter((m): m is ChatMsg => {
-		if (!m || typeof m !== "object") return false
-		const role = (m as ChatMsg).role
-		const content = (m as ChatMsg).content
-		if (typeof content !== "string") return false
-		if ((m as ChatMsg).error || content.startsWith("⚠ ")) return false
-		if (role === "system") {
-			if (!isPlaceholderMsg(m as ChatMsg)) return false
-			if (placeholderKept) return false   // 旧数据可能已累积多条 → 只留第一条
-			placeholderKept = true
-			return true
-		}
-		return role === "user" || role === "assistant"
-	})
-}
-
-const readChatFile = (): ChatFile => {
-	try {
-		const raw = bridge().readFile("chat.json")
-		if (!raw) return {cutoff: 0, msgs: []}
-		const parsed = JSON.parse(raw) as ChatFile | ChatMsg[]
-		if (Array.isArray(parsed)) return {cutoff: 0, msgs: filterChatMsgs(parsed)}
-		if (!parsed || !Array.isArray(parsed.msgs)) return {cutoff: 0, msgs: []}
-		return {
-			cutoff: typeof parsed.cutoff === "number" ? parsed.cutoff : 0,
-			msgs: filterChatMsgs(parsed.msgs),
-		}
-	} catch {
-		return {cutoff: 0, msgs: []}
-	}
-}
-
-/** 本实例裁剪边界: ts 低于它的磁盘消息视为"已删除", 落盘归并时不并入 (0 = 未裁剪) */
-let chatCutoff = 0
-
-export const loadChat = (): ChatMsg[] => {
-	const file = readChatFile()
-	// 裁剪边界跨实例同步 (FE-M1): 磁盘上另一实例可能已裁得更深, 取最大
-	if (file.cutoff > chatCutoff) chatCutoff = file.cutoff
-	return file.msgs
-}
-
-/* ---------------- 聊天记录持久化 (防抖节流 + 双实例落盘归并) ----------------
- * chat.json 会随对话增长, 每次都全量写盘浪费 IO.
- * 改为: 3 秒内多次 persistChat 合并成一次写入; App 退后台时 flush 兜底.
- *
- * 双实例 (主界面 / 悬浮窗对话框各自 WebView) 共享同一份 chat.json, 各有内存快照:
- * - 任一实例全量覆盖都会弄丢另一实例刚写入的消息 → 落盘前把磁盘上
- *   "本地没有的" 消息按 ts 归并进来 (追加日志语义, 谁都不丢);
- * - 裁剪边界 (chatCutoff) 随 chat.json 持久化并在读取/落盘时取双方最大,
- *   任一实例裁掉的旧消息不会再被另一实例的旧快照写回 (FE-M1).
- */
-let chatPersistTimer: ReturnType<typeof setTimeout> | null = null
-let chatPersistPending: ChatMsg[] | null = null
-
-/** 通知聊天存储"自动裁剪"发生: cutoffTs = 保留段第一条真实消息的 ts.
- *  边界随下一次 persistChat 一并写入 chat.json, 另一实例读盘即生效. */
-export const setChatTrimCutoff = (cutoffTs: number): void => {
-	if (cutoffTs > chatCutoff) chatCutoff = cutoffTs
-}
-
-/** 复位裁剪边界 (仅供测试: 模块级变量跨测试块存活, 不复位会让后续块的归并失效) */
-export const __resetChatCutoffForTest = (): void => { chatCutoff = 0 }
-
-export const persistChat = (messages: ChatMsg[]): void => {
-	// 真拷贝快照 (FE-M9): 逐条 {...m} 浅拷 (content 为不可变字符串) —— 防抖窗口内
-	// 调用方对消息对象的后续修改 (liveBubble 流式增量、错误路径 splice) 不会穿透到写盘内容
-	// 多模态图片只属于当前请求，不能把 base64 写进 chat.json。
-	chatPersistPending = messages.map(m => {
-		const copy = {...m}
-		delete copy.parts
-		return copy
-	})
-	if (chatPersistTimer) clearTimeout(chatPersistTimer)
-	chatPersistTimer = setTimeout(() => {
-		chatPersistTimer = null
-		flushChatPersist()
-	}, 3000)
-}
-
-/** 消息身份: (ts, role)。同一毫秒内同一角色只算一条 (内容取更长的那个, 见 mergeChatLists) */
-const identityOf = (m: ChatMsg): string => `${m.ts}\u0000${m.role}`
-
-/** 磁盘为空时走的捷径: 与 mergeChatLists 用**同一套**去重+排序规则, 保证两条路径一致 */
-const dedupeByIdentity = (msgs: ChatMsg[]): ChatMsg[] => {
-	const map = new Map<string, ChatMsg>()
-	for (const m of msgs) {
-		if (isPlaceholderMsg(m)) {
-			let has = false
-			for (const [, v] of map) if (isPlaceholderMsg(v)) { has = true; break }
-			if (has) continue
-		}
-		const k = identityOf(m)
-		const prev = map.get(k)
-		if (!prev || m.content.length > prev.content.length) map.set(k, m)
-	}
-	return [...map.values()].sort((a, b) => a.ts - b.ts)
-}
-
-/**
- * 归并两条聊天列表 (追加日志语义): 求并集, 按 ts 升序输出。
- *
- * 去重分两层:
- * 1. **同 (ts, role) 视为同一条消息** —— 保留内容**较长**的那个。
- *    为什么: 助手消息的 ts 在流式**开始**时定下, 内容在流式过程中原地增长。
- *    若流式途中切后台再回前台, `messages.value = loadChat()` 会换掉内存里那个
- *    正在增长的对象 (App.vue 注释里承认的 FE-H2 场景), 之后流式完成写入的是
- *    **部分内容**, 而磁盘上已有**完整内容** —— 两者 ts 相同、role 相同、内容不同。
- *    按"不同内容就都留"的规则会渲染成两条气泡 (实测复现)。
- *    同一毫秒内两条**不同角色**的消息不受影响, 仍都保留 (防丢)。
- * 2. 占位符全局只留一条 (它每轮裁剪都会新建, 文案相同 ts 不同)。
- *
- * 磁盘中 ts < 裁剪边界的丢弃 (本实例已 trim 的旧消息, 防止被并回)。
- * 用 Map 做并集, 从构造上不可能产出重复项。
- */
-const mergeChatLists = (disk: ChatMsg[], local: ChatMsg[]): ChatMsg[] => {
-	const map = new Map<string, ChatMsg>()
-	const add = (m: ChatMsg): void => {
-		// 占位符只留第一条 (先进 Map 的胜出)
-		if (isPlaceholderMsg(m)) {
-			for (const [, v] of map) if (isPlaceholderMsg(v)) return
-		}
-		const k = `${m.ts}\u0000${m.role}`
-		const prev = map.get(k)
-		if (!prev) { map.set(k, m); return }
-		// 同 ts 同角色: 留内容更长的那条 (完整 vs 流式部分)
-		if (m.content.length > prev.content.length) map.set(k, m)
-	}
-	for (const m of disk) {
-		if (m.ts < chatCutoff) continue
-		add(m)
-	}
-	for (const m of local) add(m)
-	return [...map.values()].sort((a, b) => a.ts - b.ts)
-}
-
-/** 防抖重试间隔: 写盘失败后重排下一次尝试 (比常规防抖短, 尽快自愈) */
-const PERSIST_RETRY_MS = 1000
+/** Main and Bubble share a CAS-backed chat journal. */
+export const {
+	loadChat, persistChat, flushChatPersist, acceptChatMessage, discardChatMessages, getChatPersistError,
+	setChatTrimCutoff, __resetChatCutoffForTest,
+} = createChatHistory({
+	read: () => readFileState("chat.json"),
+	compareAndWrite: (expected, content) => compareAndWriteFileDetailed("chat.json", expected, content),
+})
 
 /** 将内部消息统一转换为 OpenAI 兼容的文本/多模态消息。 */
 const toApiMessage = (message: ChatMsg): {role: ChatMsg["role"]; content: string | ChatContentPart[]} => ({
@@ -794,28 +636,63 @@ export interface ChatRequestOptions {
 	timeAware?: boolean
 	signal?: AbortSignal
 	/** 在队列真正执行时刷新记忆；不修改 UI 历史。 */
-	prepareMessages?: () => ChatMsg[]
+	prepareMessages?: () => ChatMsg[] | Promise<ChatMsg[]>
 	onDispatched?: (messages: ChatMsg[]) => void
 	/** 字符预算是保守上限，并非精确 token 数。最新用户消息超限时明确报错。 */
 	inputCharBudget?: number
+	prioritySystemMessage?: (message: ChatMsg) => boolean
+	optionalSystemMessage?: (message: ChatMsg) => boolean
+	auxiliarySystemMessage?: (message: ChatMsg) => boolean
+	memoryDispatchToken?: (messages: readonly ChatMsg[]) => string | undefined
 }
 
-export const budgetChatMessages = (messages: ChatMsg[], budget: number): ChatMsg[] => {
+const apiTextChars = (messages: ReturnType<typeof toApiMessage>[]): number => messages.reduce((n, m) => n + 80 +
+	(typeof m.content === "string" ? m.content.length : m.content.reduce((sum, part) => sum + (part.type === "text" ? part.text.length : 0), 0)), 0)
+
+export const budgetChatMessages = (messages: ChatMsg[], budget: number, timeAware = false,
+	prioritySystemMessage?: ChatRequestOptions["prioritySystemMessage"], optionalSystemMessage?: ChatRequestOptions["optionalSystemMessage"],
+	auxiliarySystemMessage?: ChatRequestOptions["auxiliarySystemMessage"]): ChatMsg[] => {
 	const out = [...messages]
-	const chars = (): number => out.reduce((n, m) => n + m.content.length + 80, 0)
+	const firstRemovableSystem = out[0]?.role === "system" && !auxiliarySystemMessage?.(out[0]) ? 1 : 0
+	const chars = (): number => apiTextChars(buildApiMessages(out, {timeAware}))
 	while (chars() > budget) {
 		const lastUser = out.map((m, i) => m.role === "user" ? i : -1).filter(i => i >= 0).pop() ?? -1
-		let idx = out.findIndex((m, i) => m.role !== "system" && i < lastUser)
-		if (idx < 0) idx = out.findIndex((m, i) => m.role === "system" && i > 0)
+		let idx = out.findIndex(m => optionalSystemMessage?.(m))
+		if (idx < 0) idx = out.findIndex((m, i) => m.role !== "system" && i < lastUser)
+		if (idx < 0) idx = out.findIndex((m, i) => m.role === "system" && i >= firstRemovableSystem && !prioritySystemMessage?.(m))
+		if (idx < 0) idx = out.findIndex((m, i) => m.role === "system" && i >= firstRemovableSystem)
 		if (idx < 0) throw new Error("本次消息超过上下文预算，请分段发送")
 		out.splice(idx, 1)
 	}
 	return out
 }
-const prepareChatMessages = (messages: ChatMsg[], options?: ChatRequestOptions): ChatMsg[] => {
-	const fresh = options?.prepareMessages?.() ?? messages
-	// 预留逐消息时间标签、动态时间块和协议开销；图片 data URL 不计作文本 token。
-	return options?.inputCharBudget ? budgetChatMessages(fresh, Math.max(1, options.inputCharBudget - (options.timeAware ? 2000 : 0))) : fresh
+const prepareChatMessages = async (messages: ChatMsg[], options?: ChatRequestOptions): Promise<ChatMsg[]> => {
+	const signal = options?.signal
+	const fresh = await new Promise<ChatMsg[]>((resolve, reject) => {
+		let settled = false
+		let timer: ReturnType<typeof setTimeout> | undefined
+		const finish = (value?: ChatMsg[], error?: Error): void => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			signal?.removeEventListener("abort", abort)
+			if (error) reject(error)
+			else resolve(value!)
+		}
+		const abort = (): void => finish(undefined, new Error("已停止"))
+		if (signal?.aborted) { abort(); return }
+		signal?.addEventListener("abort", abort, {once: true})
+		timer = setTimeout(() => finish(undefined, new Error("准备消息超时，请重试")),
+			(window as unknown as {__noriPrepareTimeoutMs?: number}).__noriPrepareTimeoutMs ?? 30_000)
+		// Both late resolutions and rejections are consumed, but cannot dispatch a request.
+		Promise.resolve().then(() => {
+			if (settled) return messages
+			return options?.prepareMessages?.() ?? messages
+		}).then(value => finish(value), error => finish(undefined, error instanceof Error ? error : new Error(String(error))))
+	})
+	// 使用最终文本 parts、实际时间标签和每消息协议预留；图片资源另行约束。
+	return options?.inputCharBudget ? budgetChatMessages(fresh, options.inputCharBudget, options.timeAware,
+		options.prioritySystemMessage, options.optionalSystemMessage, options.auxiliarySystemMessage) : fresh
 }
 
 /** 在队列真正发起请求时组装，不改动 UI 消息或落盘正文。 */
@@ -825,7 +702,7 @@ const buildApiMessages = (messages: ChatMsg[], options?: ChatRequestOptions): Re
 		const api = toApiMessage(message)
 		if (message.role === "system") return api
 		const label = isValidTimestamp(message.ts)
-			? `【消息发送时间】${formatLocalTime(new Date(message.ts))}\n`
+			? `【消息发送时间】${formatMessageTime(message.ts, message.utcOffsetMinutes)}\n`
 			: "【消息发送时间未记录】\n"
 		if (typeof api.content === "string") return {...api, content: label + api.content}
 		const firstText = api.content.findIndex(part => part.type === "text")
@@ -846,86 +723,6 @@ const buildApiMessages = (messages: ChatMsg[], options?: ChatRequestOptions): Re
 	result.splice(firstConversation < 0 ? result.length : firstConversation, 0, {role: "system", content: localTimeBlock(now, gapMs)})
 	return result
 }
-
-/**
- * 把待落盘快照归并成最终写入内容 (每次都重读磁盘, 不缓存结果).
- * 提成独立函数是为了让"失败重试"能安全重跑: 归并是幂等的 (同一输入必得同一输出),
- * 重试时再读一次磁盘, 还能顺带吸收重试期间另一实例写进来的新消息.
- */
-const buildChatFile = (): ChatFile => {
-	// 错误提示气泡 (⚠ …) 不落盘: 否则重启前一直可见, 且会被 loadChat 读回当作 assistant 历史
-	const data = (chatPersistPending ?? []).filter(m => !m.error)
-	// 双实例防线: 落盘前与磁盘归并 —— 磁盘可能是另一实例 (悬浮窗) 刚写的,
-	// 本地内存没有; 直接覆盖会把对方的新消息弄丢. 归并 = 追加日志求并集.
-	// 裁剪边界先取双方最大 (FE-M1): 任一实例裁掉的旧消息不再被旧快照并回.
-	const diskFile = readChatFile()
-	if (diskFile.cutoff > chatCutoff) chatCutoff = diskFile.cutoff
-	const sys = data.filter(m => m.role === "system")
-	const local = data.filter(m => m.role !== "system")
-	let out = data
-	if (local.length) {
-		// 磁盘消息同样过一遍 filterChatMsgs: 否则**历史遗留**的重复占位符 (旧版本累积
-		// 出来的) 会被并回本地快照, 永远清不掉 —— loadChat 走过滤、这里不走, 就会
-		// 出现"读出来是 1 条、写回去又变 2 条"的拉锯。过滤对消息无害, 只是丢掉
-		// 错误气泡与非占位符 system 消息 (本就不该落盘)。
-		const disk = filterChatMsgs(diskFile.msgs)
-		out = [...sys, ...(disk.length ? mergeChatLists(disk, local) : dedupeByIdentity(local))]
-	}
-	// 最后一道收口: 上面 sys 是**前置拼接**的, 绕过了 mergeChatLists 的占位符去重,
-	// 所以磁盘上会长期留着 2 条同文案占位符 (读盘时被 filter 收成 1 条, 功能无碍,
-	// 但文件里不该有垃圾)。这里统一去重, 保证落盘内容本身就只有一条。
-	return {v: 1, cutoff: chatCutoff, msgs: dedupePlaceholders(out)}
-}
-
-/** 只保留第一条占位符 (消息顺序不变); 非占位符消息一律不动 */
-const dedupePlaceholders = (msgs: ChatMsg[]): ChatMsg[] => {
-	let seen = false
-	let dup = false
-	for (const m of msgs) {
-		if (!isPlaceholderMsg(m)) continue
-		if (seen) { dup = true; break }
-		seen = true
-	}
-	if (!dup) return msgs
-	seen = false
-	return msgs.filter(m => {
-		if (!isPlaceholderMsg(m)) return true
-		if (seen) return false
-		seen = true
-		return true
-	})
-}
-
-/** 立即落盘 (App 退后台/关闭前调用, 防止丢最后一次写入) */
-export const flushChatPersist = (): void => {
-	if (chatPersistTimer) {
-		clearTimeout(chatPersistTimer)
-		chatPersistTimer = null
-	}
-	if (!chatPersistPending) return
-	try {
-		// 注意: pending 只在**写成功之后**才清空, 且必须检查返回值 —— 原生可能返回
-		// "err:xxx" 或桥异常, 旧实现先把 pending 置 null 且丢弃返回值, 于是任何一次
-		// 写盘失败都会让这一整批消息静默消失 (退后台时用户刚发的内容可能就此丢掉).
-		// 失败则保留 pending 并重排一次重试; 重试会重读磁盘重新归并, 不会重复或丢消息.
-		const file = buildChatFile()
-		if (writeFile("chat.json", JSON.stringify(file))) {
-			chatPersistPending = null
-			return
-		}
-		console.error("[chat] persist write failed, will retry")
-	} catch (e) {
-		console.error("[chat] persist error", e)
-	}
-	if (!chatPersistTimer) {
-		chatPersistTimer = setTimeout(() => {
-			chatPersistTimer = null
-			flushChatPersist()
-		}, PERSIST_RETRY_MS)
-	}
-}
-
-
 
 export const readMemory = (): string => {
 	try { return bridge().readMemory() } catch { return "" }
@@ -997,6 +794,10 @@ const bridgeTimeoutMs = (): number =>
 
 export const fetchModels = (baseUrl: string, apiKey: string): Promise<ModelsResult> =>
 	new Promise((resolve) => {
+		if (window.__noriModelsRes) {
+			resolve({ok: false, message: "正在读取模型列表，请稍后重试"})
+			return
+		}
 		let settled = false
 		const done = (r: ModelsResult): void => {
 			if (settled) return
@@ -1119,12 +920,18 @@ export const sendChat = (
 	if (!model.trim()) return Promise.resolve({ok: false, message: "请先在设置里选择模型"})
 	// 串行队列: 非流式调用 (记忆提取/总结/日记/语义召回) 共用 __noriChatRes 单例回调,
 	// 并发会互相覆盖导致丢响应 → 排队逐个执行
-	return enqueueChat(() => {
+	return enqueueChat(async () => {
 		if (options?.signal?.aborted) return Promise.resolve({ok: false, message: "已停止"})
 		let ready: ChatMsg[]
-		try { ready = prepareChatMessages(messages, options) }
-		catch (e) { return Promise.resolve({ok: false, message: String(e)}) }
-		const payload = JSON.stringify(buildApiMessages(ready, options))
+		let payload: string
+		let memoryToken: string | undefined
+		try {
+			ready = await prepareChatMessages(messages, options)
+			payload = JSON.stringify(buildApiMessages(ready, options))
+			memoryToken = options?.memoryDispatchToken?.(ready)
+		}
+		catch (e) { return {ok: false, message: e instanceof Error ? e.message : String(e)} }
+		if (options?.signal?.aborted) return {ok: false, message: "已停止"}
 		return new Promise<ChatResult>((resolve) => {
 			const nori = bridge()
 			const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -1136,31 +943,37 @@ export const sendChat = (
 				settled = true
 				if (timeout) { clearTimeout(timeout); timeout = null }
 				options?.signal?.removeEventListener("abort", onAbort)
-				delete window.__noriChatRes
+				if (window.__noriChatRes === onResult) delete window.__noriChatRes
 				resolve(result)
 			}
 			const onAbort = (): void => {
 				if (cancellable) {
-					try { nori.chatRequestStop?.(requestId) } catch { /* 取消失败仍忽略迟到响应 */ }
 					done({ok: false, message: "已停止"})
+					try { nori.chatRequestStop?.(requestId) } catch { /* 取消失败仍忽略迟到响应 */ }
 				}
 			}
-			window.__noriChatRes = (json) => {
+			const onResult = (json: string): void => {
+				if (settled) return
 				try {
 					const result = JSON.parse(json)
 					if (cancellable && result.requestId !== requestId) return
 					done(options?.signal?.aborted ? {ok: false, message: "已停止"} : result)
 				} catch { done({ok: false, message: "响应解析失败"}) }
 			}
+			window.__noriChatRes = onResult
 			options?.signal?.addEventListener("abort", onAbort, {once: true})
 			timeout = setTimeout(() => {
-				if (cancellable) { try { nori.chatRequestStop?.(requestId) } catch { /* 忽略 */ } }
 				done({ok: false, message: "请求超时, 请检查网络后重试"})
+				if (cancellable) { try { nori.chatRequestStop?.(requestId) } catch { /* 忽略 */ } }
 			}, CHAT_TOTAL_TIMEOUT_MS)
 			try {
-				if (cancellable) nori.chatRequest!(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
+				if (memoryToken !== undefined) {
+					if (!nori.chatRequestWithMemory || !cancellable) throw new Error("记忆发送校验不可用")
+					nori.chatRequestWithMemory(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking), memoryToken)
+				}
+				else if (cancellable) nori.chatRequest!(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
 				else nori.chat(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
-				options?.onDispatched?.(ready)
+				if (memoryToken === undefined) safeUiCallback(() => options?.onDispatched?.(ready))
 			} catch {
 				done({ok: false, message: "请求失败"})
 			}
@@ -1245,6 +1058,7 @@ declare global {
 		__noriChatDelta?: (delta: string) => void
 		__noriChatDone?: (json: string) => void
 		__noriChatError?: (json: string) => void
+		__noriChatDispatched?: () => void
 	}
 }
 
@@ -1278,6 +1092,7 @@ export const sendChatStream = (
 	signal?: AbortSignal,
 	options?: ChatRequestOptions,
 ): Promise<StreamChatOutcome> => {
+	signal = signal ?? options?.signal
 	// 配置缺失这类"根本没进队列"的失败也要给出可等待终态, 否则页面 await 会挂住。
 	if (!apiKey.trim()) {
 		safeUiCallback(() => callbacks.onError("请先在设置里填写 API Key"))
@@ -1287,8 +1102,23 @@ export const sendChatStream = (
 		safeUiCallback(() => callbacks.onError("请先在设置里选择模型"))
 		return Promise.resolve({ok: false, content: "", cancelled: false, message: "请先在设置里选择模型"})
 	}
-	const task = (): Promise<StreamChatOutcome> =>
-		new Promise<StreamChatOutcome>((resolveTask) => {
+	const task = async (): Promise<StreamChatOutcome> => {
+		let ready: ChatMsg[] = messages
+		let payload = ""
+		let memoryToken: string | undefined
+		if (window.NoriChat && typeof window.NoriChat.chatStream === "function") {
+			try {
+				if (signal?.aborted) throw new Error("已停止")
+				ready = await prepareChatMessages(messages, {...options, signal})
+				payload = JSON.stringify(buildApiMessages(ready, options))
+				memoryToken = options?.memoryDispatchToken?.(ready)
+			} catch (e) {
+				const message = e instanceof Error ? e.message : String(e)
+				safeUiCallback(() => callbacks.onError(message))
+				return {ok: false, content: "", cancelled: !!signal?.aborted, message}
+			}
+		}
+		return new Promise<StreamChatOutcome>((resolveTask) => {
 			let idleTimer: ReturnType<typeof setTimeout> | null = null
 			let settled = false
 			/**
@@ -1305,38 +1135,26 @@ export const sendChatStream = (
 			const safeCallback = safeUiCallback
 			const nori = window.NoriChat
 			if (signal?.aborted) {
-				safeCallback(() => callbacks.onError("已停止"))
 				finish({ok: false, content: "", cancelled: true, message: "已停止"})
+				safeCallback(() => callbacks.onError("已停止"))
 				return
 			}
 			if (nori && typeof nori.chatStream === "function") {
-				// 组装 payload 与预算裁剪都可能抛错 (预算超限 / 消息里混进不可序列化对象)。
-				// 必须在 Promise 执行器内就地接住, 否则异常会逃出执行器 → 本 Promise reject,
-				// 且这一路从未 finish() → 队列语义上"没有终态就结束"。
-				let payload: string
-				let ready: ChatMsg[]
-				try {
-					ready = prepareChatMessages(messages, options)
-					payload = JSON.stringify(buildApiMessages(ready, options))
-				} catch (e) {
-					const msg = e instanceof Error ? e.message : String(e)
-					safeCallback(() => callbacks.onError(msg))
-					finish({ok: false, content: "", cancelled: false, message: msg})
-					return
-				}
 				const cleanup = () => {
-					delete window.__noriChatDelta
-					delete window.__noriChatDone
-					delete window.__noriChatError
+					if (window.__noriChatDelta === onDelta) delete window.__noriChatDelta
+					if (window.__noriChatDone === onDone) delete window.__noriChatDone
+					if (window.__noriChatError === onError) delete window.__noriChatError
+					if (window.__noriChatDispatched === onDispatched) delete window.__noriChatDispatched
 					signal?.removeEventListener("abort", onAbort)
 				}
 				const onAbort = () => {
+					if (settled) return
 					// 本地取消: 顺手通知原生断流 (否则原生会把整个 SSE 拉完, 白耗流量);
 					// 即使原生桥丢弃过期回包, 这里也能正常结束
-					try { nori.chatStop?.() } catch { /* 忽略 */ }
-					cleanup()
-					safeCallback(() => callbacks.onError("已停止"))
 					finish({ok: false, content: "", cancelled: true, message: "已停止"})
+					cleanup()
+					try { nori.chatStop?.() } catch { /* 忽略 */ }
+					safeCallback(() => callbacks.onError("已停止"))
 				}
 				/** 重置空闲看门狗: 起跑时与每收到一个 delta 时各调一次 */
 				const armIdleWatchdog = (): void => {
@@ -1345,34 +1163,50 @@ export const sendChatStream = (
 						idleTimer = null
 						cleanup()
 						const msg = "响应超时（长时间没有数据）"
-						safeCallback(() => callbacks.onError(msg))
 						finish({ok: false, content: "", cancelled: false, message: msg})
+						safeCallback(() => callbacks.onError(msg))
 					}, streamIdleTimeoutMs())
 				}
-				window.__noriChatDelta = (delta) => {
+				const onDelta = (delta: string): void => {
+					if (settled) return
 					armIdleWatchdog()   // 有数据 → 重置看门狗, 长回复不会被误杀
 					safeCallback(() => callbacks.onDelta(delta))
 				}
-				window.__noriChatDone = (json) => {
+				const onDone = (json: string): void => {
+					if (settled) return
 					cleanup()
-					// 解析与 UI 回调分开: 解析失败给空内容, 但不能因此跳过 UI 回调或漏掉 finish
+					// 坏格式是传输失败，不能伪装为合法空回复。
 					let content = ""
 					try {
 						const r = JSON.parse(json) as {ok?: boolean; content?: string}
-						content = r.content ?? ""
-					} catch { content = "" }
-					safeCallback(() => callbacks.onDone(content))
+						if (r.ok === false || typeof r.content !== "string") throw new Error("响应解析失败")
+						content = r.content
+					} catch {
+						finish({ok: false, content: "", cancelled: false, message: "响应解析失败"})
+						safeCallback(() => callbacks.onError("响应解析失败"))
+						return
+					}
 					finish({ok: true, content, cancelled: false})
+					safeCallback(() => callbacks.onDone(content))
 				}
-				window.__noriChatError = (json) => {
+				const onError = (json: string): void => {
+					if (settled) return
 					cleanup()
 					let message = "请求失败"
 					try {
 						const r = JSON.parse(json) as {message?: string}
 						message = r.message ?? "请求失败"
 					} catch { message = "请求失败" }
-					safeCallback(() => callbacks.onError(message))
 					finish({ok: false, content: "", cancelled: message === "已停止", message})
+					safeCallback(() => callbacks.onError(message))
+				}
+				window.__noriChatDelta = onDelta
+				window.__noriChatDone = onDone
+				window.__noriChatError = onError
+				const onDispatched = (): void => {
+					if (settled || window.__noriChatDispatched !== onDispatched) return
+					delete window.__noriChatDispatched
+					safeCallback(() => options?.onDispatched?.(ready))
 				}
 				if (signal) {
 					if (signal.aborted) { onAbort(); return }
@@ -1380,13 +1214,20 @@ export const sendChatStream = (
 				}
 				armIdleWatchdog()
 				try {
-					nori.chatStream(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
-					options?.onDispatched?.(ready)
+					if (memoryToken !== undefined) {
+						if (!nori.chatStreamWithMemory) throw new Error("记忆发送校验不可用")
+						window.__noriChatDispatched = onDispatched
+						nori.chatStreamWithMemory(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking), memoryToken)
+					} else {
+						nori.chatStream(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
+						safeCallback(() => options?.onDispatched?.(ready))
+					}
 				} catch (e) {
+					if (settled) return
 					cleanup()
 					const msg = `发起流式请求失败: ${String(e)}`
-					safeCallback(() => callbacks.onError(msg))
 					finish({ok: false, content: "", cancelled: false, message: msg})
+					safeCallback(() => callbacks.onError(msg))
 				}
 				return
 			}
@@ -1394,21 +1235,22 @@ export const sendChatStream = (
 			void sendChat(baseUrl, apiKey, model, messages, thinking, {...options, signal}).then((r) => {
 				if (r.ok) {
 					const content = r.content ?? ""
+					finish({ok: true, content, cancelled: false})
 					safeCallback(() => callbacks.onDelta(content))
 					safeCallback(() => callbacks.onDone(content))
-					finish({ok: true, content, cancelled: false})
 				} else {
 					const message = r.message ?? "请求失败"
-					safeCallback(() => callbacks.onError(message))
 					finish({ok: false, content: "", cancelled: message === "已停止", message})
+					safeCallback(() => callbacks.onError(message))
 				}
 			}).catch((e) => {
 				// 非流式分支自身异常也必须有终态, 否则队列永久卡住
 				const message = e instanceof Error ? e.message : String(e)
-				safeCallback(() => callbacks.onError(message))
 				finish({ok: false, content: "", cancelled: false, message})
+				safeCallback(() => callbacks.onError(message))
 			})
 		})
+	}
 	// 队列只关心"这一路是否已收尾", 不把失败当异常向上抛 (失败已经通过终态表达)
 	const mine: Promise<StreamChatOutcome> = streamQueue.then(task, task)
 	streamQueue = mine   // 串行链只用来排队; 每个调用方拿到的是自己这一路的终态

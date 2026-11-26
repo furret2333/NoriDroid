@@ -1,18 +1,37 @@
 <template>
+	<section class="memory-library">
+	<nav class="mem-navigation" aria-label="记忆库视图">
+		<button v-for="tab in tabs" :key="tab.key" type="button" :aria-pressed="view === tab.key"
+			:data-memory-view="tab.key" @click="switchView(tab.key)">{{ tab.label }}</button>
+	</nav>
+	<MemorySea v-if="view === 'sea'" :blocks="model.memBlocks" :summaries="memView.summaries"
+		:memories="memView.memories" :unblocked="model.memUnblocked" @goals="openGoals">
+		<template #entry="{ item }"><MemoryEntry :m="item" :actions="model" /></template>
+	</MemorySea>
+	<template v-else>
 	<!-- C: 顶部统计行 —— 一眼看到"有没有作废/收起/删除的条目"(用户两次没找到入口, 用这个解决可发现性) -->
 	<div class="mem-stats">
 		长期 {{ nonGoalMemories.length }} · 目标 {{ goals.length }} · 已作废 {{ invalidMems.length }} · 已收起 {{ fadedMems.length }} · 已删除 {{ deletedMems.length }}
 	</div>
-	<div v-if="!memSearch && !memFilter">
+	<div v-if="view === 'list' && !memSearch && !memFilter">
+		<details class="mem-sec mem-profile">
+			<summary class="mem-sec-title">Nori 记得的你（{{ profileEntries.length }}）</summary>
+			<label class="row-inline">
+				<span>用于聊天（试用，适用的称呼和偏好可随文字消息发给模型）</span>
+				<input type="checkbox" :checked="cfg.memoryProfileInChat" @change="onProfileToggle" />
+			</label>
+			<div v-if="!profileEntries.length" class="hint">暂无能核对来源的画像条目</div>
+			<div v-for="entry in profileEntries" :key="entry.memory.id" class="mem-item" :data-profile-id="entry.memory.id">
+				<span class="mem-text">{{ entry.memory.content }}</span>
+				<span class="mem-sub">{{ profileScopes[entry.scope] }} · {{ entry.source ? `聊天原话 · ${fmtTs(entry.source.ts)}` : entry.scope === "goal" ? "手动设置" : "手动修订" }}</span>
+				<button type="button" class="mem-op" @click="openProfileMemory(entry.memory.id)">查看原记忆</button>
+			</div>
+		</details>
 		<!-- 陪着你的事（目标）—— 从一级设置页搬进来 -->
 		<div class="mem-sec">
-			<div class="mem-sec-title">陪着你的事（目标）<template v-if="goals.length">（{{ goals.length }}）</template></div>
+			<div ref="goalHeading" tabindex="-1" class="mem-sec-title">陪着你的事（目标）<template v-if="goals.length">（{{ goals.length }}）</template></div>
 			<div v-if="!goals.length" class="hint">记下一个目标，Nori 每隔几天会自然地问问进展</div>
-			<div v-for="g in goals" :key="g.id" class="mem-item">
-				<span class="mem-tag src" :class="{inferred: isInferred(g)}" :title="PROV_TIP">{{ memProvenance(g) }}</span>
-				<span class="mem-text">🎯 {{ g.content }}</span>
-				<button class="mem-op" @click="doRemoveGoal(g.id)">删除</button>
-			</div>
+			<MemoryEntry v-for="g in goals" :key="g.id" :m="g" :actions="model" />
 			<div class="goal-add">
 				<input v-model="goalDraft" placeholder="如：考雅思 7 分 / 坚持跑步" spellcheck="false" @keyup.enter="doAddGoal" />
 				<button class="mini ripple" @click="doAddGoal">记下目标</button>
@@ -27,10 +46,18 @@
 			<details v-for="s in memView.summaries" :key="s.id" class="mem-summary">
 				<summary>{{ summaryLabel(s) }}</summary>
 				<div class="mem-summary-content">{{ s.content }}</div>
+				<div v-if="needsSummaryRewrite(s.content) || summaryRepairMessage?.id === s.id" class="hint">
+					<button v-if="needsSummaryRewrite(s.content) && repairableSummaryIds.has(s.id)" class="mini ripple"
+						:disabled="memOrganizing || !!repairingSummaryId" @click="doRepairSummary(s.id)">
+						{{ repairingSummaryId === s.id ? "整理中…" : "重新整理这段" }}
+					</button>
+					<span v-else-if="needsSummaryRewrite(s.content)">原对话不完整，无法重新整理</span>
+					<div v-if="summaryRepairMessage?.id === s.id" role="status">{{ summaryRepairMessage.text }}</div>
+				</div>
 			</details>
 		</div>
 	</div>
-	<div class="mem-search-row">
+	<div v-if="view === 'list'" class="mem-search-row">
 		<input v-model="memSearch" class="mem-search-input" placeholder="搜索记忆内容…" spellcheck="false" />
 		<select v-model="memFilter" class="mem-search-sel">
 			<option value="">全部类型</option>
@@ -39,7 +66,7 @@
 			<option value="pinned">📌 已固定</option>
 		</select>
 	</div>
-	<div class="mem-count-hint">长期记忆 {{ filteredMems.length }} 条<template v-if="memSearch || memFilter">（筛选结果）</template></div>
+	<div v-if="view === 'list'" class="mem-count-hint">长期记忆 {{ filteredMems.length }} 条<template v-if="memSearch || memFilter">（筛选结果）</template></div>
 	<!-- 「待整理 N 条」(P4): 让"还没进记忆"这件事可见 —— 否则用户说完一句
 	     会以为没记住 (实时通道默认关之后尤其需要这个交代)。
 	     A+B (2026-09-27 深夜, 实机反馈"点了没用"): 反馈**就地**显示在按钮旁边;
@@ -47,9 +74,14 @@
 	<div class="mem-pending">
 		<span v-if="memPending.pending > 0">待整理 {{ memPending.pending }} 条（满 {{ memPending.threshold }} 条自动整理）</span>
 		<span v-else>待整理 0 条 · 最近 20 句还在我眼前，攒够 25 句会自动整理</span>
-		<button class="mini ripple" :disabled="memOrganizing || !canOrganize" @click="doOrganizeNow">{{ memOrganizing ? "整理中…" : (canOrganize ? "立即整理" : "暂无可整理") }}</button>
+		<button class="mini ripple" :disabled="memOrganizing || !!repairingSummaryId || !canOrganize" @click="doOrganizeNow()">{{ memOrganizing ? "整理中…" : (canOrganize ? "立即整理" : "暂无可整理") }}</button>
+		<div v-if="memPending.deferred" class="mem-pending-retry">
+			<span>另有 {{ memPending.deferred }} 批待重试，原文已保留</span>
+			<button class="mini ripple" :disabled="memOrganizing || !!repairingSummaryId" @click="doOrganizeNow(memPending.retryKey)">重试最早一批</button>
+		</div>
 	</div>
 	<div v-if="memOrgMsg" class="hint mem-org-msg" :class="{ok: memOrgMsgOk, bad: !memOrgMsgOk}">{{ memOrgMsg }}</div>
+	<template v-if="view === 'list'">
 	<div v-if="!filteredMems.length" class="empty">没有匹配的记忆</div>
 	<!-- 记忆库主视图 (P4): **按块**排时间线 (一次历史总结覆盖的一段对话 = 一个块),
 	     块内再**按类型分小节** —— 上半句是块, 下半句沿用用户要的类型分组。
@@ -58,20 +90,11 @@
 		<div v-if="sec.title" class="mem-sec-title">{{ sec.title }}</div>
 		<div v-for="sub in sec.subs" :key="sub.key" class="mem-sec mem-group">
 			<div class="mem-sec-title sub">{{ sub.label }}（{{ sub.items.length }}）</div>
-			<div v-for="m in sub.items" :key="m.id" class="mem-item">
-				<span class="mem-tag src" :class="{inferred: isInferred(m)}" :title="PROV_TIP">{{ memProvenance(m) }}</span>
-				<span class="mem-text">
-					<span v-if="(m.tags ?? []).includes('goal')" class="mem-ico" title="目标">🎯</span>
-					<span v-if="(m.tags ?? []).includes('pinned')" class="mem-ico" title="已固定">📌</span>
-					{{ m.content }}
-				</span>
-				<span class="mem-sub">{{ fmtTs(m.createdAt) }} · 重要度 {{ m.importance.toFixed(2) }}<template v-if="m.decayDays == null"> · 不淡忘</template></span>
-				<button class="mem-op" @click="doTogglePin(m)">{{ isPinnedId(m.id) ? "取消固定" : "固定" }}</button>
-				<button class="mem-op" title="暂时停用并保留；手动收起后需点「留下」恢复" @click="doFadeMemory(m)">收起</button>
-				<button class="mem-op danger" @click="doDeleteMemory(m)">删除</button>
-			</div>
+			<MemoryEntry v-for="m in sub.items" :key="m.id" :m="m" :actions="model" />
 		</div>
 	</div>
+	</template>
+	<template v-else>
 	<!-- 已作废的记忆 (B1 记忆纠正): 被后来说的话取代的旧说法不再注入/召回,
 	     但留在库里存档, 点开就能还原 —— 判错的代价从"永久丢"降到"点一下"。
 	     C: 没有作废条时也留一行灰字提示, 让这个功能**可见** (否则用户找不到)。 -->
@@ -80,7 +103,7 @@
 		<div class="hint">这些旧说法已被你后来的话取代，Nori 不会再用；判错了就点「还原」</div>
 		<div v-for="m in invalidMems" :key="m.id" class="mem-item">
 			<span class="mem-text">{{ m.content }}</span>
-			<span class="mem-sub">作废于 {{ fmtTs(m.invalidAt ?? 0) }}</span>
+			<span class="mem-sub">{{ m.goalOutcome === "completed" ? "目标完成于" : m.goalOutcome === "abandoned" ? "目标结束于" : "作废于" }} {{ fmtTs(m.invalidAt ?? 0) }}</span>
 			<button class="mem-op" @click="doRestoreInvalid(m)">还原</button>
 		</div>
 	</details>
@@ -103,7 +126,7 @@
 	<!-- 已删除 (2026-09-28, 回收站): 手删的条目带内容留在这里, 可还原; 确认不要再「永久删除」 -->
 	<details v-if="deletedMems.length && !memSearch && !memFilter" class="mem-sec mem-deleted">
 		<summary class="mem-sec-title">已删除（{{ deletedMems.length }}）</summary>
-		<div class="hint">删除后停止使用，旧对话不会重新记回。回收站最多留 20 条；还原保留删除前状态。永久删除移除回收站条目，不清除原聊天或已有导出。</div>
+		<div class="hint">删除后停止使用，旧对话不会重新记回。回收站保留到你主动永久删除；还原保留删除前状态。永久删除移除回收站条目，不清除原聊天或已有导出。</div>
 		<div v-for="m in deletedMems" :key="m.id" class="mem-item">
 			<span class="mem-text">{{ m.content }}</span>
 			<span class="mem-sub">删除于 {{ fmtTs(m.deletedAt ?? 0) }}</span>
@@ -191,16 +214,23 @@
 		<button class="mini ripple" @click="doRestoreMemory" :disabled="!hasBackup">撤销上次清理</button>
 	</div>
 	<div v-if="memPruneMsg" class="hint" :class="{ok: memPruneMsgOk, bad: !memPruneMsgOk}">{{ memPruneMsg }}</div>
+	</template>
+	</template>
+	</section>
 </template>
 
 <script setup lang="ts">
-import {toRefs} from "vue"
+import {nextTick, ref, toRefs} from "vue"
 import {MAX_DIAG_RECORDS} from "../services/memory"
+import MemorySea from "./MemorySea.vue"
+import MemoryEntry from "./MemoryEntry.vue"
 import type {MemoryPanelModel} from "../composables/useMemoryPanel"
+import type {ProfileScope} from "../services/memory/profile"
 
 const props = defineProps<{model: MemoryPanelModel}>()
 const {
-	cfg, TYPE_LABELS, memView, memPending, summaryLabel, goals,
+	cfg, TYPE_LABELS, memView, profileEntries, setProfileInChat, memPending, summaryLabel, goals,
+	needsSummaryRewrite, repairableSummaryIds, repairingSummaryId, summaryRepairMessage, doRepairSummary,
 	goalDraft, hasBackup, invalidMems, fadedMems, deletedMems,
 	diagN, injectN, health, fmtWhen, injectSummary,
 	doExportInject, fadeReasonLabel, doRestoreFaded, doRestoreDeleted, tuneShow,
@@ -208,14 +238,62 @@ const {
 	doClearExamples, onDiagToggle, doExportDiag, doClearDiag, doDeleteForever,
 	doRestoreInvalid, nonGoalMemories, memSearch, memFilter, filteredMems,
 	isInferred, memProvenance, PROV_TIP, memSections, memOrganizing,
-	memOrgMsg, memOrgMsgOk, canOrganize, doOrganizeNow, isPinnedId,
-	doTogglePin, doFadeMemory, doDeleteMemory, doRestoreMemory, doAddGoal,
-	doRemoveGoal, fmtTs, doExportAll, memPruneMsg,
+	memOrgMsg, memOrgMsgOk, canOrganize, doOrganizeNow,
+	doRestoreMemory, doAddGoal,
+	fmtTs, doExportAll, memPruneMsg,
 	memPruneMsgOk, doPruneMemories,
 } = toRefs(props.model)
+const tabs = [{key: "sea", label: "数据海"}, {key: "list", label: "列表"}, {key: "manage", label: "管理"}] as const
+type View = typeof tabs[number]["key"]
+const view = ref<View>("sea")
+const goalHeading = ref<HTMLElement>()
+const profileScopes: Record<ProfileScope, string> = {
+	address: "日常称呼",
+	background: "个人背景 · 相关时回顾",
+	communication: "沟通偏好",
+	preference: "个人偏好 · 相关时回顾",
+	goal: "进行中的目标",
+	experience: "共同经历 · 回顾时使用",
+}
+const switchView = (next: View) => {
+	view.value = next
+	memSearch.value = ""
+	memFilter.value = ""
+}
+const openGoals = async () => {
+	switchView("list")
+	await nextTick()
+	goalHeading.value?.focus()
+}
+const onProfileToggle = (event: Event): void => {
+	const input = event.target as HTMLInputElement
+	setProfileInChat.value(input.checked)
+	input.checked = cfg.value.memoryProfileInChat
+}
+const sourceDetailsId = (id: string): string => `memory-source-${id}`
+const openProfileMemory = (id: string): void => {
+	const details = document.getElementById(sourceDetailsId(id))
+	if (!(details instanceof HTMLDetailsElement)) return
+	details.open = true
+	const summary = details.querySelector("summary")
+	summary?.focus({preventScroll: true})
+	summary?.scrollIntoView({block: "nearest"})
+}
 </script>
 
-<style scoped lang="less">
+<style lang="less">
+/* Live2D 创建画布后才异步加载模型；挂进舞台前的透明画布也应让触摸到达记忆库。 */
+body:has(.memory-library) > canvas { pointer-events: none; }
+.memory-library {
+	display: grid;
+	gap: 8px;
+	min-width: 0;
+.mem-navigation {
+	display: flex; gap: 4px; padding: 3px; border-radius: 12px;
+	background: var(--px-panel); border: 1px solid var(--ui-line-c-soft);
+	button { flex: 1; min-height: 38px; color: var(--fg-2); border-radius: 9px; background: transparent; }
+	button[aria-pressed="true"] { background: var(--px-panel-2); color: var(--accent); font-weight: bold; }
+}
 .btn-row { display: flex; gap: 8px; }
 .btn-row.mem-btns { flex-wrap: wrap; }
 .btn-row.mem-btns .mini { flex: 1 1 auto; text-align: center; }
@@ -249,6 +327,7 @@ const {
 	padding-top: 12px;
 }
 .mem-sec { display: flex; flex-direction: column; gap: 6px; }
+.mem-profile { margin-bottom: 12px; }
 .mem-sec-title {
 	font-size: 12px; font-weight: 600; color: var(--accent);
 	margin-top: 4px;
@@ -326,9 +405,11 @@ const {
 /* P4: 「待整理 N 条」+「立即整理」—— 让"还没进记忆"可见 (实时通道默认关之后的必要交代) */
 .mem-pending {
 	display: flex; align-items: center; justify-content: space-between; gap: 8px;
+	flex-wrap: wrap;
 	font-size: 11px; color: var(--px-grey);
 	padding: 2px 0 4px;
 }
+.mem-pending-retry { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
 /* A: 整理反馈**就地**贴在按钮下面 (以前写在面板最底部, 用户看不到 ⇒ 以为"点了没用") */
 .mem-org-msg {
 	margin: 0 0 2px;
@@ -426,5 +507,6 @@ const {
 	max-height: 160px; overflow-y: auto;
 	-webkit-overflow-scrolling: touch;
 	touch-action: pan-y;
+}
 }
 </style>

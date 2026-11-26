@@ -8,11 +8,14 @@
  */
 import {memoryChatOptions, selectRecallWithinBudget} from "../services/memory/context"
 import {nextTick, onBeforeUnmount, onMounted, ref, watch} from "vue"
+import {useReplyReveal} from "../composables/useReplyReveal"
 import {
 	loadSettings, sendChat, sendChatStream, loadChat, persistChat, flushChatPersist, setChatTrimCutoff,
+	acceptChatMessage, createChatMessage, getChatPersistError,
 	type ChatMsg, type Settings, personaPrompt,
 } from "../services/chat"
 import {parseMarkerDelta} from "../services/chat/markers"
+import {createContinuationInput} from "../services/chat/continuation"
 import {createReplyMetadataFilter, stripInternalPromptMetadata} from "../services/chat/replyMetadata"
 import {
 	extractMemoriesSmart,
@@ -29,6 +32,8 @@ import {splitSpeechText} from "../services/tts"
 
 const draft = ref("")
 const replyText = ref("")
+const replyStatus = ref("")
+const followReply = ref(true)
 const busy = ref(false)
 const typing = ref(false)
 const bubbleW = ref(82)
@@ -89,13 +94,18 @@ const toggleLocked = () => {
 	winBridge()?.setLocked?.(locked.value)
 }
 
-// 回复内容变化时自动滚到底部, 新文字始终可见 (贴在输入框上方)
-watch(replyText, () => {
+const scrollReplyBottom = (): void => {
 	nextTick(() => {
 		const el = replyEl.value
-		if (el) el.scrollTop = el.scrollHeight
+		if (el && followReply.value) el.scrollTop = el.scrollHeight
 	})
-})
+}
+const onReplyScroll = (event: Event): void => {
+	const el = event.currentTarget as HTMLElement
+	followReply.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 24
+}
+const visibleReply = useReplyReveal(() => replyText.value, () => busy.value && !replyStatus.value)
+watch([visibleReply, replyStatus], scrollReplyBottom)
 
 /** 窗口缩放后把手位置会变 → 重新上报 (具名 + onBeforeUnmount 解绑:
  *  原先用匿名箭头函数, 无法移除, 每次挂载都累积一个监听器) */
@@ -124,6 +134,8 @@ onMounted(() => {
 
 /** 关闭气泡 (Activity) */
 const closeBubble = () => {
+	stopGenerate()
+	flushChatPersist()
 	try {
 		bubbleBridge()?.closeFloatBubble?.()
 	} catch { /* 忽略 */ }
@@ -134,7 +146,7 @@ const closeBubble = () => {
  * @param recentContext 最近对话 (仅供 AI 理解指代)
  * @returns 提示文本 (如"记住了:小明") 或 ""
  */
-const doMemExtract = async (text: string, s: Settings, recentContext: {role: string; content: string}[] = []): Promise<string> => {
+const doMemExtract = async (text: string, s: Settings, recentContext: {role: string; content: string}[] = [], source?: ChatMsg): Promise<string> => {
 	try {
 		// 实时(逐句)通道默认关 (重构 P3): 记忆由 summarizeIfNeeded 一次产出 (见下方调用点)
 		if (s.memoryRealtimeExtract !== true) return ""
@@ -150,6 +162,7 @@ const doMemExtract = async (text: string, s: Settings, recentContext: {role: str
 				}
 				: null,
 			recentContext,
+			source,
 		)
 		return res.tips.length ? `记住了：${res.tips.join("、")}` : ""
 	} catch (e) {
@@ -159,9 +172,32 @@ const doMemExtract = async (text: string, s: Settings, recentContext: {role: str
 }
 
 /** 发送并流式对话 (与主 App 同库: 剥离标记、写记忆、生成总结、保存历史) */
-const send = async () => {	const text = draft.value.trim()
+const continuationInput = createContinuationInput()
+const recallContinuation = (): void => {
+	if (draft.value.trim() && !window.confirm("用接续留言替换当前输入？")) return
+	const result = continuationInput("接着上次", true)
+	if (result?.draft !== undefined) draft.value = result.draft
+	if (result) showMemTip(result.feedback)
+}
+const send = async () => {
+	const text = draft.value.trim()
 	if (!text || busy.value) return
-	const userMessage: ChatMsg = {role: "user", content: text, ts: Date.now()}
+	const local = continuationInput(text)
+	if (local) {
+		if (local.draft !== undefined) draft.value = local.draft
+		replyText.value = local.feedback
+		return
+	}
+	const s = loadSettings()
+	if (!s.apiKey.trim() || !s.model.trim()) {
+		replyText.value = "请先在主 App 配置 API Key 和模型"
+		return
+	}
+	const userMessage = createChatMessage("user", text)
+	if (!acceptChatMessage(userMessage)) {
+		replyText.value = `消息尚未保存：${getChatPersistError() || "请检查存储权限后重试"}`
+		return
+	}
 	draft.value = ""
 	busy.value = true
 	// 朗读打断: 消息真正发出时才停朗读 (打字不打断); stop 后排队的句子不会复活
@@ -169,23 +205,22 @@ const send = async () => {	const text = draft.value.trim()
 	// 本地取消 (停止按钮用): 即使原生桥丢弃过期回包也能正常结束
 	const ac = new AbortController()
 	activeAbort = ac
+	followReply.value = true
+	replyStatus.value = ""
 	replyText.value = ""
 	try {
-		const s = loadSettings()
-		if (!s.apiKey.trim() || !s.model.trim()) {
-			replyText.value = "请先在主 App 配置 API Key 和模型"
-			return
-		}
 		// 共享历史: 主 App 与悬浮窗同一份 chat.json, 悬浮窗对话也进历史/总结。
 		// P5: 原文窗口 = 近端 20 条 + 一整个待总结批次 (空窗清零), 与主界面同一规则
-		const history = contextHistory(loadChat())
+		const history = contextHistory(loadChat().filter(m => m.id !== userMessage.id))
 		// 记忆系统: 召回长期记忆 + 历史总结, 注入上下文 (smartRecall 开 → LLM 语义召回).
 		// 语义召回超时走关键词兜底，并取消辅助请求。
-		const selection = await selectRecallWithinBudget(text, s.smartRecall && !shouldSkipLlmExtract(text) ? async (prompt, signal) => {
-			const r = await sendChat(s.baseUrl, s.apiKey, s.model, [{role: "system", content: prompt} as ChatMsg], false, {signal})
+		const selection = await selectRecallWithinBudget(text, s.smartRecall && !shouldSkipLlmExtract(text) ? async (prompt, signal, memoryToken) => {
+			const r = await sendChat(s.baseUrl, s.apiKey, s.model, [{role: "system", content: prompt} as ChatMsg], false,
+				{signal, memoryDispatchToken: () => memoryToken})
 			if (!r.ok) throw new Error(r.message ?? "召回失败")
 			return r.content ?? ""
 		} : null, RECALL_BUDGET_MS, ac.signal, history.slice(-6))
+		if (ac.signal.aborted) return
 		const context: ChatMsg[] = []
 		const personaText = personaPrompt()
 		if (personaText) context.push({role: "system", content: personaText} as ChatMsg)
@@ -255,24 +290,28 @@ const send = async () => {	const text = draft.value.trim()
 				},
 				onError: (msg) => {
 					if (ttsOn) endSpeakSession()
-					// 用户主动停止不算错误
-					if (msg === "已停止") replyText.value = reply.trim() || "已停止"
-					else if (!reply.trim()) replyText.value = `⚠ ${msg}`
-					else replyText.value = reply
+					const stopped = ac.signal.aborted || msg === "已停止"
+					if (reply.trim()) {
+						replyText.value = reply
+						replyStatus.value = stopped ? "已停止" : "连接中断"
+					} else replyText.value = stopped ? "已停止" : `⚠ ${msg}`
 				},
-			}, s.deepseekThinking, ac.signal, memoryChatOptions(selection, payload, s.timeAware !== false))
+			}, s.deepseekThinking, ac.signal, memoryChatOptions(selection, payload, s.timeAware !== false, undefined, true))
 
 		// 表演兜底: 全程没收到标记 → 用正文关键词驱动 (与主 App triggerEmotion/pickMotionByKeyword 一致)
 		if (streamOk && reply.trim() && !markerSeen) {
 			try { bubbleBridge()?.playFloatByText?.(reply) } catch { /* 忽略 */ }
 		}
 
-		// 记录历史 (与主 App 同一份 chat.json): 用户消息 + 回复
-		if (streamOk && reply.trim()) {
+		// User submission was committed before recall/transport; cancellation cannot erase it.
+		if (reply.trim() && (streamOk || replyStatus.value)) {
 			const all = loadChat()
-			all.push(userMessage)
-			all.push({role: "assistant", content: reply, ts: Date.now()} as ChatMsg)
+			const response = createChatMessage("assistant", reply)
+			if (!streamOk) response.replyStatus = replyStatus.value === "已停止" ? "stopped" : "interrupted"
+			all.push(response)
 			persistChat(all)
+			flushChatPersist()
+			if (!streamOk) return
 			// 记忆/总结后台执行: 不阻塞本次回复 (busy 立即释放, 用户可继续聊)
 			void (async () => {
 				try {
@@ -283,7 +322,7 @@ const send = async () => {	const text = draft.value.trim()
 						.slice(-6, -1)
 						.filter(m => !(m.role === "user" && m.content === text))
 						.map(m => ({role: m.role, content: m.content}))
-					const tip = await doMemExtract(text, s, recentCtx)
+					const tip = await doMemExtract(text, s, recentCtx, userMessage)
 					if (tip) showMemTip(tip)
 					// 历史总结: 过长时压缩旧对话 (同一份 summarizeIfNeeded, 和主 App 共享进度)
 					try {
@@ -298,13 +337,13 @@ const send = async () => {	const text = draft.value.trim()
 						// 近端窗口照旧保留 —— 否则只用悬浮窗聊时聊天文件会无限膨胀.
 						const live = loadChat()
 						const base = live.length >= all.length ? live : all
-						const dropN = summarized ? safeTrimDrop(base.length) : 0
+						const dropN = summarized && s.trimHistory !== false ? safeTrimDrop(base.length) : 0
 						if (dropN > 0 && bufferDiarySource(base.slice(0, dropN))) {
 							// 日记素材保存成功后才裁剪，失败时保留原聊天。
 							const kept = base.slice(dropN)
 							kept.unshift({role: "system", content: "（更早的对话已压缩为历史总结，可在设置→记忆系统查看）", ts: Date.now(), placeholder: true} as ChatMsg)
 							const firstReal = kept.find(m => m.role !== "system")
-							if (firstReal) setChatTrimCutoff(firstReal.ts)
+							if (firstReal) setChatTrimCutoff(firstReal.ts, base.slice(0, dropN))
 							persistChat(kept)
 							// 登记被裁掉的条数 (P5 新语义; 旧的"重置成保留条数"会让近端 20 条永不入库)
 							notifyHistoryTrimmed(dropN)
@@ -325,6 +364,7 @@ const send = async () => {	const text = draft.value.trim()
 
 /** 关闭对话框前 flush 未落盘的聊天历史 + 记忆 (防丢最后一次写入) */
 onBeforeUnmount(async () => {
+	stopGenerate()
 	window.removeEventListener("resize", onWinResize)
 	clearTimeout(handleTimer)
 	if (memTipTimer) clearTimeout(memTipTimer)
@@ -350,13 +390,16 @@ onBeforeUnmount(async () => {
 				</button>
 			</div>
 			<!-- 回复区常驻占位 (flex:1): 保证输入行永远在底部, 不被悬浮窗遮挡 -->
-			<div ref="replyEl" class="bubble-reply">
+			<div ref="replyEl" class="bubble-reply" @scroll.passive="onReplyScroll">
 				<div v-if="!replyText && !typing" class="bubble-hint">Nori 的回复会显示在这里</div>
 				<span v-if="typing" class="bubble-dots">Nori 正在说…</span>
-				<div v-if="replyText" class="bubble-text" :style="{ maxWidth: bubbleW + '%' }">{{ replyText }}</div>
+				<div v-if="replyText" class="bubble-text" :style="{ maxWidth: bubbleW + '%' }">{{ visibleReply }}</div>
+				<div v-if="replyStatus" class="bubble-memtip" role="status">{{ replyStatus }}</div>
 				<div v-if="memTip" class="bubble-memtip">{{ memTip }}</div>
 			</div>
 			<div class="bubble-input-row">
+				<button v-if="!followReply" class="bubble-send" type="button" title="回到底部" aria-label="回到底部" @click="followReply = true; scrollReplyBottom()">↓</button>
+				<button v-else class="bubble-send" type="button" title="接着上次" aria-label="接着上次" :disabled="busy" @click="recallContinuation">↶</button>
 				<input
 					ref="inputEl"
 					v-model="draft"
@@ -393,6 +436,7 @@ onBeforeUnmount(async () => {
 	-webkit-tap-highlight-color: transparent;
 }
 .bubble-panel {
+	animation: bubble-arrive 190ms ease-out both;
 	/* 面板提供稳定对比度，避免下方应用内容干扰阅读。 */
 	position: absolute;
 	left: 6px;
@@ -542,4 +586,6 @@ onBeforeUnmount(async () => {
 		color: #7dd3fc;
 	}
 }
+@keyframes bubble-arrive { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .bubble-panel { animation: none; } }
 </style>

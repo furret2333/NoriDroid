@@ -170,7 +170,7 @@ for (const withBlock of [true, false]) await run(`default summary write guard, m
 await run("qualified past facts remain qualified in summary and memory", [], async m => {
 	const history = Array.from({length: 45}, (_, i) => ({role: i % 2 ? "assistant" : "user",
 		content: i === 0 ? "我以前喜欢茶" : "闲聊", ts: NOW + i}))
-	await m.summarizeIfNeeded(history, async () => '用户以前喜欢茶。\n===MEM===\n{"topic":"过去","items":[{"content":"我以前喜欢茶","type":"preference","importance":0.8}]}', true, true)
+	await m.summarizeIfNeeded(history, async () => '[1] 用户以前喜欢茶。\n===MEM===\n{"topic":"过去","items":[{"content":"我以前喜欢茶","type":"preference","importance":0.8}]}', true, true)
 	assert.ok(m.summaryBlock().includes("以前喜欢茶"))
 	assert.ok(m.listAll().memories.some(x => x.content.includes("以前喜欢茶")))
 })

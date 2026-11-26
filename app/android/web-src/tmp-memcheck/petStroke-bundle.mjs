@@ -1,4 +1,4 @@
-// ../src/services/live2d/petStroke.ts
+// src/services/live2d/petStroke.ts
 var DEFAULT_PET_STROKE_TUNING = {
   requiredMs: 1e3,
   horizontalDominance: 1,

@@ -1,5 +1,6 @@
 // Real Vue App + production native controls/visibility wiring; no external API.
 // --baseline swaps only App.vue for the snapshot frozen before stage8.
+import {checkRadioArchive} from "./testing/radio-archive.mjs"
 import assert from "node:assert/strict"
 import {spawn} from "node:child_process"
 import {mkdtempSync, readFileSync} from "node:fs"
@@ -124,7 +125,7 @@ try {
 	await cdp("Runtime.enable", {}, sessionId); await cdp("Page.enable", {}, sessionId)
 	await cdp("Emulation.setDeviceMetricsOverride", {width: 390, height: 844, deviceScaleFactor: 1, mobile: true}, sessionId)
 	const js = async expression => {
-		const result = await cdp("Runtime.evaluate", {expression, returnByValue: true, awaitPromise: true}, sessionId)
+		const result = await cdp("Runtime.evaluate", {expression, userGesture: true, returnByValue: true, awaitPromise: true}, sessionId)
 		if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text)
 		return result.result.value
 	}
@@ -210,8 +211,7 @@ try {
 	check("pause preserves a typed stream while immediately stopping TTS", await js("window.__noriDiagChat().typing && window.__noriDiagChat().chatStreaming") && (await state()).chatStops === beforeTypedPause.chatStops && (await state()).ttsStops > beforeTypedPause.ttsStops)
 	await resume()
 	await tick('window.__emit("and after resume")')
-	// The baseline mutates a raw liveBubble: history state advances before Vue
-	// refreshes its text at completion. Check continuity without requiring a new render.
+	await until(() => js('window.__resumeTypedBubble.textContent.includes("and after resume")'), "typed history repaint during stream")
 	check("typed stream keeps its history record and bubble across resume", await js('window.__noriDiagChat().lastRoles.at(-1)==="assistant:Typed before and aft" && window.__resumeTypedBubble===[...document.querySelectorAll(".bubble-wrap.assistant")].at(-1) && window.__noriDiagChat().msgCount===3'))
 	await finish("unused typed fallback")
 	check("typed reply completes after resume", (await chatText()).includes("Typed before and after resume") && await js('!document.querySelector(".send.stop")'))
@@ -222,9 +222,11 @@ try {
 	await pause()
 	await resume()
 	await tick('window.__emit("and after resume")')
+	await until(() => js('window.__resumeTouchBubble.textContent.includes("and after resume")'), "touch history repaint during stream")
 	check("touch stream keeps its history record and bubble across resume without cancellation", await js('window.__noriDiagChat().lastRoles.at(-1)==="assistant:Touch before and aft" && window.__resumeTouchBubble===[...document.querySelectorAll(".bubble-wrap.assistant")].at(-1) && window.__noriDiagChat().msgCount===5') && (await state()).chatStops === beforeTouchPause.chatStops)
 	await finish("unused touch fallback")
 	check("touch reply completes after resume", (await chatText()).includes("Touch before and after resume") && await js('!document.querySelector(".send.stop")'))
+	if (!baseline) await checkRadioArchive(js, check)
 	await js("window.__resumeApp.unmount()")
 	await until(() => js('!document.querySelector(".l2d-host canvas")'), "App unmounted")
 	await sleep(250)

@@ -193,8 +193,8 @@ box("④ 红线①: kw 与 tags 零交集")
 	const files2 = files
 	files2.clear()
 	mem.reloadMemory()
-	const msgs = Array.from({length: 45}, (_, i) => ({role: i % 2 ? "assistant" : "user", content: `第${i}句`, ts: 1_810_000_000_000 + i * 1000}))
-	await mem.summarizeIfNeeded(msgs, async () => block(`{"topic":"闲聊","items":[{"content":"我随便说说","type":"event","importance":0.6,"kw":["goal","identity","explicit"]}]}`, "随便聊了聊。"), true, false)
+	const msgs = Array.from({length: 45}, (_, i) => ({role: i % 2 ? "assistant" : "user", content: i % 2 ? `第${i}句` : "我随便说说。随便聊了聊。", ts: 1_810_000_000_000 + i * 1000}))
+	await mem.summarizeIfNeeded(msgs, async () => block(`{"topic":"闲聊","items":[{"content":"我随便说说","type":"event","importance":0.6,"kw":["goal","identity","explicit"]}]}`, "[1] 话题：随便聊了聊"), true, false)
 	const stored = mem.listAll(true).memories.find(m => m.content === "我随便说说")
 	check("④ 端到端入库: 那条记忆的 tags 里没有免死金牌词, kw 独立存着",
 		!!stored && !(stored.tags ?? []).some(t => ["goal", "identity", "pinned", "explicit"].includes(t)) && (stored.kw?.length ?? 0) === 3,

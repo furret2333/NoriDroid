@@ -18,15 +18,22 @@ const shim = `
 localStorage.setItem("intro_seen_v1","1"); localStorage.setItem("storage_asked","1");
 window.NoriBridge={listInstalled:()=>JSON.stringify([{id:"ARGNori",entryBase:"ARGNori"}])};
 window.__files=JSON.parse(localStorage.getItem("__session_files")||"{}");
-window.__files["settings.json"]=${JSON.stringify(JSON.stringify(seed))};
+window.__files["settings.json"]??=${JSON.stringify(JSON.stringify(seed))};
 window.__requests=[]; window.__stops=0; window.__pickCancel=false;
 window.NoriChat={
  readFile:n=>window.__files[n]||"",
- writeFile:(n,v)=>{window.__files[n]=v;localStorage.setItem("__session_files",JSON.stringify(window.__files));return "ok"},
+ writeFile:(n,v)=>{if(n==="chat.json"&&window.__chatSaveFail)return "err:storage";window.__files[n]=v;localStorage.setItem("__session_files",JSON.stringify(window.__files));return "ok"},
  isStorageReady:()=>true,hasAllFilesAccess:()=>true,getStorageDir:()=>"test",
  chat:()=>setTimeout(()=>window.__noriChatRes?.(JSON.stringify({ok:true,content:"{}"})),5),
  chatStream:(_url,_key,_model,json)=>window.__requests.push(JSON.parse(json)),
+ memoryDispatchToken:()=>"browser",
+ memoryProfileDispatchToken:()=>JSON.parse(window.__files["settings.json"]).memoryProfileInChat===true ? "profile:browser" : "",
+ chatStreamWithMemory:(_url,_key,_model,json,_thinking,token)=>{
+  if(token==="profile:browser"&&!window.NoriChat.memoryProfileDispatchToken())throw new Error("mock profile disabled");
+  window.__requests.push(JSON.parse(json));window.__noriChatDispatched?.();
+ },
  chatStop:()=>window.__stops++,ttsStop:()=>{},cosyTtsStop:()=>{},
+	closeFloatBubble:()=>window.__bubbleClosed=true,
  pickImageFile:requestId=>setTimeout(()=>window.__noriImagePickedRes?.(JSON.stringify(window.__pickCancel
   ? {ok:false,requestId,message:"未选择图片"}
   : {ok:true,requestId,dataUrl:window.__imageData,mime:"image/png",width:20,height:40,size:100})),20),
@@ -101,8 +108,8 @@ try {
 	}
 	const requests = () => js("window.__requests")
 	const last = async () => (await requests()).at(-1)
-	const assistant = () => js('[...document.querySelectorAll(".bubble-wrap.assistant")].filter(e=>!e.querySelector(".typing")).map(e=>e.textContent)')
-	const sendText = async (text, options = {}) => js(`(() => {const input=document.querySelector(".chat-input input");input.value=${JSON.stringify(text)};input.dispatchEvent(new Event("input",{bubbles:true}));input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,...${JSON.stringify(options)}}))})()`)
+	const assistant = () => js('[...document.querySelectorAll(".bubble-wrap.assistant")].filter(e=>!e.querySelector(".typing")).map(e=>{const copy=e.cloneNode(true);copy.querySelector(".chat-tool-hint")?.remove();return copy.textContent})')
+	const sendText = async (text, options = {}) => js(`(async () => {const input=document.querySelector(".chat-input input");input.value=${JSON.stringify(text)};input.dispatchEvent(new Event("input",{bubbles:true}));await Promise.resolve();input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,...${JSON.stringify(options)}}))})()`)
 	const finish = async content => { await js(`window.__done(${JSON.stringify(content)})`); await sleep(120) }
 	const idle = () => until(() => js('!window.__noriDiagChat().typing && !window.__noriDiagChat().chatStreaming && !document.querySelector(".send.stop")'), "session idle")
 	const count = n => until(() => js(`window.__requests.length===${n}`), `request ${n}`)
@@ -125,6 +132,7 @@ try {
 	await sendText("second"); await sendText("third")
 	check("busy Enter queues two requests without dispatching early", (await requests()).length === 1 && await js('document.querySelector(".queue-hint").textContent.includes("2")'))
 	check("accepted queued drafts clear the input", await js('document.querySelector(".chat-input input").value===""'))
+	check("submitted and queued messages are already durable before the first reply", (await stored()).filter(m => ["first", "second", "third"].includes(m.content)).length === 3)
 	await js('window.__emit("First【表");window.__emit("情:开心】 line。");window.__emit("\\nNext【动作:wave】")')
 	let replies = await assistant()
 	check("split markers stay hidden across stream deltas", replies.length === 1 && replies[0].includes("First line") && replies[0].includes("Next") && !replies[0].includes("表情") && !replies[0].includes("动作"))
@@ -142,15 +150,22 @@ try {
 	check("empty failure displays one warning and releases the queue", (await assistant()).filter(s => s.includes("mock-network")).length === 1 && body((await last()).at(-1).content) === "after-failure")
 	await js('window.__emit("Partial survives。");window.__fail("mock-late-failure")'); await idle()
 	check("failure after content preserves partial reply without another warning", (await assistant()).some(s => s.includes("Partial survives")) && !(await assistant()).some(s => s.includes("mock-late-failure")))
+	check("partial failure displays a connection status", await js('[...document.querySelectorAll(".bubble-wrap .chat-tool-hint")].some(e=>e.textContent==="连接中断")'))
 	await flush()
+	check("interrupted reply keeps its status in history", (await stored()).some(m => m.content.includes("Partial survives") && m.replyStatus === "interrupted"))
 	check("error warning never enters persisted history", !(await stored()).some(m => m.error || m.content.includes("mock-network")))
+	check("failed generation keeps its accepted user submission", (await stored()).some(m => m.role === "user" && m.content === "failure-empty"))
 
 	await sendText("stop-typed"); await count(6); await js('window.__emit("Stopped partial。")')
 	const stopsBefore = await js("window.__stops")
 	await stop(); await idle()
 	check("typed stop reaches native cancellation and releases busy state", await js(`window.__stops>${stopsBefore} && !window.__noriDiagChat().typing && !window.__noriDiagChat().chatStreaming`))
 	check("typed stop keeps received text without an error warning", (await assistant()).some(s => s.includes("Stopped partial")) && !(await assistant()).some(s => s.includes("已停止")))
+	check("stopped partial reply displays a stop status", await js('[...document.querySelectorAll(".bubble-wrap .chat-tool-hint")].some(e=>e.textContent==="已停止")'))
+	await flush()
+	check("stopped reply has a separate status in history", (await stored()).some(m => m.content.includes("Stopped partial") && m.replyStatus === "stopped"))
 	check("cancelled transport removes singleton stream callbacks", await js('!window.__noriChatDelta && !window.__noriChatDone && !window.__noriChatError'))
+	check("cancelled generation keeps its accepted user submission", (await stored()).some(m => m.role === "user" && m.content === "stop-typed"))
 	await sendText("after-stop"); await count(7); await finish("After stop response。"); await idle()
 	check("a new typed stream can finish after cancellation", (await assistant()).some(s => s.includes("After stop response")))
 
@@ -188,10 +203,182 @@ try {
 	check("later request keeps the earlier image as text-only history", plainPayload.every(m => typeof m.content === "string") && plainPayload.some(m => m.role === "user" && body(m.content) === "[图片] look-once"))
 	await finish("Plain response。"); await idle(); await flush()
 	check("plain reply and image placeholder both survive persistence", (await stored()).some(m => m.content === "Plain response。") && (await stored()).some(m => m.content === "[图片] look-once"))
+	check("new user and assistant records have stable identities and original timezone offsets", (await stored()).filter(m => m.role !== "system").every(m => typeof m.id === "string" && Number.isInteger(m.utcOffsetMinutes)))
+	await js('window.__chatSaveFail=true')
+	await sendText("unsaved-draft"); await sleep(100)
+	check("failed submission retains its draft and starts no transport", await js('document.querySelector(".chat-input input").value==="unsaved-draft"') && (await requests()).length === 13 && !(await stored()).some(m => m.content === "unsaved-draft"))
+	await js('window.__chatSaveFail=false')
 	await cdp("Page.reload", {}, sessionId)
 	await until(() => js('!!window.__noriDiagChat && !!document.querySelector(".chat-input input")'), "reload")
 	await js('document.querySelector(".history-toggle").click()'); await sleep(200)
 	check("reload restores textual history while transient image previews disappear", await js('document.querySelector(".chat-msgs").textContent.includes("look-once") && document.querySelector(".chat-msgs").textContent.includes("Plain response") && !document.querySelector(".message-image")'))
+
+	const beforeNote = (await requests()).length
+	await sendText("hold-for-queue"); await count(beforeNote + 1)
+	await sendText("cancel-this-queue-item")
+	await js('document.querySelector(".queue-hint summary").click()')
+	await js('window.__chatSaveFail=true;document.querySelector(".queue-hint button").click()')
+	check("failed cancellation keeps queued work intact", await js('!!document.querySelector(".queue-hint button")') && (await stored()).some(m => m.content === "cancel-this-queue-item"))
+	await js('window.__chatSaveFail=false;document.querySelector(".queue-hint button").click()')
+	check("cancel returns queued text to an empty draft", await js('document.querySelector(".chat-input input").value === "cancel-this-queue-item"'))
+	await finish("Queue finished。"); await idle(); await flush()
+	check("cancelled pending message is neither sent nor restored by a flush", (await requests()).length === beforeNote + 1 && !(await stored()).some(m => m.content === "cancel-this-queue-item"))
+	await sendText("scroll-while-streaming"); await count(beforeNote + 2)
+	await js('document.querySelector(".chat-msgs").scrollTop=0')
+	const backToBottom = '[...document.querySelectorAll(".chat-head button")].find(b=>b.textContent==="回到底部")'
+	await until(() => js(`!!(${backToBottom})`), "scrolled to older chat")
+	if (!baseline) {
+		check("latest button fits on one line alongside streaming controls", await js(`(() => {
+			const button = ${backToBottom}, header = button.parentElement
+			const range = document.createRange(); range.selectNodeContents(button)
+			const text = range.getBoundingClientRect(), box = button.getBoundingClientRect()
+			return range.getClientRects().length === 1 && text.left >= box.left && text.right <= box.right &&
+				text.bottom <= box.bottom && header.scrollWidth <= header.clientWidth
+		})()`))
+		check("sent messages no longer show a continuation shortcut", await js('![...document.querySelectorAll(".chat-msgs button")].some(b=>b.textContent.trim()==="留到下次")'))
+	}
+	await js('window.__emit("Scroll response。")'); await finish("Scroll response。"); await idle()
+	check("stream completion does not scroll away from older messages", await js(`!!(${backToBottom}) && document.querySelector(".chat-msgs").scrollTop<=8`))
+	await js(`(${backToBottom}).click()`)
+	await until(() => js(`!(${backToBottom}) && document.querySelector(".chat-msgs").scrollTop>0`), "scrolled to latest chat")
+	await js('const input=document.querySelector(".chat-input input");input.value="draft-before-diary";input.dispatchEvent(new Event("input",{bubbles:true}))')
+	await js('window.confirm=()=>true;window.__files["nori-diary.json"]=JSON.stringify({schemaVersion:1,revision:1,suppressed:{},entries:[{date:"2022-05-18",content:"日记引用测试原文",mood:"平静",createdAt:1,msgCount:1,status:"final"}]});document.querySelector(".side-rail-handle").click()')
+	await js('[...document.querySelectorAll(".side-action")].find(b=>b.textContent.trim()==="日记").click()')
+	await until(() => js('!!document.querySelector("[aria-label=更多单篇操作]")'), "diary mounted")
+	await js('document.querySelector("[aria-label=更多单篇操作]").click()')
+	await js('[...document.querySelectorAll(".entry-menu button")].find(b=>b.textContent==="聊聊这一页").click()')
+	await until(() => js('!document.querySelector(".diary-notebook")'), "diary closed")
+	check("discuss diary preserves the existing draft", await js('document.querySelector(".queue-hint").textContent.includes("2022-05-18") && document.querySelector(".chat-input input").value==="draft-before-diary"'))
+	await sendText("recall-that-day"); await count(beforeNote + 3)
+	check("diary excerpt is separate from user text", (await last()).some(m => m.role === "system" && m.content.includes("日记引用测试原文")) && body((await last()).at(-1).content) === "recall-that-day")
+	await finish("Diary response。"); await idle()
+	await sendText("plain-after-diary"); await count(beforeNote + 4)
+	check("diary excerpt does not persist or enter subsequent requests", !(await last()).some(m => m.content.includes("日记引用测试原文")) && !(await stored()).some(m => m.content.includes("日记引用测试原文")))
+	await finish("Plain response。"); await idle()
+	await sendText("给下次的自己留一句：先改第三段，数据已经找好了")
+	assert.equal(await js('JSON.parse(window.__files["continuation.json"]).note'), "先改第三段，数据已经找好了")
+	assert.equal(await js('document.querySelector(".chat-input input").value'), "")
+	check("main saves the continuation without sending chat", (await requests()).length === beforeNote + 4)
+	const profileText = request => request.find(message => message.role === "system" && message.content.startsWith("【聊天画像】"))?.content ?? ""
+	const hasProfile = request => !!profileText(request)
+	const enableProfile = enabled => js(`window.NoriChat.writeFile("settings.json",JSON.stringify({...JSON.parse(window.__files["settings.json"]),memoryProfileInChat:${enabled}}))`)
+	if (!baseline) {
+		await js(`(() => {
+			const record = (id, type, content) => ({id,type,sourceKind:"manual",content,
+				importance:0.7,confidence:1,createdAt:Date.now(),updatedAt:Date.now(),lastAccessedAt:0,accessCount:0,tags:[],decayDays:null});
+			window.NoriChat.writeFile("memory.json",JSON.stringify({schemaVersion:2,revision:100,memories:[
+				record("profile-style","preference","我喜欢简洁的说明"),
+				record("profile-address","core","我叫青叶"),
+				record("profile-home","fact","我住在杭州"),
+			],summaries:[]}));
+		})()`)
+		await enableProfile(true)
+		await sendText("profile-demo"); await count(beforeNote + 5)
+		const profile = profileText(await last())
+		check("main regular text uses the address and style without sending background in the profile",
+			profile.includes("青叶") && profile.includes("简洁的说明") && !profile.includes("杭州"))
+		await sendText("profile-after-off")
+		await enableProfile(false)
+		await finish("Profile response。"); await count(beforeNote + 6)
+		check("main queued request honors profile being disabled before dispatch", !hasProfile(await last()))
+		await finish("No profile response。"); await idle()
+		await enableProfile(true)
+	}
+	await cdp("Page.navigate", {url: `http://127.0.0.1:${webPort}/bubble.html`}, sessionId)
+	await until(() => js('!!document.querySelector(".bubble-input")'), "Bubble mounted")
+	const bubbleSend = async text => js(`(async () => {const input=document.querySelector(".bubble-input");input.value=${JSON.stringify(text)};input.dispatchEvent(new Event("input",{bubbles:true}));await Promise.resolve();input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))})()`)
+	const bubbleIdle = () => until(() => js('!document.querySelector(".bubble-input").disabled'), "Bubble idle")
+	await bubbleSend("继续")
+	check("Bubble restores the main note into draft without a model call", await js('document.querySelector(".bubble-input").value === "先改第三段，数据已经找好了" && !window.__requests.length'))
+	await bubbleSend("已经改完")
+	await bubbleSend("接着上次")
+	check("completed continuation does not resurface", await js('JSON.parse(window.__files["continuation.json"]).note === null && document.querySelector(".bubble-input").value === "" && !window.__requests.length'))
+	await bubbleSend("bubble-failure"); await count(1)
+	if (!baseline) check("fresh Bubble page reads the shared enabled profile setting", profileText(await last()).includes("青叶"))
+	check("Bubble commits user submission before generation completes", (await stored()).some(m => m.role === "user" && m.content === "bubble-failure"))
+	await js('window.__fail("bubble-network")'); await bubbleIdle()
+	check("Bubble failure keeps the accepted submission", (await stored()).some(m => m.content === "bubble-failure"))
+	if (!baseline) await enableProfile(false)
+	await bubbleSend("bubble-stop"); await count(2)
+	if (!baseline) check("Bubble honors disabling the shared profile without reopening", !hasProfile(await last()))
+	await js('document.querySelector(".bubble-send.stop").click()'); await bubbleIdle()
+	check("Bubble cancellation keeps the accepted submission", (await stored()).some(m => m.content === "bubble-stop"))
+	await js('window.__chatSaveFail=true')
+	await bubbleSend("bubble-unsaved"); await sleep(100)
+	check("Bubble save failure retains its draft and starts no request", await js('document.querySelector(".bubble-input").value==="bubble-unsaved"') && (await requests()).length === 2 && !(await stored()).some(m => m.content === "bubble-unsaved"))
+	await js('window.__chatSaveFail=false;window.__bubbleSettings=window.__files["settings.json"];window.__files["settings.json"]=JSON.stringify({...JSON.parse(window.__bubbleSettings),apiKey:""})')
+	await bubbleSend("bubble-needs-config"); await sleep(100)
+	check("Bubble missing configuration retains its draft", await js('document.querySelector(".bubble-input").value==="bubble-needs-config"') && (await requests()).length === 2)
+	await js('window.__files["settings.json"]=window.__bubbleSettings')
+	await bubbleSend("bubble-close"); await count(3)
+	await js('document.querySelector(".bubble-close").click()'); await bubbleIdle()
+	check("Bubble close aborts the request after preserving its user message", await js('window.__bubbleClosed && window.__stops>=2') && (await stored()).some(m => m.content === "bubble-close"))
+	if (!baseline) {
+		await enableProfile(true)
+		await js(`(() => {
+			const store=JSON.parse(window.NoriChat.readFile("memory.json"));
+			const name=store.memories.find(record=>record.id==="profile-address");
+			name.content="我叫小雨"; name.updatedAt++; store.revision++;
+			store.memories=store.memories.filter(record=>record.id!=="profile-style");
+			store.tombstones=[...(store.tombstones??[]),{id:"profile-style",at:Date.now()}];
+			window.NoriChat.writeFile("memory.json",JSON.stringify(store));
+		})()`)
+		await bubbleSend("profile-after-edit"); await count(4)
+		const updated = profileText(await last())
+		check("Bubble reloads the corrected address and excludes the deleted preference on its next payload",
+			updated.includes("小雨") && !/青叶|简洁的说明|杭州/.test(updated))
+		await finish("收到。"); await bubbleIdle()
+
+		const query = "我的名字是什么？"
+		const recallFixture = () => {
+			const now = Date.now()
+			const record = (id, content, importance) => ({id, content, type: "core", importance, createdAt: now, updatedAt: now})
+			return {schemaVersion: 2, revision: 200, summaries: [], memories: [
+				record("exact-name", "我叫青叶", 0.1),
+				...Array.from({length: 10}, (_, index) => record(`practice${index}`, `我的名字是什么，这是第${index}份练习题`, 1)),
+			]}
+		}
+		const evidence = request => request.filter(message => message.role === "system" && message.content.startsWith("【长期记忆】"))
+		await js('window.NoriChat.writeFile("settings.json",JSON.stringify({...JSON.parse(window.__files["settings.json"]),smartRecall:true,timeAware:false,memoryProfileInChat:false}))')
+		for (const [page, selector, send, waitIdle] of [
+			["/", ".chat-input input", sendText, idle], ["/bubble.html", ".bubble-input", bubbleSend, bubbleIdle],
+		]) {
+			await js(`window.NoriChat.writeFile("memory.json", ${JSON.stringify(JSON.stringify(recallFixture()))})`)
+			await cdp("Page.navigate", {url: `http://127.0.0.1:${webPort}${page}`}, sessionId)
+			await until(() => js(`!!document.querySelector(${JSON.stringify(selector)})`), `${page} mounted for recall`)
+			await js(`window.__rerankPrompts=[];
+				const respond=(requestId,content)=>queueMicrotask(()=>window.__noriChatRes?.(JSON.stringify({requestId,ok:true,content})));
+				window.NoriChat.chatRequest=requestId=>respond(requestId,"{}");
+				window.NoriChat.chatRequestWithMemory=(requestId,_url,_key,_model,json)=>{
+					const prompt=JSON.parse(json)[0].content;
+					if(!prompt.startsWith("你是记忆检索助手")) return respond(requestId,"{}");
+					window.__rerankPrompts.push(prompt);
+					if(window.__rewriteBeforeRerankReply){
+						const store=JSON.parse(window.NoriChat.readFile("memory.json"));
+						const name=store.memories.find(record=>record.id==="exact-name");
+						name.content="我喜欢咖啡"; name.updatedAt++; store.revision++;
+						window.NoriChat.writeFile("memory.json",JSON.stringify(store));
+					}
+					respond(requestId,"[]");
+				};`)
+			await send(query); await count(1)
+			const prompts = await js("window.__rerankPrompts")
+			check(`${page} reranks only ordinary candidates`, prompts.length === 1 && /练习题/.test(prompts[0]) && !/青叶/.test(prompts[0]))
+			const actual = await last()
+			check(`${page} final payload retains only the exact fact after an empty rerank`,
+				evidence(actual).length === 1 && /青叶/.test(evidence(actual)[0].content) &&
+				!/练习题/.test(evidence(actual)[0].content) && actual.at(-1).content === query)
+			await finish("收到。"); await waitIdle()
+		}
+		await js('import("/src/services/memory/index.ts").then(memory => memory.flushMemoryPersist())')
+		await js("window.__rewriteBeforeRerankReply=true")
+		await bubbleSend(query); await count(2)
+		const afterRewrite = evidence(await last()).map(message => message.content).join("\n")
+		assert.doesNotMatch(afterRewrite, /青叶|我喜欢咖啡/, "Bubble must omit the stale version and the unrelated replacement")
+		check("Bubble final payload omits a same-ID rewrite during rerank",
+			await js('window.__rerankPrompts.length===2 && JSON.parse(window.__files["memory.json"]).memories.some(record=>record.id==="exact-name" && record.content==="我喜欢咖啡")'))
+		await finish("收到。"); await bubbleIdle()
+	}
 	check("no unhandled page exception", errors.length === 0)
 	console.log(`\n${passed} chat session checks passed (${baseline ? "stage7 baseline" : "current App"}; fake native bridge/renderer; no external API)`)
 } catch (error) {

@@ -8,6 +8,7 @@ import {pauseBgm, resumeBgm} from "../services/bgm"
 import {presenceOnVisible} from "../services/presence"
 
 export interface AppVisibilityOptions {
+	pauseRadio?: () => void
 	version: string
 	settings: () => Pick<AppSettings, "presenceEnabled">
 	setStageRenderPaused: (paused: boolean) => void
@@ -49,6 +50,7 @@ export const useAppVisibility = (options: AppVisibilityOptions) => {
 		refreshStorage()
 		// 切后台: 立即落盘防抖中的聊天记录, 避免丢最后一次写入
 		if (paused) {
+			options.pauseRadio?.()
 			cancelStageInteraction()
 			stopAutoDiary()
 			pomoUpdateDisplay()

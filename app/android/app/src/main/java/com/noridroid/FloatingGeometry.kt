@@ -8,6 +8,33 @@ data class FloatingBounds(val left: Int, val top: Int, val right: Int, val botto
 
 data class FloatingFrame(val x: Int, val y: Int, val width: Int, val height: Int)
 
+enum class DockEdge { LEFT, RIGHT }
+
+/** A slow placement near an edge and a fast diagonal drag remain ordinary drags. */
+fun pushedDockEdge(x: Float, dx: Float, dy: Float, speedX: Float, screen: FloatingBounds, density: Float): DockEdge? {
+    if (kotlin.math.abs(dx) < 38 * density || kotlin.math.abs(dx) < 1.4f * kotlin.math.abs(dy)) return null
+    val band = 32 * density
+    val speed = 440 * density
+    return when {
+        x <= screen.left + band && dx < 0 && speedX <= -speed -> DockEdge.LEFT
+        x >= screen.right - band && dx > 0 && speedX >= speed -> DockEdge.RIGHT
+        else -> null
+    }
+}
+
+/** Fit the greeting above the visible model, or underneath when near the status bar. */
+fun placeFloatGreeting(model: FloatingBounds, screen: FloatingBounds, width: Int, height: Int, gap: Int): FloatingFrame {
+    val left = model.left.coerceIn(screen.left, screen.right)
+    val right = model.right.coerceIn(screen.left, screen.right)
+    val centered = (left + right - width) / 2
+    val above = model.top - height - gap
+    if (above >= screen.top) return fitFloatingWindow(centered, above, width, height, screen)
+    val below = model.bottom + gap
+    if (below + height <= screen.bottom) return fitFloatingWindow(centered, below, width, height, screen)
+    val x = if (screen.right - right >= left - screen.left) right + gap else left - gap - width
+    return fitFloatingWindow(x, model.top, width, height, screen)
+}
+
 data class FloatingModelGeometry(
     val generation: Long, val revision: Long, val width: Int, val height: Int,
     val crop: IntArray, val hit: IntArray, val feet: Int, val precise: Boolean,

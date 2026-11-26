@@ -1,7 +1,7 @@
 <template>
 	<div class="tts-page">
 		<div class="tts-top">
-			<span class="tts-title">语音合成</span>
+			<span class="tts-title">{{ guided ? '新手教程 · 配置语音' : '语音合成' }}</span>
 			<button class="x" @click="emit('close')">✕</button>
 		</div>
 		<div class="tts-body">
@@ -182,7 +182,8 @@
 					<button class="btn ripple" :disabled="model.ttsTesting" @click="model.doTestTTS">{{ model.ttsTesting ? "测试中…" : "测试并试听" }}</button>
 					<button class="btn ripple" v-if="speaking" @click="emit('stop')">停止朗读</button>
 				</div>
-				<button class="btn ripple primary" @click="emit('save')">保存设置</button>
+				<p v-if="guideError" role="alert" class="hint bad">{{ guideError }}</p>
+				<button class="btn ripple primary" @click="emit('save')">{{ guided ? '保存语音并继续' : '保存设置' }}</button>
 				<div v-if="model.ttsMsg" class="hint" :class="{ok: model.ttsMsgOk, bad: !model.ttsMsgOk}">{{ model.ttsMsg }}</div>
 			</div>
 		</div>
@@ -195,7 +196,7 @@ import type {VoiceSettingsModel} from "../composables/useVoiceSettings"
 import {FISH_MODELS, FISH_FORMATS, FISH_LATENCIES} from "../services/tts/fishaudio"
 import {COSY_MODELS} from "../services/tts/cosyvoice"
 
-defineProps<{cfg: AppSettings; model: VoiceSettingsModel; speaking: boolean}>()
+defineProps<{cfg: AppSettings; model: VoiceSettingsModel; speaking: boolean; guided?: boolean; guideError?: string}>()
 const emit = defineEmits<{
 	close: []
 	volumeChange: []

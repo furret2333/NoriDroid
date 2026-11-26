@@ -48,3 +48,7 @@ tmp-patch-report.txt
 
 # ---- 在线人数计数服务（services/presence）本地状态 ----
 services/presence/.wrangler/
+# Memory V3.6.3 synthetic verification bundles and pre-run snapshots.
+/app/android/web-src/tmp-memcheck/_v363-*/
+/app/android/web-src/tmp-memcheck/_daily-*
+/app/android/web-src/tmp-memcheck/daily-chat-agent-note.md

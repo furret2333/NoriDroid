@@ -60,6 +60,7 @@ const createSettingsState = () => ({
 	memoryAutoTuneExamples: false,
 	/** 记忆诊断日志 (默认关; 只留内存, 导出才落盘 —— 见 P1「观测闭环」) */
 	memoryDiagnostics: false,
+	memoryProfileInChat: false,
 	smartRecall: true,
 	emotionLlm: true,
 	/** DeepSeek 思考模式: **默认开**（2026-10-02 用户纠正）。服务端默认也是开的,
@@ -76,6 +77,7 @@ const createSettingsState = () => ({
 })
 
 export type AppSettings = ReturnType<typeof createSettingsState>
+export type ChatConnection = Pick<AppSettings, "baseUrl" | "apiKey" | "model">
 
 export interface AppSettingsOptions {
 	nativeDpr: () => number
@@ -140,6 +142,7 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 		cfg.memoryRealtimeExtract = s.memoryRealtimeExtract === true
 		cfg.memoryAutoTuneExamples = s.memoryAutoTuneExamples === true
 		cfg.memoryDiagnostics = s.memoryDiagnostics === true
+		cfg.memoryProfileInChat = s.memoryProfileInChat === true
 		cfg.smartRecall = s.smartRecall !== false
 		cfg.emotionLlm = s.emotionLlm !== false
 		/* 思考模式: 2026-10-02 用户纠正为**默认开**。
@@ -157,12 +160,12 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 		cfg.presenceEnabled = s.presenceEnabled !== false
 	}
 
-	const persistSettings = (): string => {
+	const writeSettings = (connection: ChatConnection): string => {
 		const raw = saveSettingsRaw({
 	        pomo: normalizePomo(options.pomo()),
-			apiKey: cfg.apiKey,
-			baseUrl: cfg.baseUrl,
-			model: cfg.model,
+			apiKey: connection.apiKey,
+			baseUrl: connection.baseUrl,
+			model: connection.model,
 			live2dModel: cfg.live2dModel || "",
 			bubbleScale: Number(cfg.bubbleScale) || 1,
 			bubbleWidth: Number(cfg.bubbleWidth) || 82,
@@ -207,6 +210,7 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 			memoryRealtimeExtract: !!cfg.memoryRealtimeExtract,
 			memoryAutoTuneExamples: !!cfg.memoryAutoTuneExamples,
 			memoryDiagnostics: !!cfg.memoryDiagnostics,
+			memoryProfileInChat: cfg.memoryProfileInChat === true,
 			smartRecall: !!cfg.smartRecall,
 			emotionLlm: !!cfg.emotionLlm,
 			deepseekThinking: !!cfg.deepseekThinking,
@@ -225,5 +229,11 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 		return raw
 	}
 
-	return {cfg, hydrateSettings, persistSettings}
+	const persistSettings = (): string => writeSettings(cfg)
+	const saveChatConnection = (connection: ChatConnection): string => {
+		const result = writeSettings(connection)
+		if (result === "ok") Object.assign(cfg, connection)
+		return result
+	}
+	return {cfg, hydrateSettings, persistSettings, saveChatConnection}
 }

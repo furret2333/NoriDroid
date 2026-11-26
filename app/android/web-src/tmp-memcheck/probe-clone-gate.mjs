@@ -169,22 +169,16 @@ try {
 	await send("Page.reload", {}, sessionId)
 	await sleep(4300)
 	await evalJs(FAKE)
-	// 翻到最后一步
-	for (let i = 0; i < 10; i += 1) {
-		const done = await evalJs(`(() => { const b = [...document.querySelectorAll(".intro-btns button")].find(x => /开始使用/.test(x.textContent)); return !!b })()`)
-		if (done) break
-		await evalJs(`document.querySelector(".intro-btns .intro-next")?.click()`)
-		await sleep(320)
-	}
+	await evalJs(`document.querySelector(".intro-body summary")?.click()`)
 	const steamBtn = await evalJs(`(() => { const b = document.querySelector(".intro-steam"); return b ? b.textContent.trim() : null })()`)
-	check("⑭ 引导最后一步有「加入 Steam 愿望单」", steamBtn !== null && /Steam/.test(steamBtn), String(steamBtn))
+	check("⑭ 引导致谢有「加入 Steam 愿望单」", steamBtn !== null && /Steam/.test(steamBtn), String(steamBtn))
 	await evalJs(`document.querySelector(".intro-steam")?.click()`)
 	await sleep(400)
 	const opened = await evalJs(`window.__opened || []`)
 	check("⑮ 点击后走原生 openExternal 且 URL 正确", opened[0] === STEAM, JSON.stringify(opened))
 	/* 项目仓库：与愿望单同款的一键跳转（2026-10-02 用户要求） */
 	const repoBtn = await evalJs(`(() => { const b = document.querySelector(".intro-repo"); return b ? b.textContent.trim() : null })()`)
-	check("⑳ 引导最后一步有「项目仓库」一键跳转按钮", repoBtn !== null && /仓库/.test(repoBtn), String(repoBtn))
+	check("⑳ 引导致谢有「项目仓库」一键跳转按钮", repoBtn !== null && /仓库/.test(repoBtn), String(repoBtn))
 	await evalJs(`document.querySelector(".intro-repo")?.click()`)
 	await sleep(400)
 	const opened2 = await evalJs(`window.__opened || []`)

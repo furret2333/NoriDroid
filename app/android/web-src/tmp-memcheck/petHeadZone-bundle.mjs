@@ -1,4 +1,4 @@
-// ../src/services/live2d/petHeadZone.ts
+// src/services/live2d/petHeadZone.ts
 var SKULL_TOP_BAND = 0.6;
 var HEAD_TOP_EPS_RATIO = 0.03;
 var clamp01 = (v) => Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0;

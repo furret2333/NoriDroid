@@ -34,6 +34,7 @@ let volume = 0.35
 let gestureHooked = false
 let state: BgmState = "missing"
 let downloadPct = 0
+let playbackHeld = false
 let wantPlay = false // 已开启且应处于播放中 (含下载完成待起播)
 /**
  * TTS 闪避 (ducking): Nori 开口朗读时把背景音乐压到 **60%**, 说完恢复。
@@ -242,7 +243,7 @@ const hookGestureRetry = (): void => {
 	const retry = (): void => {
 		window.removeEventListener("pointerdown", retry)
 		gestureHooked = false
-		if (enabled && wantPlay && audioEl) void audioEl.play().catch(() => { /* 仍被拦则等下一次手势 */ })
+		if (!playbackHeld && enabled && wantPlay && audioEl) void audioEl.play().catch(() => { /* 仍被拦则等下一次手势 */ })
 	}
 	window.addEventListener("pointerdown", retry, {once: true})
 }
@@ -253,7 +254,7 @@ const startPlayback = (): void => {
 	const t = BGM_TRACKS.find(x => x.id === currentId) ?? BGM_TRACKS[0]
 	a.src = `/bgm-local/${t.file}`
 	a.volume = volume
-	void a.play().catch(() => hookGestureRetry())
+	if (!playbackHeld) void a.play().catch(() => hookGestureRetry())
 }
 
 /**
@@ -329,7 +330,7 @@ export const nextBgmTrack = (): string => {
 	const t = BGM_TRACKS.find(x => x.id === next) ?? BGM_TRACKS[0]
 	a.src = `/bgm-local/${t.file}`
 	a.volume = volume
-	void a.play().catch(() => hookGestureRetry())
+	if (!playbackHeld) void a.play().catch(() => hookGestureRetry())
 	return next
 }
 
@@ -339,10 +340,12 @@ export const setBgmVolume = (v: number): void => {
 }
 
 export const pauseBgm = (): void => {
+	playbackHeld = true
 	audioEl?.pause()
 }
 
 export const resumeBgm = (): void => {
+	playbackHeld = false
 	if (enabled && wantPlay && state === "ready" && audioEl) void audioEl.play().catch(() => hookGestureRetry())
 }
 

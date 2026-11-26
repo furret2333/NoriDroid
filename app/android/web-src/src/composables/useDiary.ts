@@ -71,11 +71,14 @@ export const useDiary = (config: () => DiaryConfig, conversationBusy: () => bool
 		controller = new AbortController()
 		const signal = controller.signal
 		try {
-			const r = await createDiaryDraft(date, async (system, material) => {
+			const r = await createDiaryDraft(date, async (system, material, prepare) => {
 				const response = await sendChat(cfg.baseUrl, cfg.apiKey, cfg.model, [
 					{role: "system", content: system, ts: Date.now()},
 					{role: "user", content: material ?? "", ts: Date.now()},
-				], false, {signal})
+				], false, {signal, prepareMessages: () => {
+					const fresh = prepare?.() ?? {system, material: material ?? ""}
+					return [{role: "system", content: fresh.system, ts: Date.now()}, {role: "user", content: fresh.material, ts: Date.now()}]
+				}})
 				if (!response.ok) throw new Error(response.message || "模型请求失败，请检查网络后重试")
 				return response.content ?? ""
 			}, signal)

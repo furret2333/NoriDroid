@@ -5,7 +5,7 @@
 			<button type="button" role="tab" :aria-selected="settingsTab === 'advanced'" :class="{active: settingsTab === 'advanced'}" @click="settingsTab = 'advanced'">进阶设置</button>
 		</div>
 		<button v-if="settingsTab === 'basic'" class="settings-intro-entry settings-basic-intro btn ripple intro-open" @click="emit('introOpen')">
-			<span class="settings-intro-copy"><b>新手教程 / 致谢</b><small>快速了解 Nori 的功能和设置</small></span>
+			<span class="settings-intro-copy"><b>新手教程 / 致谢</b><small>配置文字聊天，和 Nori 说上第一句话</small></span>
 			<span class="settings-entry-arrow" aria-hidden="true">→</span>
 		</button>
 		<div v-if="settingsTab === 'basic'" class="settings-basic-grid">
@@ -25,6 +25,7 @@
 					<div class="model-pick">
 						<select v-model="cfg.model">
 							<option value="" disabled>— 选择模型 —</option>
+							<option v-if="cfg.model && !modelOptions.includes(cfg.model)" :value="cfg.model">{{ cfg.model }}</option>
 							<option v-for="md in modelOptions" :key="md" :value="md">{{ md }}</option>
 						</select>
 						<button class="mini ripple" @click="emit('refreshModels')">加载模型</button>
@@ -177,6 +178,7 @@
 		<div class="model-pick">
 			<select v-model="cfg.model">
 				<option value="" disabled>— 选择模型 —</option>
+				<option v-if="cfg.model && !modelOptions.includes(cfg.model)" :value="cfg.model">{{ cfg.model }}</option>
 				<option v-for="md in modelOptions" :key="md" :value="md">{{ md }}</option>
 			</select>
 			<button class="mini ripple" @click="emit('refreshModels')">加载模型</button>
@@ -433,7 +435,7 @@
 	</div>
 	<div class="settings-row">
 		<div class="row-inline label-only">悬浮窗触摸手势</div>
-			<div class="hint">· 轻点 Nori 身体 → 打开聊天窗口<br />· 按住并移动 → 直接拖动桌宠，允许把留白和部分模型移出屏幕<br />· 在窗口内双指捏合 → 等比调整大小<br />· 拖动和点按都会重置待机计时<br />· 聊天窗口：拖 ≡ 标题栏移动，双指捏合缩放，点锁形图标固定位置和大小，点 × 关闭<br />· 只有点击输入框才唤起键盘</div>
+			<div class="hint">轻点打招呼，点气泡里的「聊天」继续。按住不动，她会往指尖靠一靠。<br />慢拖可以摆位置，双指捏合可以缩放。往左或右屏边快推就能收起，点露出的衣角回到原位。<br />聊天窗口可拖 ≡ 移动、双指缩放，点锁固定，点 × 关闭。点输入框才会唤起键盘。</div>
 	</div>
 			</div>
 		</details>
@@ -1081,13 +1083,6 @@ const l2dFpsLabel = (v: number): string => (v === 0 ? "不限" : String(v))
 	background: var(--px-panel-2);
 	color: var(--px-white); font-size: 14px;
 	border: var(--ui-line-w) solid var(--ui-line-c);
-	/* 像素凸起 (网页版 .pixel-btn-primary 同款配方):
-	   亮上左 + 暗下右 + 硬投影, 按下时反转 —— 这是"能一眼看出换了风格"的关键 */
-	box-shadow: inset 2px 2px 0 0 var(--ui-hi), inset -2px -2px 0 0 var(--ui-lo), 0 var(--ui-lift) 0 0 var(--ui-lo), var(--ui-shadow);
-	&:active {
-		transform: translateY(2px);
-		box-shadow: var(--ui-press), 0 calc(var(--ui-lift) / 2) 0 0 var(--ui-lo);
-	}
 }
 
 .btn-row {
@@ -1105,8 +1100,28 @@ const l2dFpsLabel = (v: number): string => (v === 0 ? "不限" : String(v))
 	border-color: rgba(127, 212, 230, 0.16);
 }
 
-.settings-tide .settings-entry-button {
-	background: linear-gradient(105deg, rgba(127, 212, 230, 0.18), rgba(126, 224, 194, 0.1));
-	border-color: rgba(127, 212, 230, 0.34);
+.settings-shell {
+	--glass-wash: rgba(193, 213, 240, .08);
+	--glass-rim: rgba(213, 231, 248, .22);
+	&.settings-tide { --glass-wash: rgba(102, 201, 205, .1); --glass-rim: rgba(146, 220, 224, .27); }
+	button {
+		color: var(--fg);
+		border: 1px solid var(--glass-rim);
+		border-radius: 12px;
+		background: linear-gradient(152deg, rgba(255,255,255,.09), transparent 65%), var(--glass-wash);
+		box-shadow: inset 0 1px 0 rgba(255,255,255,.13), 0 2px 5px rgba(4,14,24,.12);
+		transition: transform 130ms ease-out, background-color 150ms ease, border-color 150ms ease;
+		&.active, &.on, &.primary { color: var(--accent); background-color: rgba(100,197,202,.19); border-color: rgba(147,225,228,.58); }
+		&:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+		&:active:not(:disabled) { transform: translateY(1px); background-color: rgba(167,211,228,.21); }
+		&:disabled { opacity: .5; }
+	}
+}
+@media (hover: hover) {
+	.settings-shell button:enabled:hover { border-color: rgba(179,226,234,.58); }
+}
+@media (prefers-reduced-motion: reduce) {
+	.settings-shell button { transition: none; }
+	.settings-shell button:active:not(:disabled) { transform: none; }
 }
 </style>

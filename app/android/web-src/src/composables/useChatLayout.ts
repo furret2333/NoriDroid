@@ -17,14 +17,24 @@ export const useChatLayout = ({panel, scrollElement}: ChatLayoutOptions) => {
 	const keyboardOpen = ref(false)
 	const keyboardInset = ref(0)
 	const imageMenu = ref(false)
+	const followingChat = ref(true)
 	let layoutWidth = window.innerWidth
 	let layoutFullHeight = window.innerHeight
 
 	const scrollChatBottom = (): void => {
+		followingChat.value = true
+		followChatBottom()
+	}
+	const followChatBottom = (): void => {
+		if (!followingChat.value) return
 		nextTick(() => {
 			const el = scrollElement()
-			if (el) el.scrollTop = el.scrollHeight
+			if (el && followingChat.value) el.scrollTop = el.scrollHeight
 		})
+	}
+	const onChatScroll = (event: Event): void => {
+		const el = event.currentTarget as HTMLElement
+		followingChat.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 32
 	}
 	const toggleChat = (): void => {
 		imageMenu.value = false
@@ -81,7 +91,7 @@ export const useChatLayout = ({panel, scrollElement}: ChatLayoutOptions) => {
 	}
 	return {
 		chatOpen, portraitLayout, sideRailOpen, keyboardOpen, keyboardInset, imageMenu,
-		toggleChat, openPortraitHistory, scrollChatBottom, syncChatLayout,
+		toggleChat, openPortraitHistory, scrollChatBottom, followChatBottom, followingChat, onChatScroll, syncChatLayout,
 		onComposerFocus, onComposerBlur, closeChatMenusOutside, bindChatViewport, unbindChatViewport,
 	}
 }

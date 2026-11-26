@@ -6,6 +6,25 @@ import org.junit.Test
 class FloatingGeometryTest {
     private val screen = FloatingBounds(20, 80, 1060, 2200)
 
+    @Test fun onlyAnOutwardHorizontalFlingAtTheEdgeTucksThePetAway() {
+        assertEquals(DockEdge.LEFT, pushedDockEdge(30f, -130f, 20f, -520f, screen, 1f))
+        assertEquals(DockEdge.RIGHT, pushedDockEdge(1040f, 140f, -12f, 990f, screen, 2f))
+        assertNull(pushedDockEdge(35f, -100f, 0f, -120f, screen, 1f))
+        assertNull(pushedDockEdge(200f, -100f, 0f, -600f, screen, 1f))
+        assertNull(pushedDockEdge(35f, -100f, 120f, -600f, screen, 1f))
+        assertNull(pushedDockEdge(35f, -100f, 0f, 650f, screen, 1f))
+        assertNull(pushedDockEdge(35f, -18f, 0f, -650f, screen, 1f))
+    }
+
+    @Test fun greetingStaysVisibleAtEdgesAndMovesAwayFromBody() {
+        assertEquals(FloatingFrame(400, 340, 200, 50),
+            placeFloatGreeting(FloatingBounds(400, 400, 600, 800), screen, 200, 50, 10))
+        assertEquals(FloatingFrame(860, 410, 200, 50),
+            placeFloatGreeting(FloatingBounds(980, 40, 1200, 400), screen, 200, 50, 10))
+        assertEquals(FloatingFrame(110, 80, 200, 50),
+            placeFloatGreeting(FloatingBounds(-80, 70, 100, 2180), screen, 200, 50, 10))
+    }
+
     private fun report() = FloatingModelGeometry(7, 3, 360, 472,
         intArrayOf(85, 10, 280, 390), intArrayOf(85, 10, 280, 390), 390, true)
 

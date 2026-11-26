@@ -1,6 +1,23 @@
-import {kwOverlapCount, overlapCount, recallTokens, type MemoryItem} from "./core"
+import {kwOverlapCount, overlapCount, recallTokens, selfFact, type MemoryItem} from "./core"
 
 export type CandidateChannels = {lexical: number; alias: number; diverse: number; recent: number; important: number}
+
+export const directRecall = (pool: MemoryItem[], key: string | null, historical: boolean) => {
+	const ordinary: MemoryItem[] = []
+	const matches: MemoryItem[] = []
+	const values = new Set<string>()
+	for (const item of pool) {
+		const fact = key ? selfFact(item.content) : null
+		if (fact && fact.key === key) {
+			values.add(fact.value)
+			matches.push(item)
+		} else ordinary.push(item)
+	}
+	// Repeated historical values may describe distinct periods, e.g. a move back to a previous city.
+	if (historical) matches.sort((a, b) => (b.sourceTs ?? b.createdAt) - (a.sourceTs ?? a.createdAt))
+	return {ordinary, matches, exact: !historical && values.size === 1 ? matches[0] : undefined,
+		ambiguous: !historical && values.size > 1}
+}
 
 /** Twenty model candidates, with reserved lanes. Exploration is never direct injection. */
 export const smartCandidates = (all: MemoryItem[], query: string, lexical: MemoryItem[]): {items: MemoryItem[]; channels: CandidateChannels} => {

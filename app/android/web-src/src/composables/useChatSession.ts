@@ -1,6 +1,6 @@
 import {reactive, ref, watch, type Ref} from "vue"
 import {
-	persistChat, setChatTrimCutoff, sendChat, personaPrompt, pickImageFile, captureImage,
+	persistChat, acceptChatMessage, createChatMessage, discardChatMessages, getChatPersistError, setChatTrimCutoff, sendChat, personaPrompt, pickImageFile, captureImage,
 	sendChatStream, cancelChatStream, type ChatMsg, type ImagePickedResult,
 } from "../services/chat"
 import {
@@ -14,14 +14,16 @@ import {
 import {parseMarkerDelta} from "../services/chat/markers"
 import {stripInternalPromptMetadata} from "../services/chat/replyMetadata"
 import {ambientTouch} from "../services/ambient"
+import {createContinuationInput} from "../services/chat/continuation"
 import {habitRecord} from "../services/habit"
-import {bufferDiarySource} from "../services/nori-diary"
+import {bufferDiarySource, diaryReferenceForChat} from "../services/nori-diary"
 import {buildFocusHint, type PomoSummary} from "../services/pomo-stats"
 import {petAudioTouch} from "../services/live2d/petAudio"
 import type {TouchArea} from "../services/live2d/touch"
 import type {AppSettings} from "./useAppSettings"
 
 export interface ChatSessionOptions {
+	allowReplySpeech?: () => boolean
 	settings: () => AppSettings
 	modelReady: () => boolean
 	panel: Readonly<Ref<string>>
@@ -31,11 +33,11 @@ export interface ChatSessionOptions {
 	portraitReply: Ref<string>
 	touchReplyPreview: Ref<string>
 	openSettings: () => void
-	chatScrollElement: () => HTMLElement | null | undefined
 	triggerBubble: (text: string, durationMs?: number) => void
 	showPortraitReply: (text: string, durationMs?: number) => void
 	showAiBubble: (text: string, durationMs?: number) => void
 	scrollChatBottom: () => void
+	followChatBottom: () => void
 	pomoPhase: () => string
 	pomoPhaseText: () => string
 	pomoSummary: () => PomoSummary
@@ -47,7 +49,7 @@ export interface ChatSessionOptions {
 	playMarkerMotion: (text: string) => void
 	triggerEmotion: (text: string) => void
 	pickMotionByKeyword: (text: string) => void
-	analyzeAfterReply: (userText: string, replyText: string) => Promise<void>
+	analyzeAfterReply: (userText: string, replyText: string, source?: ChatMsg, recent?: readonly ChatMsg[]) => Promise<void>
 	maybeAutoTuneExamples: () => unknown
 	refreshMemView: () => void
 }
@@ -56,8 +58,9 @@ export interface ChatSessionOptions {
  * App keeps watcher registration, hydration and lifecycle ordering explicit.
  */
 export const useChatSession = ({
+	allowReplySpeech = () => true,
 	settings, modelReady, panel, chatOpen, imageMenu, speaking, portraitReply, touchReplyPreview,
-	openSettings, chatScrollElement, triggerBubble, showPortraitReply, showAiBubble, scrollChatBottom,
+	openSettings, triggerBubble, showPortraitReply, showAiBubble, scrollChatBottom, followChatBottom,
 	pomoPhase, pomoPhaseText, pomoSummary, celebrated, focusHintFresh, markFocusHinted, markCelebrated,
 	playMarkerEmotion, playMarkerMotion, triggerEmotion, pickMotionByKeyword, analyzeAfterReply,
 	maybeAutoTuneExamples, refreshMemView,
@@ -119,10 +122,10 @@ export const useChatSession = ({
 
 	const surface = (content: string) => {
 		// 显示原文 (带标点, 更稳定)
-		messages.value.push({role: "assistant", content, ts: Date.now()})
+		messages.value.push(createChatMessage("assistant", content))
 		showPortraitReply(content)
 		persistChat(messages.value)
-		if (chatOpen.value) scrollChatBottom()
+		if (chatOpen.value) followChatBottom()
 		else showAiBubble(content)
 	}
 
@@ -161,17 +164,21 @@ export const useChatSession = ({
 		if (poke) {
 			if (pomoPhase() !== "idle") context.push({role: "system", content: `【当前状态】用户${pomoPhaseText()}，可以轻轻回应，别催促或打断。`} as ChatMsg)
 		}
-		const hist = messages.value.filter(m => !m.error).slice(-14).map(({role, content, ts}) => ({role, content, ts}) as ChatMsg)
+		const hist = messages.value.filter(m => !m.error).slice(-14).map(({role, content, ts, id, utcOffsetMinutes}) => ({role, content, ts, id, utcOffsetMinutes}) as ChatMsg)
 		
-		const payload: ChatMsg[] = [...context, ...hist, {role: "user", content: text, ts: Date.now()}]
+		const interaction = {...createChatMessage("user", poke ? "（戳戳）" : text), origin: "touch" as const}
 		if (poke) {
-			messages.value.push({role: "user", content: "（戳戳）", ts: Date.now()})
-			persistChat(messages.value)
-			scrollChatBottom()
+			if (!acceptChatMessage(interaction, messages.value)) {
+				triggerBubble(`消息尚未保存：${getChatPersistError()}`, 3500)
+				return
+			}
+			messages.value.push(interaction)
+			followChatBottom()
 		}
+		const payload: ChatMsg[] = [...context, ...hist, {...interaction, content: text}]
 
 		// 与聊天输入一致: 流式生成 + 逐句 TTS
-		const ttsOn = isTtsReady(settings())
+		const ttsOn = allowReplySpeech() && isTtsReady(settings())
 		if (ttsOn) beginSpeakSession(settings())
 
 		touchMarkerBuf.value = "" // 新会话重置触摸的标记跨块缓冲
@@ -216,7 +223,7 @@ export const useChatSession = ({
 					if (settings().emotionLlm && motion) playMarkerMotion(motion)
 					// 存储合并: 只更新一条 liveBubble, 显示层自动拆多气泡
 					if (!liveBubble && reply.trim()) {
-						liveBubble = {role: "assistant", content: reply, ts: Date.now()}
+						liveBubble = reactive(createChatMessage("assistant", reply))
 						messages.value.push(liveBubble)
 					} else if (liveBubble) {
 						if (reply.trim()) liveBubble.content = reply
@@ -228,7 +235,7 @@ export const useChatSession = ({
 					}
 					if (reply.trim()) {
 						showPortraitReply(reply)
-						if (chatOpen.value) scrollChatBottom()
+						if (chatOpen.value) followChatBottom()
 					}
 				},
 				onDone: (content) => {
@@ -243,7 +250,7 @@ export const useChatSession = ({
 						if (settings().emotionLlm && emotion) playMarkerEmotion(emotion)
 						if (settings().emotionLlm && motion) playMarkerMotion(motion)
 						if (!liveBubble && reply.trim()) {
-							liveBubble = {role: "assistant", content: reply, ts: Date.now()}
+							liveBubble = reactive(createChatMessage("assistant", reply))
 							messages.value.push(liveBubble)
 						} else if (liveBubble) {
 							liveBubble.content = reply
@@ -275,7 +282,10 @@ export const useChatSession = ({
 						showPortraitReply(`⚠ ${msg}`)
 					} else if (liveBubble) {
 						liveBubble.content = reply
+						liveBubble.replyStatus = cancelled ? "stopped" : "interrupted"
+						if (!cancelled) triggerBubble("回复中断，已保留收到的内容")
 					}
+					followChatBottom()
 					persistChat(messages.value)
 				},
 			}, settings().deepseekThinking, chatAbort.signal, memoryChatOptions(selection, payload, settings().timeAware))
@@ -294,7 +304,7 @@ export const useChatSession = ({
 					triggerEmotion(reply)
 					pickMotionByKeyword(reply)
 				}
-				void analyzeAfterReply(text, reply)
+				void analyzeAfterReply(text, reply, interaction, hist)
 			}
 			// 聊天面板没开时: 用顶部小气泡显示完整回复
 			if (!chatOpen.value && reply) showAiBubble(reply)
@@ -313,7 +323,7 @@ export const useChatSession = ({
 	}
 
 	type PendingImage = Pick<ImagePickedResult, "dataUrl" | "mime" | "width" | "height" | "size">
-	type PendingChat = {text: string; image?: PendingImage}
+	type PendingChat = {text: string; image?: PendingImage; message: ChatMsg; diaryDate?: string}
 	const imagePicking = ref(false)
 	const pendingImage = ref<PendingImage | null>(null)
 	// 图片不进入历史/记忆；本次页面只保留最近 6 张缩略预览，避免长聊累积 base64。
@@ -347,6 +357,25 @@ export const useChatSession = ({
 
 	/** 输入排队: 上一条还在生成 (含触摸触发的对话) 时, 新消息先进队列, 空闲后依次发出 */
 	const pendingQueue = ref<PendingChat[]>([])
+	const discardUnsent = (item: PendingChat): boolean => {
+		const id = item.message.id
+		if (!id || !discardChatMessages([id], messages.value)) return false
+		const index = messages.value.findIndex(message => message.id === id)
+		if (index >= 0) messages.value.splice(index, 1)
+		imagePreviews.delete(item.message.ts)
+		if (!draft.value && !pendingImage.value && !diaryReference.value) {
+			draft.value = item.text
+			pendingImage.value = item.image ?? null
+			diaryReference.value = item.diaryDate ?? ""
+		}
+		return true
+	}
+	const cancelQueued = (id: string): void => {
+		const item = pendingQueue.value.find(entry => entry.message.id === id)
+		if (!item) return
+		if (discardUnsent(item)) pendingQueue.value = pendingQueue.value.filter(entry => entry !== item)
+		else triggerBubble("未能取消待发消息，请检查存储后重试")
+	}
 	let draining = false
 	const drainQueue = async (): Promise<void> => {
 		if (draining || typing.value || chatStreaming.value || touchStreaming.value) return
@@ -354,7 +383,7 @@ export const useChatSession = ({
 		try {
 			while (pendingQueue.value.length && !typing.value && !chatStreaming.value && !touchStreaming.value) {
 				const next = pendingQueue.value.shift()
-				if (next) await runSend(next.text, next.image)
+				if (next) await runSend(next.text, next.message, next.image, next.diaryDate)
 			}
 		} finally {
 			draining = false
@@ -365,22 +394,58 @@ export const useChatSession = ({
 		if (pendingQueue.value.length) void drainQueue()
 	})
 
+	const continuationInput = createContinuationInput()
+	const diaryReference = ref("")
+	const useContinuation = (text: string, fromButton = false): boolean => {
+		const local = continuationInput(text, fromButton)
+		if (!local) return false
+		if (local.draft !== undefined) draft.value = local.draft
+		triggerBubble(local.feedback, 3500)
+		return true
+	}
+	const recallContinuation = (): void => {
+		if (draft.value.trim() && !window.confirm("用接续留言替换当前输入？")) return
+		useContinuation("接着上次", true)
+	}
 	const send = async (): Promise<void> => {
 		const text = draft.value.trim()
 		const image = pendingImage.value
 		if (!text && !image) return
+		if (!image && !diaryReference.value && useContinuation(text)) return
+		if (diaryReference.value) {
+			try { diaryReferenceForChat(diaryReference.value) }
+			catch (error) { triggerBubble((error as Error).message); return }
+		}
 		if (!modelReady()) {
 			openSettings()
 			return
 		}
+		const content = image ? (text ? `[图片] ${text}` : "[图片]") : text
+		const userMessage = createChatMessage("user", content)
+		if (!acceptChatMessage(userMessage, messages.value)) {
+			triggerBubble(`消息尚未保存：${getChatPersistError() || "请检查存储权限后重试"}`, 3500)
+			return
+		}
+		messages.value.push(userMessage)
+		if (image?.dataUrl) {
+			imagePreviews.set(userMessage.ts, image.dataUrl)
+			while (imagePreviews.size > 6) imagePreviews.delete(imagePreviews.keys().next().value!)
+		}
+		scrollChatBottom()
 		draft.value = ""
 		pendingImage.value = null
 		// 正忙时入队 (watch 会在空闲时触发 drain), 空闲时立即发送
-		pendingQueue.value.push({text, image: image ?? undefined})
+		pendingQueue.value.push({text, image: image ?? undefined, message: userMessage, diaryDate: diaryReference.value || undefined})
+		diaryReference.value = ""
 		await drainQueue()
 	}
 
-	const runSend = async (text: string, image?: PendingImage): Promise<void> => {
+	const runSend = async (text: string, userMessage: ChatMsg, image?: PendingImage, diaryDate?: string): Promise<void> => {
+		let referenceFailed = false
+		const readReference = (): string => {
+			try { return diaryReferenceForChat(diaryDate!) }
+			catch (error) { referenceFailed = true; throw error }
+		}
 		const userText = text || (image ? "请看看这张图片" : "")
 		// 朗读打断 (barge-in): 消息真正发出时才停朗读 (打字不打断);
 		// stop() 会关闭朗读会话并置 aborted, 之前回复里排队未读的句子全部丢弃, 不会"复活".
@@ -389,14 +454,9 @@ export const useChatSession = ({
 		habitRecord("msg")
 		stopTTS()
 		const imagePart: ChatMsg["parts"] = image?.dataUrl ? [{type: "text", text: userText}, {type: "image_url", image_url: {url: image.dataUrl}}] : undefined
-		const userMessage: ChatMsg = {role: "user", content: imagePart ? (text ? `[图片] ${text}` : "[图片]") : userText, ts: Date.now()}
-		messages.value.push(userMessage)
-		if (image?.dataUrl) {
-			imagePreviews.set(userMessage.ts, image.dataUrl)
-			while (imagePreviews.size > 6) imagePreviews.delete(imagePreviews.keys().next().value!)
-		}
-		persistChat(messages.value)
-		scrollChatBottom()
+		// Queued submissions are already saved and visible, but belong to later model requests.
+		const queuedIds = new Set(pendingQueue.value.map(item => item.message.id))
+		const previous = messages.value.filter(m => m.id !== userMessage.id && !queuedIds.has(m.id))
 
 		typing.value = true
 		showPortraitReply("…")
@@ -407,11 +467,12 @@ export const useChatSession = ({
 			// 记忆系统: 按当前消息召回长期记忆 + 读取历史总结, 注入上下文
 			// smartRecall 开 → LLM 语义召回 (更准); 关 → 关键词召回 (免费快)
 			const smartEnabled = settings().smartRecall && settings().apiKey.trim() && settings().model.trim() && !shouldSkipLlmExtract(userText)
-			const selection = await selectRecallWithinBudget(userText, smartEnabled ? async (prompt, signal) => {
-				const r = await sendChat(settings().baseUrl, settings().apiKey, settings().model, [{role: "system", content: prompt} as ChatMsg], false, {signal})
+			const selection = await selectRecallWithinBudget(userText, smartEnabled ? async (prompt, signal, memoryToken) => {
+				const r = await sendChat(settings().baseUrl, settings().apiKey, settings().model, [{role: "system", content: prompt} as ChatMsg], false,
+					{signal, memoryDispatchToken: () => memoryToken})
 				if (!r.ok) throw new Error(r.message ?? "召回失败")
 				return r.content ?? ""
-			} : null, RECALL_BUDGET_MS, chatAbort.signal, messages.value.slice(-7, -1))
+			} : null, RECALL_BUDGET_MS, chatAbort.signal, previous.slice(-6))
 			if (chatAbort.signal.aborted) return
 			const context: ChatMsg[] = []
 			const personaText = personaPrompt()
@@ -428,14 +489,15 @@ export const useChatSession = ({
 					if (fh.milestoneKey) markCelebrated(fh.milestoneKey)
 				}
 			}
-			const hist: ChatMsg[] = contextHistory(messages.value).map(({role, content, ts}) => ({role, content, ts}))
+			const hist: ChatMsg[] = contextHistory(previous).map(({role, content, ts, id, utcOffsetMinutes}) => ({role, content, ts, id, utcOffsetMinutes}))
+			hist.push(userMessage)
 			// 只给本次用户消息附图；后续对话继续使用纯文字历史。
 			if (imagePart) hist[hist.length - 1] = {...userMessage, parts: imagePart}
 			// 当前时间由发送层在实际发出请求时追加。
 			const payload = [...context, ...hist]
 
 			// 流式 TTS: 启用时开"逐句朗读会话", 边生成边出音
-			const ttsOn = isTtsReady(settings())
+			const ttsOn = allowReplySpeech() && isTtsReady(settings())
 			if (ttsOn) beginSpeakSession(settings())
 
 			chatMarkerBuf.value = "" // 新会话重置聊天标记跨块缓冲
@@ -449,25 +511,6 @@ export const useChatSession = ({
 			chatStreaming.value = true
 
 			// 停止生成: 本地 AbortController (即使原生桥丢弃回包也能正常结束) + 原生桥 chatStop
-
-			// 滚动节流: 长回复时避免每增量都滚动 (仅近底部才滚, 150ms 限频)
-			let lastScrollAt = 0
-			let scrollTimer: ReturnType<typeof setTimeout> | null = null
-			const throttledScroll = () => {
-				const el = chatScrollElement()
-				if (el && el.scrollHeight - el.scrollTop - el.clientHeight > 120) return
-				const now = Date.now()
-				if (now - lastScrollAt > 150) {
-					lastScrollAt = now
-					scrollChatBottom()
-				} else if (!scrollTimer) {
-					scrollTimer = setTimeout(() => {
-						scrollTimer = null
-						lastScrollAt = Date.now()
-						scrollChatBottom()
-					}, 150)
-				}
-			}
 
 			// 把累积的文本按句子边界切出来, 逐句追加朗读 (只在安全边界切, 不切词)
 			const flushSpeech = () => {
@@ -497,7 +540,7 @@ export const useChatSession = ({
 						if (settings().emotionLlm && motion) playMarkerMotion(motion)
 						// 存储合并: 只更新一条 liveBubble, 显示层自动拆多气泡
 						if (!liveBubble && reply.trim()) {
-							liveBubble = {role: "assistant", content: reply, ts: Date.now()}
+							liveBubble = reactive(createChatMessage("assistant", reply))
 							messages.value.push(liveBubble)
 						} else if (liveBubble) {
 							if (reply.trim()) liveBubble.content = reply
@@ -509,7 +552,7 @@ export const useChatSession = ({
 						}
 						if (reply.trim()) {
 							showPortraitReply(reply)
-							throttledScroll()
+							followChatBottom()
 						}
 					},
 					onDone: (content) => {
@@ -527,7 +570,7 @@ export const useChatSession = ({
 							if (settings().emotionLlm && motion) playMarkerMotion(motion)
 							// 非流式回退: 整体内容作为一条消息 (显示层自动拆多气泡)
 							if (!liveBubble && reply.trim()) {
-								liveBubble = {role: "assistant", content: reply, ts: Date.now()}
+								liveBubble = reactive(createChatMessage("assistant", reply))
 								messages.value.push(liveBubble)
 							} else if (liveBubble) {
 								liveBubble.content = reply
@@ -549,7 +592,11 @@ export const useChatSession = ({
 					},
 					onError: (msg) => {
 						chatStreaming.value = false
-						// 用户主动停止: 不显示错误气泡; 其他失败且无内容时显示
+						if (referenceFailed) {
+							const restored = !draft.value && !pendingImage.value && !diaryReference.value &&
+								discardUnsent({text, image, message: userMessage, diaryDate})
+							msg = restored ? msg : "引用的日记已不可用，消息未发送。可以从聊天记录复制后重发。"
+						}
 						const cancelled = stopRequested || msg === "已停止"
 						if (cancelled) showPortraitReply(reply)
 						if (!cancelled && !reply.trim()) {
@@ -561,14 +608,15 @@ export const useChatSession = ({
 							messages.value.push({role: "assistant", content: `⚠ ${msg}`, ts: Date.now(), error: true})
 							showPortraitReply(`⚠ ${msg}`)
 						} else if (liveBubble) {
-							// 已收到部分内容: 保留为一条消息
 							liveBubble.content = reply
+							liveBubble.replyStatus = cancelled ? "stopped" : "interrupted"
+							if (!cancelled) triggerBubble("回复中断，已保留收到的内容")
 						}
 						persistChat(messages.value)
 					},
-				}, settings().deepseekThinking, chatAbort.signal, memoryChatOptions(selection, payload, settings().timeAware))
+				}, settings().deepseekThinking, chatAbort.signal, memoryChatOptions(selection, payload, settings().timeAware,
+					diaryDate ? readReference : undefined, !diaryDate && !image))
 			if (activeChatAbort === chatAbort) activeChatAbort = null
-			if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null }
 
 			// 收尾: 剩余未成句的文本 + 结束朗读会话
 			if (ttsOn) {
@@ -579,7 +627,7 @@ export const useChatSession = ({
 			}
 
 			typing.value = false
-			scrollChatBottom()
+			followChatBottom()
 
 			if (streamOk && reply) {
 				// 表情/动作: 流式标记已即时驱动; 只有本次会话完全没收到标记时才用正文关键词兜底
@@ -588,7 +636,7 @@ export const useChatSession = ({
 					pickMotionByKeyword(reply)
 				}
 				// 记忆提取: 规则法免费 + LLM 可选增强 (表情分析已并入主回复标记, 不再单独调用)
-				void analyzeAfterReply(userText, reply)
+				if (!diaryDate) void analyzeAfterReply(userText, reply, userMessage, previous)
 				// 记忆系统: 历史过长时生成摘要 (用带标点的原文压缩, 质量更好)
 				void (async () => {
 					const summarized = await summarizeIfNeeded(messages.value, async (prompt) => {
@@ -600,7 +648,8 @@ export const useChatSession = ({
 					maybeAutoTuneExamples()   // 自动优化 (开关打开时): 新增够 20 条就顺手刷新示例
 					// 开启「自动裁剪」时: 只裁**已经进过摘要的那段前缀** (P5: safeTrimDrop 保证
 					// 不会把还没总结的消息删掉 —— 删掉就永远进不了记忆了), 近端窗口照旧保留。
-					const dropN = summarized && settings().trimHistory ? safeTrimDrop(messages.value.length) : 0
+					const idle = !typing.value && !chatStreaming.value && !touchStreaming.value
+					const dropN = summarized && settings().trimHistory && idle ? safeTrimDrop(messages.value.length) : 0
 					if (dropN > 0 && bufferDiarySource(messages.value.slice(0, dropN))) {
 						// 日记素材保存成功后才能裁剪；失败时保留原对话。
 						// 占位符仍每次都新建, 但聊天存储侧会去重 (filterChatMsgs 只留第一条 /
@@ -610,20 +659,20 @@ export const useChatSession = ({
 						kept.unshift({role: "system", content: "（更早的对话已压缩为历史总结，可在设置→记忆系统查看）", ts: Date.now(), placeholder: true})
 						// 通知聊天存储裁剪边界: 落盘归并时不再把被裁掉的旧消息并回来
 						const firstReal = kept.find(m => m.role !== "system")
-						if (firstReal) setChatTrimCutoff(firstReal.ts)
+						if (firstReal) setChatTrimCutoff(firstReal.ts, messages.value.slice(0, dropN))
 						messages.value = kept
 						persistChat(messages.value)
 						// 登记被裁掉的条数 (P5): 游标靠"累计已摘要 - 累计已裁剪"换算成数组下标,
 						// 不再像旧实现那样谎称"保留的都已摘要" (那会让近端 20 条永远不被总结)
 						notifyHistoryTrimmed(dropN)
-						scrollChatBottom()
+						followChatBottom()
 					}
 				})().catch(e => { console.error("[mem] 后台整理失败", e); refreshMemView() })
 			}
 		} finally {
 			if (activeChatAbort === chatAbort) activeChatAbort = null
 			typing.value = false
-			scrollChatBottom()
+			followChatBottom()
 		}
 	}
 
@@ -639,6 +688,7 @@ export const useChatSession = ({
 	return {
 		draft, typing, chatStreaming, touchStreaming, messages,
 		imagePicking, pendingImage, imagePreviews, pendingQueue,
-		chooseImage, onInputEnter, send, stopGenerate, handleTouchTrigger, pokeNori, bindQueueWatcher,
+		chooseImage, onInputEnter, send, stopGenerate, cancelQueued, handleTouchTrigger, pokeNori, bindQueueWatcher,
+		recallContinuation, diaryReference,
 	}
 }

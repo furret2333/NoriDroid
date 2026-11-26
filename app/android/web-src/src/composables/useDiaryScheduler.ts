@@ -26,11 +26,14 @@ export const useDiaryScheduler = ({settings, chatStreaming, touchStreaming}: Dia
 			const ac = new AbortController()
 			diaryAutoAbort = ac
 			try {
-				await ensureDiary(async (system, material) => {
+				await ensureDiary(async (system, material, prepare) => {
 					const r = await sendChat(settings().baseUrl, settings().apiKey, settings().model, [
 						{role: "system", content: system, ts: Date.now()},
 						{role: "user", content: material ?? "", ts: Date.now()},
-					], false, {signal: ac.signal})
+					], false, {signal: ac.signal, prepareMessages: () => {
+						const fresh = prepare?.() ?? {system, material: material ?? ""}
+						return [{role: "system", content: fresh.system, ts: Date.now()}, {role: "user", content: fresh.material, ts: Date.now()}]
+					}})
 					if (!r.ok) throw new Error(r.message || "日记生成失败，请稍后重试")
 					return r.content ?? ""
 				}, ac.signal)

@@ -12,6 +12,8 @@ export const fastSuites = [
 	moduleTest("test-source-growth", ["tooling"]),
 	unit("run-render-lifecycle-tests", ["stage", "lifecycle"]),
 	unit("run-tests", ["core", "memory"]),
+	moduleTest("test-memory-v363", ["memory", "chat"]),
+	moduleTest("test-memory-deletion-identity", ["memory", "chat"]),
 	unit("run-memory-lifecycle-tests", ["memory", "lifecycle"]),
 	unit("run-memory-recall-tests", ["memory", "chat"]),
 	unit("probe-recall-summary-quality", ["memory", "chat"], ["--guards"]),

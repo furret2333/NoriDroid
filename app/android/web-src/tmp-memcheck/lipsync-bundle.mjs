@@ -1,4 +1,4 @@
-// ../src/services/live2d/beforeUpdate.ts
+// src/services/live2d/beforeUpdate.ts
 var handlers = [];
 var installed = false;
 var registerBeforeUpdate = (fn) => {
@@ -36,7 +36,7 @@ var installBeforeUpdate = (host) => {
 };
 var beforeUpdateHandlerCount = () => handlers.length;
 
-// ../src/services/live2d/lipSync.ts
+// src/services/live2d/lipSync.ts
 var MOUTH_PARAM = "ParamMouthOpenY";
 var LIP_STEP_MS = 110;
 var LIP_ATTACK = 0.35;

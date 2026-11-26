@@ -1,252 +1,181 @@
 <template>
-	<div class="intro-mask" @click.self="introClose">
-		<!-- 2026-10-01 重做（用户：「内容不变，AI 味太大」）：不再渲染 40px 大 emoji，
-		     改成"她递来的一张便签" —— 左对齐 + 顶部胶带 + 标题下短强调线 + 正文左侧细色条 + 细分页条。
-		     文案与数据结构一字未改；类名保持原样（测试与探针按类名找元素）。 -->
-		<div class="intro">
-			<span class="intro-tape" aria-hidden="true"></span>
-			<div class="intro-head">
-				<span class="intro-step">第 {{ introStep + 1 }} / {{ INTRO_STEPS.length }} 步</span>
-				<button class="x" @click="introClose">✕</button>
-			</div>
-			<div class="intro-title">{{ INTRO_STEPS[introStep].title }}</div>
-			<span class="intro-rule" aria-hidden="true"></span>
-			<div class="intro-body">
-				<p v-for="(t, i) in INTRO_STEPS[introStep].body" :key="i" class="intro-p" :class="INTRO_STEPS[introStep].tone"><template v-for="(seg, j) in introSegs(t)" :key="j"><span v-if="seg.b" class="intro-b">{{ seg.t }}</span><template v-else>{{ seg.t }}</template></template></p>
-				<div v-if="introStep === 2" class="intro-api-links" aria-label="API 密钥入口">
-					<button class="mini ripple intro-api-link" type="button" @click="openIntroApi(DEEPSEEK_API_KEYS_URL)">文字调用</button>
-					<button class="mini ripple intro-api-link" type="button" @click="openIntroApi(QIANWEN_API_KEYS_URL)">语音输出</button>
-				</div>
-			</div>
-			<!-- 2026-10-02 修排版（用户截图：最后一步四个按钮挤一行，右侧两个被屏幕裁掉）：
-			     两个「跳转类」按钮（项目仓库 / Steam 愿望单）单独占上面一行，且允许换行
-			     （窄屏放不下就自动竖排）；分页条与「上一步 / 开始使用」留在下面一行。
-			     类名一律保持原样（e2e-intro / probe-clone-gate 按类名找元素）。 -->
-			<div class="intro-foot">
-				<div v-if="introStep >= INTRO_STEPS.length - 1" class="intro-links">
-					<!-- 项目仓库（2026-10-02 用户要求）：与愿望单同款的一键跳转，保持在最左（与用户截图一致） -->
-					<button class="mini ripple intro-repo" @click="openRepo">项目仓库</button>
-					<!-- Steam 愿望单（2026-10-01 用户要求）：只在最后一步出现，走原生 ACTION_VIEW 打开外部浏览器 -->
-					<button class="mini ripple intro-steam" @click="openSteamWishlist">加入 Steam 愿望单</button>
-				</div>
-				<div class="intro-nav">
-					<div class="intro-dots">
-						<i v-for="(s, i) in INTRO_STEPS" :key="s.title" :class="{on: i === introStep, done: i < introStep}"></i>
+	<dialog ref="dialog" class="intro-mask" aria-labelledby="intro-title" @cancel.prevent="emit('close')" @click.self="emit('close')">
+		<section class="intro">
+			<header class="intro-head">
+				<span class="intro-step">第 {{ step + 1 }} / {{ titles.length }} 步</span>
+				<button class="mini intro-skip" type="button" @click="emit('close')">稍后再说</button>
+			</header>
+			<h2 id="intro-title" ref="heading" class="intro-title" tabindex="-1">{{ titles[step] }}</h2>
+			<div :key="step" class="intro-body">
+				<template v-if="step === 0">
+					<p>聊天、记忆和日记会保存在手机的 <b>Download/NoriDroid</b> 目录。</p>
+					<p role="status">{{ allFilesAccess ? '已允许访问所有文件。' : storageReady ? '基础存储已就绪。' : '尚未取得存储权限。' }}</p>
+					<button v-if="!storageReady" class="mini" @click="emit('requestStorage')">允许读写存储</button>
+					<template v-if="storageReady && !allFilesAccess">
+						<p>Android 11 及以上重装后，要读取旧记录，请先打开「所有文件访问权限」，再重新打开应用。</p>
+						<button class="mini" @click="emit('requestAllFiles')">管理所有文件访问权限</button>
+					</template>
+					<details>
+						<summary>关于项目与致谢</summary>
+						<p>本项目为同人二创，与原作无关。此版本由小桧（inori 一群 · 471419518）重构，原版 DeepEr 由洱海及亓才孑制作，两版可共存。</p>
+						<p>感谢白夜 Tira 以及 I_Nori 制作组。欢迎在项目仓库反馈问题。</p>
+						<div class="intro-links">
+							<button class="mini intro-repo" @click="emit('openUrl', repoUrl)">项目仓库</button>
+							<button class="mini intro-steam" @click="emit('openUrl', steamUrl)">加入 Steam 愿望单</button>
+						</div>
+					</details>
+				</template>
+				<template v-else-if="step === 1">
+					<p>填写同一家服务商提供的 API 地址和密钥。文字聊天按服务商规则计费。</p>
+					<label>API 地址<input v-model.trim="form.baseUrl" type="url" spellcheck="false" autocomplete="off" /></label>
+					<label>API Key<input v-model.trim="form.apiKey" type="password" spellcheck="false" autocomplete="off" /></label>
+					<details><summary>使用 DeepSeek？</summary>
+						<p>在 DeepSeek 创建密钥，将上方地址设为 https://api.deepseek.com。</p>
+						<button class="mini" @click="emit('openUrl', deepseekKeysUrl)">打开 DeepSeek 密钥页</button>
+					</details>
+					<label>文字模型 ID<input v-model.trim="form.model" spellcheck="false" autocomplete="off" placeholder="从列表选择，或输入服务商提供的 ID" /></label>
+					<div class="intro-links">
+						<button class="mini" :disabled="loading || !endpointValid || !form.apiKey" @click="loadModels">{{ loading ? '正在加载…' : '加载模型列表' }}</button>
+						<select v-if="models.length" aria-label="选择文字模型" :value="models.includes(form.model) ? form.model : ''" @change="form.model = ($event.target as HTMLSelectElement).value">
+							<option value="" disabled>选择模型</option>
+							<option v-for="name in models" :key="name" :value="name">{{ name }}</option>
+						</select>
 					</div>
-					<div class="intro-btns">
-						<button v-if="introStep > 0" class="mini ripple intro-prev" @click="introPrev">上一步</button>
-						<button class="mini ripple intro-next" @click="introNext">{{ introStep >= INTRO_STEPS.length - 1 ? "开始使用" : "下一步" }}</button>
-					</div>
-				</div>
+					<p v-if="feedback" role="status">{{ feedback }}</p>
+				</template>
+				<template v-else-if="step === 2">
+					<p>文字模型 {{ form.model }} 已保存。想听 Nori 说话，可以选择 Fish Audio 或千问，填入密钥并试听。</p>
+					<button class="mini" @click="emit('voice')">配置并试听语音</button>
+					<button class="mini" @click="emit('openUrl', qianwenKeysUrl)">千问密钥页</button>
+				</template>
+				<template v-else>
+					<p>已保存文字模型 <b>{{ form.model }}</b>。{{ hasAttachment ? '当前草稿带有图片或日记引用，打开聊天即可查看并发送。' : '写下想说的话，回复会出现在聊天记录里。' }}</p>
+					<label v-if="!hasAttachment">给 Nori 的消息<input v-model="draft" placeholder="例如：你好，Nori！" /></label>
+					<details><summary>设置 Live2D 模型</summary>
+						<p>Live2D 模型可在模型页下载。</p>
+						<div class="intro-links">
+							<button class="mini" @click="emit('customize', 'model')">选择 Live2D 模型</button>
+						</div>
+					</details>
+				</template>
 			</div>
-		</div>
-	</div>
+			<footer class="intro-foot">
+				<button v-if="step" class="mini intro-prev" @click="move(step - 1)">上一步</button>
+				<button v-if="step === 0" class="mini intro-next" @click="move(1)">配置文字聊天</button>
+				<button v-else-if="step === 1" class="mini intro-next" @click="save">保存并继续</button>
+				<button v-else-if="step === 2" class="mini intro-next" @click="move(3)">继续到聊天</button>
+				<button v-else class="mini intro-next" @click="emit('chat', canSend)">{{ canSend ? '发送并打开聊天' : '打开聊天' }}</button>
+			</footer>
+		</section>
+	</dialog>
 </template>
 
 <script setup lang="ts">
-import {ref} from "vue"
+import {computed, nextTick, onMounted, reactive, ref, watch} from "vue"
+import type {ChatConnection} from "../composables/useAppSettings"
+import {fetchModels} from "../services/chat"
 
-const emit = defineEmits<{
-	close: []
-	stepChange: []
-	openUrl: [url: string]
+const props = defineProps<{
+	connection: Readonly<ChatConnection>
+	saveConnection: (connection: ChatConnection, models: string[]) => string
+	storageReady: boolean
+	allFilesAccess: boolean
+	hasAttachment: boolean
 }>()
-
-interface IntroStep { emoji: string; title: string; body: string[]; tone?: "warn" | "ok" }
-const INTRO_STEPS: IntroStep[] = [
-	{
-		emoji: "🌸",
-		title: "欢迎来到 Nori 的小世界",
-		body: [
-			"这是一个简陋的新手引导，也是几句注意事项。",
-			"此项目为**同人二创**，与原作无关。",
-		],
-		tone: "warn",
-	},
-	{
-		emoji: "🛠️",
-		title: "这个版本是谁做的",
-		body: [
-			"此版本由**小桧**（inori 一群 · 471419518）重构。",
-			"原版本为**洱海**及**亓才孑**的最初版本 DeepEr（现已换包名，可共存）。",
-		],
-	},
-	{
-		emoji: "🔑",
-		title: "开始前需要准备两样东西",
-		body: [
-			"API 需要付费，至少要准备：一个 LLM（大语言模型，如 DeepSeek）+ 一款 TTS 语音模型。",
-			"TTS 有 Fish Audio 和千问可选，推荐千问的 Audio 3.1 TTS —— 效果与价格都很不错；音频可以在群里自行截取。",
-			"⚠ 下载**音频**和**模型**可能需要**魔法**（国内不一定直连得上），下载前请自备网络环境。",
-			"准备好后，在「设置」里填入 API 地址与密钥即可。",
-			"另外：设置里请打开「所有文件访问权限」。Android 11 起，聊天记录/记忆/日记都存在公共下载目录，没有这个权限会读不到（尤其是卸载重装之后）。",
-		],
-		tone: "warn",
-	},
-	{
-		emoji: "💬",
-		title: "欢迎来找我反馈 bug",
-		body: [
-			"十分感谢**白夜 Tira** 以及 **I_Nori 制作组**的辛勤付出。",
-			"欢迎你们找我反馈 bug 捏，希望大家和 Nori 越来越好。",
-		],
-		tone: "ok",
-	},
-]
-
-const introStep = ref(0)
-/** Render emphasis as text nodes, preserving the original guide copy. */
-const introSegs = (text: string): {t: string; b: boolean}[] =>
-	text.split("**").map((t, i) => ({t, b: i % 2 === 1})).filter(s => s.t !== "")
-const introClose = (): void => emit("close")
-const introNext = (): void => {
-	if (introStep.value >= INTRO_STEPS.length - 1) { introClose(); return }
-	introStep.value += 1
+const emit = defineEmits<{
+	close: []; stepChange: []; openUrl: [url: string]; requestStorage: []; requestAllFiles: []
+	chat: [sendDraft: boolean]; customize: [target: "model"]; voice: []
+}>()
+const draft = defineModel<string>("draft", {required: true})
+const repoUrl = "https://github.com/furret2333/NoriDroid"
+const steamUrl = "https://store.steampowered.com/app/4996280/I_NORI/?beta=0"
+const deepseekKeysUrl = "https://platform.deepseek.com/api_keys"
+const qianwenKeysUrl = "https://platform.qianwenai.com/home/api-keys"
+const dialog = ref<HTMLDialogElement>()
+const heading = ref<HTMLElement>()
+const titles = ["准备手机存储", "连接文字模型", "让 Nori 开口说话", "和 Nori 说句话"]
+const step = defineModel<number>("step", {required: true})
+const {baseUrl, apiKey, model} = props.connection
+const form = reactive({baseUrl, apiKey, model})
+const feedback = ref("")
+const models = ref<string[]>([])
+const loading = ref(false)
+const canSend = computed(() => !!draft.value.trim() && !props.hasAttachment)
+const endpointValid = computed(() => {
+	try { return ["https:", "http:"].includes(new URL(form.baseUrl).protocol) } catch { return false }
+})
+const move = (to: number) => {
+	step.value = to
 	emit("stepChange")
+	nextTick(() => heading.value?.focus())
 }
-const introPrev = (): void => {
-	if (introStep.value <= 0) return
-	introStep.value -= 1
-	emit("stepChange")
+watch(() => [form.baseUrl, form.apiKey], () => {
+	models.value = []
+	feedback.value = ""
+})
+const loadModels = async () => {
+	const {baseUrl, apiKey} = form
+	loading.value = true
+	feedback.value = ""
+	try {
+		const result = await fetchModels(baseUrl, apiKey)
+		if (form.baseUrl !== baseUrl || form.apiKey !== apiKey) return
+		models.value = result.ok ? (result.models ?? []) : []
+		if (!form.model && models.value.length) form.model = models.value[0]
+		feedback.value = result.ok && models.value.length ? "已读取模型列表，可选择模型。" : "未能取得模型列表。请核对地址和密钥并重试，也可手动填写模型 ID。"
+	} finally {
+		loading.value = false
+	}
 }
-
-const STEAM_WISHLIST_URL = "https://store.steampowered.com/app/4996280/I_NORI/?beta=0"
-const REPO_URL = "https://github.com/furret2333/NoriDroid"
-const DEEPSEEK_API_KEYS_URL = "https://platform.deepseek.com/api_keys"
-const QIANWEN_API_KEYS_URL = "https://platform.qianwenai.com/home/api-keys"
-const openRepo = (): void => emit("openUrl", REPO_URL)
-const openSteamWishlist = (): void => emit("openUrl", STEAM_WISHLIST_URL)
-const openIntroApi = (url: string): void => emit("openUrl", url)
+const save = () => {
+	if (!endpointValid.value || !form.apiKey || !form.model) {
+		feedback.value = "请填写有效的 HTTP(S) 地址、API Key 和文字模型 ID。"
+		return
+	}
+	const result = props.saveConnection({...form}, models.value)
+	if (result !== "ok") {
+		feedback.value = "设置保存失败。请返回上一步检查存储权限，然后重试。"
+		return
+	}
+	move(2)
+}
+onMounted(() => {
+	// Older Android WebViews may lack the native modal method.
+	if (dialog.value?.showModal) dialog.value.showModal()
+	else dialog.value?.setAttribute("open", "")
+	heading.value?.focus()
+})
 </script>
 
-<style lang="less" scoped>
+<style scoped lang="less">
 @import "../assets/style/dialog-controls.less";
-
-.intro-mask {
-	position: fixed; inset: 0;
-	background: rgba(2, 6, 23, 0.72);
-	backdrop-filter: blur(var(--ui-blur-mask));
-	-webkit-backdrop-filter: blur(var(--ui-blur-mask));
-	z-index: 80;                 /* 高于面板(20)与调试行(70) */
-	display: flex; align-items: flex-end; justify-content: center;
+.intro-mask[open] {
+	position: fixed; inset: 0; z-index: 80;
+	width: 100%; height: 100%; max-width: none; max-height: none;
+	margin: 0; padding: 0; border: 0; background: rgba(2, 6, 23, .72);
+	display: flex; align-items: center; justify-content: center;
 }
 .intro {
-	position: relative;
-	width: ~"min(100% - 26px, 396px)";   // ⚠ 必须带 ~"" 转义：LESS 会在编译期把 100% - 26px 算成 74%，弹窗就比设计窄 55px（2026-10-02 修）
-	margin: 0 0 calc(30px + env(safe-area-inset-bottom));
-	background: linear-gradient(180deg, #131f36 0%, var(--px-panel) 62%);
+	box-sizing: border-box; width: ~"min(calc(100% - 28px), 416px)";
+	max-height: calc(100% - 24px); display: flex; flex-direction: column;
+	padding: 18px; color: var(--fg); background: var(--px-panel);
 	border: var(--ui-line-w) solid var(--ui-line-c-soft);
-	border-radius: var(--ui-radius-panel);
-	box-shadow: inset 0 2px 0 0 var(--ui-inner-glow), var(--ui-shadow);
-	padding: 20px 20px 16px;
-	transform: rotate(-0.45deg);        /* 像随手放在桌上的一张纸 */
-	transition: transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+	border-radius: var(--ui-radius-panel); box-shadow: var(--ui-shadow);
 }
-/* 顶部一小条胶带 (纯装饰) */
-.intro-tape {
-	position: absolute; top: -8px; left: 50%;
-	width: 72px; height: 17px; margin-left: -36px;
-	transform: rotate(-2deg);
-	background: linear-gradient(180deg, rgba(127, 212, 230, 0.20), rgba(127, 212, 230, 0.09));
-	border-left: 1px dashed rgba(127, 212, 230, 0.32);
-	border-right: 1px dashed rgba(127, 212, 230, 0.32);
-	border-radius: 2px;
+.intro-head, .intro-foot, .intro-links { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.intro-head { justify-content: space-between; }
+.intro-step, summary { color: var(--accent); font-size: 13px; }
+.intro-title { margin: 12px 0; font-size: 20px; line-height: 1.45; }
+.intro-body { overflow-y: auto; overscroll-behavior: contain; }
+.intro-body p { font-size: 14px; line-height: 1.65; color: var(--fg-2); margin: 0 0 10px; overflow-wrap: anywhere; }
+.intro-body label { display: grid; gap: 5px; font-size: 13px; margin: 8px 0; }
+.intro-body input, .intro-body select {
+	box-sizing: border-box; width: 100%; padding: 8px; color: var(--fg);
+	background: var(--px-panel); border: 1px solid var(--ui-line-c-soft); border-radius: var(--ui-radius-ctl);
 }
-.intro-head {
-	display: flex; justify-content: space-between; align-items: center;
-	margin-bottom: 10px;
-}
-.intro-step {
-	font-size: 11px; color: var(--fg-dim);
-	letter-spacing: 1.2px; font-variant-numeric: tabular-nums;
-}
-.intro-title {
-	font-size: 19px; font-weight: 600; color: var(--fg);
-	text-align: left; line-height: 1.35;
-}
-/* 标题下面那道短强调线 */
-.intro-rule {
-	display: block; width: 34px; height: 3px; margin: 9px 0 15px;
-	background: var(--accent); border-radius: 2px; opacity: 0.85;
-}
-.intro-body {
-	max-height: 44vh; overflow-y: auto;
-	-webkit-overflow-scrolling: touch; touch-action: pan-y;
-}
-.intro-p {
-	font-size: 13.5px; line-height: 1.78; color: var(--fg-2);
-	margin: 0 0 11px; padding-left: 12px;
-	border-left: 2px solid rgba(148, 163, 184, 0.22);
-	&:last-child { margin-bottom: 0; }
-	/* 语气只体现在左色条上 —— 不再把整段正文渲染成告警框 */
-	&.warn { border-left-color: rgba(240, 190, 120, 0.5); }
-	&.ok { border-left-color: rgba(127, 212, 230, 0.5); }
-}
-.intro-b { color: var(--fg); font-weight: 600; }
-.intro-api-links {
-	display: flex; flex-wrap: wrap; gap: 8px;
-	margin: 13px 0 2px 14px;
-	.intro-api-link {
-		flex: 1 1 120px; min-width: 0;
-		padding: 8px 12px; border-radius: var(--ui-radius-ctl);
-		font-size: 13px; line-height: 1.15;
-		color: var(--accent); background: rgba(127, 212, 230, 0.08);
-		border: var(--ui-line-w) solid rgba(127, 212, 230, 0.42);
-	}
-}
-/* 2026-10-02 修排版：原来的 .intro-foot 是**单行 flex**（分页条 + 4 个按钮同一行），
-   而 .intro-btns .mini 是 white-space: nowrap（**不会缩**）。四个按钮 + 分页条挤一行要 ≈513px，
-   而弹窗内容宽只有 325px（496 宽窗口）/ 225px（360 宽窗口）/ 195px（320 宽窗口）
-   ⇒ 整行溢出弹窗、右侧两个按钮被屏幕裁掉（用户截图：只看得到「项目仓库」和半个「加入 Steam 愿…」）。
-   改成两行：跳转类一行（.intro-links，可换行）+ 分页/翻页一行（.intro-nav，可换行）。
-   注意：**不用 position: fixed** —— 那会把按钮移出弹窗。
-   （另注：`.intro` 的 `width: min(100% - 26px, 396px)` 被 LESS 在编译期算成了 `min(74%, 396px)`，
-     弹窗实测只有视口宽的 74% —— 见 交接文档 §21.1 的说明，本轮**没动**它。） */
-.intro-foot {
-	display: flex; flex-direction: column; gap: 10px;
-	margin-top: 16px; padding-top: 12px;
-	border-top: 1px dashed var(--ui-line-c-soft);
-}
-/* 跳转类按钮（项目仓库 / Steam 愿望单）单独一行：窄屏放不下就换行，任何手机宽度都不溢出、不被裁 */
-.intro-links {
-	display: flex; flex-wrap: wrap; gap: 8px;
-	.mini {
-		flex: 1 1 auto; text-align: center;
-		padding: 9px 14px; border-radius: var(--ui-radius-ctl);
-		font-size: 13.5px; line-height: 1;
-		background: transparent; color: var(--fg-dim);
-		border: var(--ui-line-w) solid var(--ui-line-c-soft);
-	}
-}
-/* 分页条 + 「上一步 / 开始使用」：也允许换行（极窄屏时按钮整体掉到下一行，不横向溢出） */
-.intro-nav {
-	display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px;
-}
-/* 分页: 细横条 (原来是圆点) —— 仍是 4 个 <i>, e2e 按数量断言 */
-.intro-dots {
-	display: flex; gap: 5px;
-	i {
-		width: 13px; height: 2px; border-radius: 1px;
-		background: rgba(148, 163, 184, 0.28);
-		transition: background 0.2s ease, width 0.2s ease;
-		&.done { background: rgba(127, 212, 230, 0.38); }
-		&.on { width: 22px; background: var(--accent); }
-	}
-}
-.intro-btns {
-	margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-	.mini {
-		padding: 9px 18px; border-radius: var(--ui-radius-ctl);
-		font-size: 13.5px; line-height: 1;
-	}
-	.intro-prev {
-		background: transparent; color: var(--fg-dim);
-		border: var(--ui-line-w) solid var(--ui-line-c-soft);
-	}
-	.intro-next {
-		background: var(--accent); color: #06121f; font-weight: 600;
-		border: var(--ui-line-w) solid transparent;
-		box-shadow: var(--ui-shadow);
-	}
-}
+.intro-body details { margin: 10px 0; }
+.intro-body summary { cursor: pointer; padding: 6px 0; }
+.intro-foot { padding-top: 12px; border-top: 1px solid var(--ui-line-c-soft); margin-top: 12px; }
+.intro .mini { padding: 9px 12px; }
+.intro-next { margin-left: auto; background: var(--accent); color: #06121f; }
 </style>

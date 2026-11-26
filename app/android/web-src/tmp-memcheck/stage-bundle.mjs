@@ -1,4 +1,4 @@
-// ../src/services/live2d/stage.ts
+// src/services/live2d/stage.ts
 var clientFromCanvasPoint = (x, y, v) => {
   const s = Number.isFinite(v.scale) && v.scale !== 0 ? v.scale : 1;
   const ox = Number.isFinite(v.offsetX) ? v.offsetX : 0;

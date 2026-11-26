@@ -1,13 +1,19 @@
 /**
  * Android 记忆服务: 存储走 NoriChat 文件桥 (memory.json, 与 chat.json 同在公共下载目录)
  */
-import {compareAndWriteFile, readFileState, writeFile} from "../chat"
-import {contentBlocked, filteredSummary, filterDeletedText, setContentAction, summaryFactKeys, summaryUsable, suppressRelatedSummaries, textMentionsMemory} from "./lifecycle"
+import {writeFile} from "../chat"
+import {commitMemorySnapshot, readMemoryFileState, saveMemoryReplica} from "./storage"
+import {contentBlocked, deletedAction, deletedTextUnchanged, filteredSummary, filterDeletedText, memoryBlocked, setContentAction, summaryEvidenceBlocked, summaryFactKeys, summaryUsable, suppressRelatedSummaries, textMentionsMemory} from "./lifecycle"
+import {isGenericSummary, needsSummaryRewrite, parseStructuredSummary, summaryRepairRange, validateSummary} from "./summary"
 import {messageTimeRange} from "../time"
 import {selfQueryFactKey, subjectHints} from "./subjects"
 import {buildRecallQuery, recallIntentMatches, type RecallTurn} from "./query"
-import {supportedAutomaticFact} from "./evidence"
-import {smartCandidates} from "./candidates"
+import {factualClauses, supportedAutomaticFact, factSources, factSourceTime, type EvidenceMessage} from "./evidence"
+import {directRecall, smartCandidates} from "./candidates"
+import {decisionVersion, planMemoryDecisions, sameDecisionFact} from "./decisions"
+import {filterMemoryMessages, type MemoryUsageMessage} from "./usage"
+import {buildChatProfileBlock, deriveProfile} from "./profile"
+import {identifyOrganizeBatch, mergeOrganizeBatches, readOrganizeBatches, scanOrganizeBatches} from "./organizeBatches"
 import type {RecallMetrics} from "./diag"
 import {
 	DIAG_PROMPT_MAX,
@@ -45,8 +51,13 @@ import {
 	buildLlmMemoryDecisionPrompt,
 	buildLlmRelevancePrompt,
 	buildMemoryBlock,
-	buildSummaryBlock,
+	renderSummaryBlock,
 	buildSummaryPrompt,
+	buildSummaryRetryPrompt,
+	buildSummaryRewritePrompt,
+	combineSummaryEvidence,
+	genericSummaryTopic,
+	readSummaryEvidence,
 	capSummaries,
 	collapseDuplicateMemories,
 	contentSimilarity,
@@ -58,14 +69,15 @@ import {
 	isSameContent,
 	isWorthRemembering,
 	KW_FALLBACK_LIMIT,
+	MAX_SUMMARY_CHARS,
 	kwOverlapCount,
 	makeMemoryItem,
 	makeSummary,
-	MAX_DELETED_BIN,
 	MEMORY_SCHEMA_VERSION,
 	mergeMemories,
 	mergeStores,
 	memoryContentKey,
+	memoryActionBlocked,
 	reconcileSelfFacts,
 	MAX_METAS,
 	NEAR_DUP_DICE,
@@ -147,10 +159,10 @@ let cache: MemoryStoreData | null = null
 let lastWrittenRaw: string | null = null
 const unreadableFiles = new Set<string>()
 const readFile = (name: string): string => {
-	const state = readFileState(name)
+	const state = readMemoryFileState(name)
 	if (state.status === "error") {
 		unreadableFiles.add(name)
-		lastPersistError = "旧记忆暂时读不到，已暂停保存；请检查公共目录权限"
+		lastPersistError = state.message || "旧记忆暂时读不到，已暂停保存；请检查公共目录权限"
 		return ""
 	}
 	unreadableFiles.delete(name)
@@ -158,8 +170,7 @@ const readFile = (name: string): string => {
 }
 /** 本会话删除过的 id (墓碑): 落盘合并时不再把它们从磁盘旧副本"复活" */
 const deletedIds = new Set<string>()
-/** 墓碑上限: 超出按时间丢最旧的 (磁盘上早被清掉的 id 不再需要记) */
-const MAX_TOMBSTONES = 800
+// Keep deletion receipts until an explicit whole-store reset.
 
 /**
  * 登记删除墓碑 (两层):
@@ -179,10 +190,6 @@ const markDeleted = (items: readonly {id: string}[]): void => {
 		if (seen.has(it.id)) continue
 		seen.add(it.id)
 		list.push({id: it.id, at})
-	}
-	if (list.length > MAX_TOMBSTONES) {
-		list.sort((x, y) => y.at - x.at) // 新的在前
-		store.tombstones = list.slice(0, MAX_TOMBSTONES)
 	}
 }
 /**
@@ -228,8 +235,10 @@ const adoptFromDisk = (disk: MemoryStoreData): void => {
 	const merged = mergeStores(disk, cache)
 	cache.resetAt = merged.resetAt
 	cache.resetId = merged.resetId
+	cache.clearedIds = merged.clearedIds
 	cache.revision = merged.revision
 	cache.organizeRetry = merged.organizeRetry
+	cache.organizeBatches = merged.organizeBatches
 	cache.contentActions = merged.contentActions
 	cache.suppressedSummaryIds = merged.suppressedSummaryIds
 	cache.memories = merged.memories
@@ -271,9 +280,11 @@ const syncMemoryFromDisk = (): MemoryStoreData => {
 const dropOverlappingSummaries = (store: MemoryStoreData): boolean => {
 	const list = store.summaries
 	if (list.length < 2) return false
+	// A late partial result must not displace a full summary published by the other window.
+	const candidates = [...list.filter(s => s.partial), ...list.filter(s => !s.partial)]
 	const keptRev: MemorySummary[] = []
-	for (let i = list.length - 1; i >= 0; i -= 1) {
-		const s = list[i]
+	for (let i = candidates.length - 1; i >= 0; i -= 1) {
+		const s = candidates[i]
 		const r = rangeOfSummary(s.id)
 		if (r && keptRev.some(k => {
 			const kr = rangeOfSummary(k.id)
@@ -282,7 +293,8 @@ const dropOverlappingSummaries = (store: MemoryStoreData): boolean => {
 		keptRev.push(s)
 	}
 	if (keptRev.length === list.length) return false
-	store.summaries = keptRev.reverse()   // 恢复时间正序
+	const kept = new Set(keptRev)
+	store.summaries = list.filter(summary => kept.has(summary))
 	console.log(`[mem] 同段重复摘要已收敛: ${list.length} → ${keptRev.length} 条`)
 	return true
 }
@@ -383,28 +395,32 @@ const tryParse = (raw: string): MemoryStoreData | null => {
 				invalidAt: Number.isFinite(m.invalidAt) ? m.invalidAt : undefined,
 				fadedAt: Number.isFinite(m.fadedAt) ? m.fadedAt : undefined,
 				decayDays: m.decayDays === null ? null : Number.isFinite(m.decayDays) && m.decayDays >= 0 ? m.decayDays : defaultDecayDays(m.type),
+				retentionBeforePin: m.retentionBeforePin === null ? null : Number.isFinite(m.retentionBeforePin) && m.retentionBeforePin >= 0 ? m.retentionBeforePin : undefined,
 			}))
 		const bin = validItems(parsed.deletedBin)
 		const actions = Array.isArray(parsed.contentActions) ? parsed.contentActions
-			.filter(x => x && typeof x.id === "string" && typeof x.key === "string" && Number.isFinite(x.at) && ["deleted", "purged", "restored"].includes(x.state))
-			.map(x => ({...x, summaryKeys: Array.isArray(x.summaryKeys) ? x.summaryKeys.filter(k => typeof k === "string") : []})) : []
-		for (const m of bin) if (!actions.some(x => x.key === memoryContentKey(m.content))) {
-			actions.push({id: m.id, key: memoryContentKey(m.content), at: m.deletedAt ?? 0, state: "deleted", summaryKeys: summaryFactKeys(m.content)})
+			.filter(x => x && typeof x.id === "string" && typeof x.key === "string" && Number.isFinite(x.at) && ["deleted", "purged", "restored", "authorized"].includes(x.state))
+			.map(x => ({...x, summaryKeys: Array.isArray(x.summaryKeys) ? x.summaryKeys.filter(k => typeof k === "string") : [],
+				sourceMessages: Array.isArray(x.sourceMessages) ? x.sourceMessages.filter(source => source && typeof source.id === "string" && source.id) : []})) : []
+		for (const m of bin) if (!actions.some(x => x.id === m.id)) {
+			actions.push({id: m.id, key: memoryContentKey(m.content), at: m.deletedAt ?? 0, state: "deleted", summaryKeys: summaryFactKeys(m.content), sourceMessages: m.sourceMessages ?? []})
 		}
 		for (const op of actions) {
-			const m = bin.find(m => memoryContentKey(m.content) === op.key)
+			const m = bin.find(m => m.id === op.id)
 			if (m) op.summaryKeys = [...new Set([...op.summaryKeys, ...summaryFactKeys(m.content)])]
 		}
 		return {
 			resetAt: Number(parsed.resetAt) || 0,
 			resetId: typeof parsed.resetId === "string" ? parsed.resetId : "",
+			clearedIds: Array.isArray(parsed.clearedIds) ? parsed.clearedIds.filter(x => typeof x === "string" && x) : [],
 			revision: Math.max(0, Number(parsed.revision) || 0),
 			organizeRetry: parsed.organizeRetry && typeof parsed.organizeRetry.id === "string" && Number.isFinite(parsed.organizeRetry.at) && Number.isFinite(parsed.organizeRetry.attempts) ? parsed.organizeRetry : undefined,
+			organizeBatches: readOrganizeBatches(parsed.organizeBatches),
 			contentActions: actions,
 			suppressedSummaryIds: Array.isArray(parsed.suppressedSummaryIds) ? parsed.suppressedSummaryIds.filter(x => typeof x === "string") : [],
 			// 坏元素防御: 单个 null/缺 content 的元素曾让 tokenize 在召回时整表抛错
-			memories: reconcileSelfFacts(validItems(parsed.memories)).filter(m => !actions.some(x => x.key === memoryContentKey(m.content) && x.state !== "restored")),
-			summaries: Array.isArray(parsed.summaries) ? parsed.summaries.filter(s => !!s && typeof s.id === "string" && typeof s.content === "string" && Number.isFinite(s.createdAt) && Number.isFinite(s.msgCount)) : [],
+			memories: reconcileSelfFacts(validItems(parsed.memories)).filter(m => !memoryActionBlocked(actions, m)),
+			summaries: Array.isArray(parsed.summaries) ? parsed.summaries.filter(s => !!s && typeof s.id === "string" && typeof s.content === "string" && Number.isFinite(s.createdAt) && Number.isFinite(s.msgCount)).map(s => ({...s, evidence: readSummaryEvidence(s.evidence)})) : [],
 			summarizedMsgCount: typeof parsed.summarizedMsgCount === "number" ? parsed.summarizedMsgCount : 0,
 			trimmedMsgCount: typeof parsed.trimmedMsgCount === "number" ? parsed.trimmedMsgCount : 0,
 			tombstones,
@@ -412,7 +428,7 @@ const tryParse = (raw: string): MemoryStoreData | null => {
 			meta: Array.isArray(parsed.meta)
 				? parsed.meta.filter(m => !!m && typeof m === "object"
 					&& typeof m.id === "string" && m.id
-					&& typeof m.content === "string" && m.content && Number.isFinite(m.createdAt))
+					&& typeof m.content === "string" && m.content && Number.isFinite(m.createdAt)).map(m => ({...m, evidence: readSummaryEvidence(m.evidence)}))
 				: [],
 			// 记忆块 (P1): 旧数据没有该字段 → 空数组; 坏元素必须过滤, 否则块视图/注入会抛错
 			blocks: Array.isArray(parsed.blocks)
@@ -425,6 +441,7 @@ const tryParse = (raw: string): MemoryStoreData | null => {
 						msgCount: Number(b.msgCount) || 0,
 						topic: typeof b.topic === "string" ? b.topic : "",
 						summary: typeof b.summary === "string" ? b.summary : "",
+						evidence: readSummaryEvidence(b.evidence),
 						createdAt: Number(b.createdAt) || 0,
 						itemIds: Array.isArray(b.itemIds)
 							? b.itemIds.filter(x => typeof x === "string" && x)
@@ -432,7 +449,7 @@ const tryParse = (raw: string): MemoryStoreData | null => {
 					}))
 				: [],
 			// 回收站 (2026-09-28): 手删的条目连内容一起留着, 才能还原。旧数据没有该字段 → 空数组
-			deletedBin: bin.filter(m => !actions.some(x => x.key === memoryContentKey(m.content) && x.state !== "deleted")),
+			deletedBin: bin.filter(m => !actions.some(x => x.id === m.id && x.state !== "deleted")),
 			// 示例集 (整理优化): 形状不对就当没有
 			exampleSet: (() => {
 				const e = parsed.exampleSet as MemoryExamples | undefined
@@ -621,7 +638,7 @@ const load = (): MemoryStoreData => {
 		trimSummariesToMax()
 		// 用恢复的数据(已补字段)回写主文件; 损坏的旧内容留档备查
 		const json = JSON.stringify(cache)
-		if (!unreadableFiles.has(FILE) && compareAndWriteFile(FILE, rawMain, json) === "ok") lastWrittenRaw = json
+		if (!unreadableFiles.has(FILE) && commitMemorySnapshot(rawMain, json) === "ok") lastWrittenRaw = json
 		if (rawMain) writeFile(`${FILE}.corrupt-${Date.now()}`, rawMain)
 		return cache
 	}
@@ -706,6 +723,10 @@ const flushPersist = (): void => {
 			for (let attempt = 0; attempt < 4; attempt++) {
 				const diskRaw = readFile(FILE)
 				if (unreadableFiles.has(FILE)) { schedulePersistRetry(); return }
+				if (diskRaw && !tryParse(diskRaw) && !tryParse(readFile(FILE_BAK))) {
+					lastPersistError = "记忆文件损坏，已保留原文件并暂停保存"
+					return
+				}
 				// 主文件为空时，不能拿不完整的缓存覆盖尚未读到的备份。
 				if (!tryParse(diskRaw) && unreadableFiles.has(FILE_BAK)) {
 					const backup = tryParse(readFile(FILE_BAK))
@@ -717,12 +738,7 @@ const flushPersist = (): void => {
 					if (disk && diskRaw !== lastWrittenRaw) {
 						adoptFromDisk(disk)
 						trimSummariesToMax()
-						// 两个实例的墓碑并集可能超上限 → 落盘前收一次 (按时间留最新的)
-						const tombs = cache?.tombstones
-						if (tombs && tombs.length > MAX_TOMBSTONES) {
-							tombs.sort((x, y) => y.at - x.at)
-							if (cache) cache.tombstones = tombs.slice(0, MAX_TOMBSTONES)
-						}
+
 					}
 				} else {
 					skipDiskMerge = false
@@ -733,7 +749,7 @@ const flushPersist = (): void => {
 				if (diskRaw !== null && json === diskRaw) {
 					lastWrittenRaw = json
 					if (backupDirty) {
-						backupDirty = !writeFile(FILE_BAK, json)
+						backupDirty = !saveMemoryReplica(json)
 						if (backupDirty) { lastPersistError = "备份尚未保存"; schedulePersistRetry() }
 						else { lastPersistError = ""; retryCount = 0 }
 					}
@@ -741,12 +757,14 @@ const flushPersist = (): void => {
 				}
 				// 主文件 + 备份双写: 任一损坏都能从另一份恢复
 				if (!cache) return
-				cache.revision = Math.max(cache.revision ?? 0, tryParse(diskRaw)?.revision ?? 0) + 1
+				// Failed publication may leave a tentative local revision. Only the selected
+				// durable snapshot determines the next revision, including on retry.
+				cache.revision = (tryParse(diskRaw)?.revision ?? 0) + 1
 				const next = JSON.stringify(cache)
-				const result = compareAndWriteFile(FILE, diskRaw, next)
+				const result = commitMemorySnapshot(diskRaw, next)
 				if (result === "conflict") continue
 				const ok1 = result === "ok"
-				const ok2 = ok1 && writeFile(FILE_BAK, next)
+				const ok2 = ok1 && saveMemoryReplica(next)
 				backupDirty = ok1 && !ok2
 				if (ok1) lastWrittenRaw = next
 				if (!ok1 || !ok2) {
@@ -769,7 +787,7 @@ const flushPersist = (): void => {
 }
 
 /** 立即落盘并等队列清空 (App 退后台/关闭前调用, 防丢) */
-export const flushMemoryPersist = async (): Promise<void> => {
+export const flushMemoryPersist = async (): Promise<boolean> => {
 	if (persistTimer) {
 		clearTimeout(persistTimer)
 		persistTimer = null
@@ -777,6 +795,7 @@ export const flushMemoryPersist = async (): Promise<void> => {
 	}
 	else if (lastPersistError || backupDirty) flushPersist()
 	await writeQueue
+	return !lastPersistError && !backupDirty
 }
 
 /* ------------------------------------------------------------------ */
@@ -955,7 +974,7 @@ export const listAll = (includeInvalid = false): MemoryViewData => {
 	const mems = includeInvalid ? [...store.memories] : store.memories.filter(isActiveMemory)
 	return {
 		memories: mems.sort((a, b) => (b.importance - a.importance) || (b.createdAt - a.createdAt)),
-		summaries: [...store.summaries].sort((a, b) => b.createdAt - a.createdAt),
+		summaries: store.summaries.filter(summary => !summaryEvidenceBlocked(store, summary.evidence, true, false)).sort((a, b) => b.createdAt - a.createdAt),
 	}
 }
 
@@ -1118,18 +1137,23 @@ export const deleteMemoryForever = (id: string): boolean => {
  * 从用户消息提取记忆并入库存 (规则法 + 记忆合并). 返回本次"净新增"条数.
  * 合并：严格判定为同一说法时刷新旧记忆，不重复堆叠。
  */
-export const addMemoriesFromText = (text: string): number => {
+export const addMemoriesFromText = (text: string, source?: EvidenceMessage): number => {
 	const store = syncMemoryFromDisk()
 	const before = store.memories.length
 	const liveAt = Math.max(Date.now(), store.memories.reduce((at, m) => Math.max(at, m.fadedAt ?? 0, m.sourceTs ?? 0), 0) + 1)
 	const already = store.memories.find(m => isActiveMemory(m) && isSameContent(m.content, text))
-	const fresh = extractMemories(text).map(m => ({...m, content: already?.content ?? m.content, sourceTs: liveAt, sourceKind: "rule" as const}))
-	// 只有当前用户的新指令可以撤销删除；旧对话整理永远不走这个入口。
+	const fresh = extractMemories(text).map(m => ({...m, content: already?.content ?? m.content, sourceTs: source?.ts ?? liveAt, sourceMessages: source ? sourcesForFact(m.content, [source]) : undefined, sourceKind: "rule" as const}))
+	// 新的明确记住是独立授权，不还原旧身份，也不移除旧回收项或墓碑。
 	if (/(?:记住|记着|别忘了|帮我记下|记一下)/.test(text)) {
 		for (const m of fresh) if ((m.tags ?? []).includes("explicit")) {
-			for (const old of store.deletedBin ?? []) if (textMentionsMemory(m.content, old)) removeTombstone(old.id)
-			setContentAction(store, m, "restored")
-			store.deletedBin = (store.deletedBin ?? []).filter(old => !textMentionsMemory(m.content, old))
+			const keys = new Set(summaryFactKeys(m.content))
+			const related = (store.contentActions ?? []).filter(action => deletedAction(action) &&
+				(action.key === memoryContentKey(m.content) || action.summaryKeys?.some(key => keys.has(key))))
+			if (!related.length) continue
+			// 旧来源重放不产生新权限；缺来源的兼容入口只代表当前显式手工操作。
+			if (source && (!source.id || !Number.isFinite(source.ts) || related.some(action =>
+				(source.ts ?? 0) <= action.at || action.sourceMessages?.some(old => old.id === source.id)))) continue
+			setContentAction(store, m, "authorized")
 		}
 	}
 	const res = applyMerge(store, fresh)
@@ -1347,7 +1371,7 @@ const invalidateIntraBatchReversals = (fresh: MemoryItem[]): number => {
  *  返回 {added 净新增条数, updated 被升级旧条数, changed 是否发生变化} —— 计数用于
  *  "记住了"气泡门控: 走 merge 兜底升级(如新说法更完整)也算 updated, 不然真升级不弹泡. */
 const writableItems = (store: MemoryStoreData, fresh: MemoryItem[]): MemoryItem[] =>
-	fresh.filter(it => !contentBlocked(store, it.content) && !store.memories.some(m =>
+	fresh.filter(it => !memoryBlocked(store, it) && !store.memories.some(m =>
 		isSameContent(m.content, it.content) && (m.invalidAt ||
 			(m.fadedAt && (m.fadedReason === "manual" || (it.sourceTs ?? 0) <= m.fadedAt)))))
 const applyMerge = (store: MemoryStoreData, fresh: MemoryItem[]): {added: number; updated: number; changed: boolean; invalidated: number; expired: number; lowvalue: number; revived: number; addedItems: MemoryItem[]; updatedItems: MemoryItem[]} => {
@@ -1482,6 +1506,7 @@ const writeBlock = (
 		exist.itemIds = [...new Set([...exist.itemIds, ...block.itemIds])]
 		exist.topic = block.topic || exist.topic
 		exist.summary = block.summary
+		exist.evidence = block.evidence
 		exist.createdAt = Math.max(exist.createdAt, block.createdAt)
 	} else {
 		list.push(block)
@@ -1514,17 +1539,20 @@ const withTimeout = <T,>(p: Promise<T>, ms: number): Promise<T> =>
 	})
 
 /** Exact/normalized evidence checks are guards, not a semantic judge. */
-const automaticFactAllowed = (content: string, messages: readonly {role: string; content: string}[]): boolean =>
-	supportedAutomaticFact(content, messages, (text, fact) => {
-		const body = normalizeForCompare(fact).replace(/^(?:记住|用户|主人|我)(?:的)?[：:]?/, "")
-		return (body.length >= 2 && normalizeForCompare(text).includes(body)) ||
-			textMentionsMemory(text, {content: fact} as MemoryItem)
-	})
+const matchesFact = (text: string, fact: string): boolean => {
+	const body = normalizeForCompare(fact).replace(/^(?:记住|用户|主人|我)(?:的)?[：:]?/, "")
+	return (body.length >= 2 && normalizeForCompare(text).includes(body)) ||
+		textMentionsMemory(text, {content: fact} as MemoryItem)
+}
+const sourcesForFact = (content: string, messages: readonly EvidenceMessage[]) =>
+	factSources(content, messages, matchesFact)
 
-/** The summary channel must not reintroduce a claim rejected from the memory block. */
-const automaticSummary = (text: string, messages: readonly {role: string; content: string}[]): string =>
-	(text.match(/[^。！？!?；;\n]+(?:[。！？!?；;]|\n|$)/g) ?? [])
-		.filter(sentence => automaticFactAllowed(sentence, messages)).join("")
+const evidenceForFact = (content: string, messages: readonly EvidenceMessage[]) => ({
+	sourceMessages: sourcesForFact(content, messages), sourceTs: factSourceTime(content, messages, matchesFact),
+})
+
+const automaticFactAllowed = (content: string, messages: readonly EvidenceMessage[]): boolean =>
+	supportedAutomaticFact(content, messages, matchesFact)
 
 /**
  * 混合提取: 规则法 + LLM 法 (捕捉委婉表达). LLM 失败不影响规则结果.
@@ -1595,7 +1623,7 @@ export interface MemoryWriteResult {
  * 把 AI 提取的事实写入记忆库 (Mem0 第二段: 更新决策).
  * 1. 用关键词召回与新事实相似的旧记忆作为候选; 没有候选 → 全是新信息, 直接合并 (省一次调用);
  * 2. 一次 LLM 调用做 ADD/UPDATE/DELETE/NONE 决策 (超时或解析失败 → 直接合并兜底);
- * 3. 先执行 UPDATE(改写旧条, 保留 id)/DELETE(矛盾旧条走墓碑), 再把新事实合并入库
+ * 3. 决策只作用于本次提供且版本未变的候选；未被明确吸收的事实仍独立入库。
  *    (与库内重叠的会自动合并升级, 不会重复堆叠).
  * 好处: 判重与冲突由语义决定, 不再依赖"字符串包含", 也解决了改口/同义改写问题.
  */
@@ -1606,7 +1634,7 @@ export const applyLlmMemoryDecision = async (
 	if (!facts.length) return {added: 0, updated: 0, deleted: 0, invalidated: 0, usedLlm: false}
 	const store = syncMemoryFromDisk()
 	const generation = generationOf(store)
-	facts = writableItems(store, facts)
+	facts = writableItems(store, facts).map(f => ({...f, tags: [...f.tags], kw: f.kw ? [...f.kw] : undefined}))
 	if (!facts.length) return {added: 0, updated: 0, deleted: 0, invalidated: 0, usedLlm: false}
 	/**
 	 * 参与判重/候选/归属的旧记忆池 —— **只含仍然有效的**。
@@ -1624,19 +1652,16 @@ export const applyLlmMemoryDecision = async (
 	 */
 	const reversalInvalidated = invalidateReversals(store, facts)
 	const pool = store.memories.filter(isActiveMemory)
+	const poolVersions = new Map(pool.map(m => [m.id, decisionVersion(m)]))
 	// 1) 选候选旧记忆: 关键词命中 + 最近更新 + 高重要 三路混合
 	//    (只看关键词会漏掉"衰减严重的老记忆", 只看新旧又会漏掉相关的; 与语义召回同思路)
-	//    同时记录"哪条新事实召回到了哪些旧记忆" —— UPDATE 吸收该事实时要用它判断
+	//    候选用于判定调用成本；事实归属由返回的 factIds 明确指定。
 	const candidates = new Map<string, MemoryItem>()
-	const factCands: Set<string>[] = facts.map(() => new Set<string>())
-	/** 新事实 → 与它"近重复"的旧记忆 id (similarity ≥ NEAR_DUP_DICE): 必须进候选, 见下 */
-	const nearCands: Set<string>[] = facts.map(() => new Set<string>())
 	let keywordHit = false
 	for (let i = 0; i < facts.length; i += 1) {
 		const factTokens = new Set(tokenize(facts[i].content))
 		for (const hit of recallMemories(store.memories, facts[i].content, 5).hits) {
 			candidates.set(hit.id, hit)
-			factCands[i].add(hit.id)
 			// 注意: recallMemories 的阈值里含 importance/新鲜度等非语义项,
 			// 一条"很新但完全不相关"的记忆也会过阈值 —— 这里必须真看词面重叠,
 			// 否则"是否值得调 LLM"的成本控制会失效 (几乎每次都调).
@@ -1670,7 +1695,6 @@ export const applyLlmMemoryDecision = async (
 				if (!m.content) continue
 				if (contentSimilarity(m.content, facts[i].content) < NEAR_DUP_DICE) continue
 				candidates.set(m.id, m)
-				nearCands[i].add(m.id)
 				keywordHit = true
 			}
 		}
@@ -1693,21 +1717,19 @@ export const applyLlmMemoryDecision = async (
 			for (let i = 0; i < facts.length; i += 1) {
 				if (m.type !== facts[i].type) continue
 				candidates.set(m.id, m)
-				// 也记进 nearCands: 决策 (UPDATE/NONE) 判"同一件事"时要能吸收掉这条事实,
-				// 只进候选不记归属的话, AI 说"已有同一件事"也照样入库并存两条
-				nearCands[i].add(m.id)
 				typeFallbackHit = true
 			}
 		}
 	}
 	const existing = [...candidates.values()].slice(0, DECISION_CANDIDATES)
+	const offeredVersions = new Map(existing.map(m => [m.id, decisionVersion(m)]))
 	// 决策前的严格归一化归属 (兜底去重用, 见 3b): 记下可确定是同一说法的旧条
 	// 的那条旧记忆 id。必须在这里定下来 —— 决策的 UPDATE 会改写旧条文本, 事后现算会
 	// 把被改写的旧条认成"包含该事实", 于是新事实全被吸收、真正的新信息反而丢了。
 	const factOwner: (string | null)[] = facts.map(f => {
 		let hit: string | null = null
 		for (const m of pool) {
-			if (!m.content || !isSameContent(m.content, f.content)) continue
+			if (!m.content || !sameDecisionFact(m.content, f.content)) continue
 			if (hit) return null   // 多条旧条都包含 → 判不准, 交给 merge/用户
 			hit = m.id
 		}
@@ -1730,7 +1752,7 @@ export const applyLlmMemoryDecision = async (
 	try {
 		const raw = await withTimeout(
 			llmCall(buildLlmMemoryDecisionPrompt(
-				facts.map(f => ({content: f.content, type: f.type})),
+				facts.map(f => ({id: f.id, content: f.content, type: f.type})),
 				existing.map(m => ({id: m.id, content: m.content, type: m.type})),
 			)),
 			DECISION_TIMEOUT_MS,
@@ -1740,104 +1762,29 @@ export const applyLlmMemoryDecision = async (
 		decisions = []
 	}
 	if (generationOf(syncMemoryFromDisk()) !== generation || cache !== store) return {added: 0, updated: 0, deleted: 0, invalidated: 0, usedLlm: false}
-	// 等待期间被修改的候选不再接受旧决策，仍可走当前状态下的确定性合并。
-	if (existing.some(old => !store.memories.some(m => m.id === old.id && m.updatedAt === old.updatedAt && isActiveMemory(m)))) decisions = []
-	// 3a) 执行 UPDATE / DELETE (只认库内真实 id; "new" 与编造的 id 一律忽略)
-	let updated = 0
-	let deleted = 0
-	/** 被作废 (被新信息取代) 的条数 —— 与 deleted 分开计数: 作废可还原, 删除不可。
-	 *  初值 = 上面那趟**确定性改口消解**已经作废掉的条数 (它不看模型, 先扣掉) */
-	let invalidated = reversalInvalidated
-	const absorbed = new Set<number>() // 已被 UPDATE/NONE 吸收的新事实下标 (不再单独入库, 防两份措辞并存)
-	if (decisions.length) {
-		const byId = new Map(pool.map(m => [m.id, m]))
-		const now = Date.now()
-		const delIds = new Set<string>()   // 用户/调用方显式删除 (登记墓碑) —— 当前决策路径不再产生
-		const invIds = new Set<string>()   // 被新信息取代 → 作废 (可还原)
-		const patch = new Map<string, string>()
-		/** 决策要求"这条新事实不必再存"的旧记忆 id: UPDATE (已吸收) 或 NONE (判定同一件事) */
-		const resolvedIds = new Set<string>()
-		for (const d of decisions) {
-			const old = byId.get(d.id)
-			if (!old) continue
-			if (d.event === "DELETE") {
-				/* DELETE = "旧说法已不成立" → **作废**而不是抹掉 (2026-09-27, 借鉴 Zep 的 edge invalidation)。
-				 *
-				 * 为什么要改: 原实现在这里有一道保护闸 —— 显式/固定/importance ≥ 0.85 的记忆
-				 * 不许被 AI 删除。而**名字、身份**这类最需要纠正的记忆, 规则给的 importance 恰恰是
-				 * 0.9 ⇒ 实测「我叫小明」改成「我叫小刚」时会新旧并存, **恰恰纠不了**
-				 * (证据: tmp-memcheck/probe-mem-correction.mjs 的第 ④⑤ 组)。
-				 * 作废是可一键还原的, 那句判错的代价从"永久丢数据"降到"点一下还原",
-				 * 所以那道保护闸**不再需要** —— 死结自然解开。
-				 *
-				 * 仍然保留的底线: 只认库里真实存在的 id (byId 查过), 编造 id 直接跳过;
-				 * 作废条留在文件里, 用户可在记忆库「历史」里看到并还原。 */
-				invIds.add(d.id)
-				continue
-			}
-			// NONE = "库里已有同一件事, 新事实不必再存一遍" → 吸收, 否则同一件事换说法后
-			// 会按 merge 兜底 (只认原文包含) 又新增一条 (实测: 近重复场景 added=1)
-			if (d.event === "NONE") { resolvedIds.add(d.id); continue }
-			if (d.event !== "UPDATE" || !d.text) continue
-			if (!writableItems(store, [{...old, content: d.text, sourceTs: now}]).length) continue
-			const oldFact = selfFact(old.content), nextFact = selfFact(d.text)
-			// 单值改口应保留旧条，交给确定性写入作废，不能直接覆盖历史。
-			if (oldFact && nextFact && (oldFact.key !== nextFact.key || oldFact.value !== nextFact.value)) continue
-			// UPDATE 只在"新信息不比旧条少"时改写, 避免把更完整的旧记忆改写成更简的版本;
-			// 更简的改写请求不是"没判重", 而是"AI 认为这两条本来是一件事" ——
-			// 所以旧条不动 (它更全), 但**新事实也不算新增** (否则同一件事又并存两条)。
-			if (d.text.length >= old.content.length) patch.set(d.id, d.text)
-			resolvedIds.add(d.id)
-		}
-		// 被判定"同一件事"的旧条 → 对应新事实不再单独入库。
-		// 候选来源两路都要看: 词面召回 (factCands) 与近重复召回 (nearCands)。
-		// UPDATE/NONE 只要命中**任一**候选即吸收, 不要求那个候选与事实'原文包含' ——
-		// 否则近重复 (词面只重叠 1 个 bigram) 这条路上判重成功了却照样入库并存。
-		if (resolvedIds.size) {
-			facts.forEach((_, i) => {
-				for (const id of [...factCands[i], ...nearCands[i]]) {
-					if (resolvedIds.has(id)) { absorbed.add(i); break }
-				}
-			})
-		}
-		if (patch.size) {
-			store.memories = store.memories.map(m =>
-				patch.has(m.id) ? {...m, content: patch.get(m.id) as string, sourceKind: "llm" as const,
-					sourceTs: Math.max(...facts.map(f => f.sourceTs ?? f.createdAt)), updatedAt: Math.max(now, m.updatedAt + 1)} : m
-			)
-			updated = patch.size
-		}
-		if (invIds.size) {
-			// 作废: 只标 invalidAt, 不删、不打墓碑 —— 用户可在记忆库「历史」里还原。
-			// updatedAt 一并**严格增大**: 双实例合并按最后改动时间取胜, 而 Date.now() 与旧
-			// updatedAt 可能同毫秒 → 平局会让磁盘上"还没作废"的副本反吃回来 (实测丢失过)
-			const nowInv = Date.now()
-			store.memories = store.memories.map(m =>
-				invIds.has(m.id) && !m.invalidAt
-					? {...m, invalidAt: nowInv, updatedAt: Math.max(nowInv, (m.updatedAt ?? m.createdAt ?? 0) + 1)}
-					: m
-			)
-			invalidated += invIds.size
-		}
-		if (delIds.size) {
-			const removed = store.memories.filter(m => delIds.has(m.id))
-			markDeleted(removed) // 墓碑: 防止被磁盘旧副本复活
-			store.memories = store.memories.filter(m => !delIds.has(m.id))
-			deleted = removed.length
-		}
-	}
-	// 3b) 未被 UPDATE 吸收的新事实入库 (与库内重叠的自动合并升级, 不会重复堆叠)
-	//
-	// 兜底去重: 决策漏判时，严格归一化相等的事实只刷新旧条，不算新增。
-	// 否则"重复说同一句话"又攒出一条一模一样的记忆。
-	// 判据在决策**改动库之前**就固定下来 (factOwner): UPDATE 会把旧条文本改写成新事实,
-	// 事后现算的话每个事实都能"找到"刚刚被改写出来的自己, 变成全部吸收。
+	// Revalidate the exact records offered to this request, independently per candidate.
+	const allowedFacts = new Set(writableItems(store, facts).map(f => f.id))
+	decisions = decisions.filter(d => (!d.factIds || d.factIds.every(id => allowedFacts.has(id))) &&
+		(d.event !== "UPDATE" || writableItems(store, [{...facts[0], content: d.text}]).length > 0))
+	const {patches, invalidIds, absorbed} = planMemoryDecisions(decisions, facts, store.memories, offeredVersions)
+	const now = Date.now()
+	store.memories = store.memories.map(m => {
+		const patch = patches.get(m.id)
+		if (patch) return {...m, content: patch.text, sourceKind: "llm" as const,
+			sourceTs: patch.sourceTs, sourceMessages: patch.sourceMessages, updatedAt: Math.max(now, m.updatedAt + 1)}
+		if (invalidIds.has(m.id)) return {...m, invalidAt: now, updatedAt: Math.max(now, m.updatedAt + 1)}
+		return m
+	})
+	const updated = patches.size, deleted = 0
+	const invalidated = reversalInvalidated + invalidIds.size
+	// A pre-request duplicate owner is valid only if it survived unchanged and active.
 	for (let i = 0; i < facts.length; i += 1) {
-		if (absorbed.has(i)) continue
+		if (absorbed.has(i) || !allowedFacts.has(facts[i].id)) continue
 		const owner = factOwner[i]
-		if (!owner) continue
+		if (!owner || invalidIds.has(owner) || !store.memories.some(m => m.id === owner &&
+			isActiveMemory(m) && decisionVersion(m) === poolVersions.get(owner))) continue
 		absorbed.add(i)
-		store.memories = store.memories.map(m => m.id === owner ? {...m, updatedAt: Math.max(Date.now(), m.updatedAt + 1)} : m)
+		store.memories = store.memories.map(m => m.id === owner ? {...m, updatedAt: Math.max(now, m.updatedAt + 1)} : m)
 	}
 	const toWrite = absorbed.size ? facts.filter((_, i) => !absorbed.has(i)) : facts
 	const mres = toWrite.length ? applyMerge(store, toWrite) : {added: 0, updated: 0, changed: false, invalidated: 0}
@@ -1864,14 +1811,16 @@ export const extractMemoriesSmart = async (
 	userText: string,
 	llmCall: ((prompt: string) => Promise<string>) | null,
 	recentContext: {role: string; content: string}[] = [],
+	source?: EvidenceMessage,
 ): Promise<SmartExtractResult> => {
 	const result: SmartExtractResult = {added: 0, updated: 0, deleted: 0, invalidated: 0, usedLlm: false, tips: []}
+	if (source && (source.role !== "user" || source.origin === "touch")) return result
 	const generation = generationOf(syncMemoryFromDisk())
-	const evidenceAt = Date.now()
+	const evidenceAt = source?.ts ?? Date.now()
 	// 1) 规则通道 (免费, 永远跑)
 	try {
 		const ruleItems = extractMemories(userText)
-		result.added = addMemoriesFromText(userText)
+		result.added = addMemoriesFromText(userText, source)
 		if (result.added > 0) result.tips = ruleItems.slice(0, 2).map(i => i.content)
 	} catch (e) {
 		console.error("[mem] rule extract failed:", e)
@@ -1882,7 +1831,7 @@ export const extractMemoriesSmart = async (
 		const raw = await llmCall(buildLlmExtractPrompt(userText, recentContext))
 		if (generationOf(syncMemoryFromDisk()) !== generation) return result
 		const facts = parseLlmMemories(raw).filter(m => automaticFactAllowed(m.content, [{role: "user", content: userText}]))
-			.map(m => ({...m, sourceTs: evidenceAt, sourceKind: "llm" as const}))
+			.map(m => ({...m, sourceTs: evidenceAt, sourceMessages: source ? sourcesForFact(m.content, [source]) : undefined, sourceKind: "llm" as const}))
 		if (!facts.length) return result
 		const write = await applyLlmMemoryDecision(facts, llmCall)
 		result.added += write.added
@@ -1942,11 +1891,14 @@ export interface MemoryRecall {
 	generation: string
 	limit: number
 	ranked: {item: MemoryItem; score: number}[]
+	exactId?: string
+	versions: ReadonlyMap<string, string>
 	considered: number
 	matched: number
 	source: MemInjectSource
 	note: string
 	historical?: boolean
+	ambiguous?: boolean
 }
 
 export const historicalFactKey = (query: string): string | null => {
@@ -1955,12 +1907,17 @@ export const historicalFactKey = (query: string): string | null => {
 	const abbreviated = query.replace(/以前|过去|原来|曾经|之前|旧/g, "").replace(/^[的\s]+/, "")
 	return selfQueryFactKey(query) ?? (/^(?:名字|姓名|称呼)(?:叫|是|为|改)/.test(abbreviated) ? "self:name" : null)
 }
-const recallPool = (store: MemoryStoreData, query: string): MemoryItem[] => {
+const recallPool = (store: MemoryStoreData, query: string, search: string, items = store.memories): MemoryItem[] => {
+	if (unreadableFiles.has(FILE)) return []
 	const key = historicalFactKey(query)
-	return store.memories.filter(m => !contentBlocked(store, m.content) && (isActiveMemory(m) ||
-		(!!key && !!m.invalidAt && !m.fadedAt && selfFact(m.content)?.key === key)))
-		.map(m => m.invalidAt ? {...m, invalidAt: undefined} : m)
+	const tombs = new Set(store.tombstones?.map(t => t.id))
+	return items.filter(m => !m.deletedAt && !tombs.has(m.id) && (key
+		? !!m.invalidAt && !m.fadedAt && selfFact(m.content)?.key === key
+		: isActiveMemory(m)) && recallSubjectMatches(search, m) && recallIntentMatches(query, m) && !memoryBlocked(store, m))
 }
+
+const recallVersions = (items: readonly {item: MemoryItem}[]): ReadonlyMap<string, string> =>
+	new Map(items.map(({item}) => [item.id, decisionVersion(item)]))
 
 /** 候选选择不更新次数、不记录已发送。 */
 export const selectRecall = (query: string, recent: readonly RecallTurn[] = []): MemoryRecall => {
@@ -1968,55 +1925,69 @@ export const selectRecall = (query: string, recent: readonly RecallTurn[] = []):
 	const resolved = buildRecallQuery(query, recent)
 	const searchQuery = resolved.search
 	const store = syncMemoryFromDisk()
-	const pool = resolved.unresolved ? [] : recallPool(store, searchQuery)
-		.filter(m => recallSubjectMatches(searchQuery, m) && recallIntentMatches(query, m))
-	const primary = recallMemories(pool, searchQuery, MEMORY_BLOCK_LIMIT + KW_FALLBACK_LIMIT, true)
-	const aliases = recallMemoriesByKeywords(pool, searchQuery, KW_FALLBACK_LIMIT)
+	const pool = resolved.unresolved ? [] : recallPool(store, query, searchQuery)
+	const historicalKey = historicalFactKey(query)
+	const historical = !!historicalKey
+	const direct = directRecall(pool, historicalKey ?? selfQueryFactKey(query), historical)
+	const searchable = historical || direct.ambiguous ? [] : direct.ordinary
+	const ordinaryLimit = MEMORY_BLOCK_LIMIT - (direct.exact ? 1 : 0)
+	const primary = recallMemories(searchable, searchQuery, ordinaryLimit + KW_FALLBACK_LIMIT, true)
+	const aliases = recallMemoriesByKeywords(searchable, searchQuery, KW_FALLBACK_LIMIT)
 	const candidates = new Map(primary.ranked.map(r => [r.item.id, r]))
 	for (const r of aliases.ranked) if (!candidates.has(r.item.id)) candidates.set(r.item.id, r)
-	let ranked = diversifyHits([...candidates.values()].sort((a, b) => b.score - a.score), MEMORY_BLOCK_LIMIT)
-	let matched = candidates.size
-	let source: MemInjectSource = "keyword"
-	if (!primary.ranked.length && aliases.ranked.length) source = "keyword-kw"
-	const factKey = historicalFactKey(query) ?? selfQueryFactKey(query)
-	if (factKey) {
-		const direct = pool.filter(m => selfFact(m.content)?.key === factKey)
-		for (const m of direct) if (!ranked.some(r => r.item.id === m.id)) ranked.push({item: m, score: m.importance})
-		ranked = ranked.slice(0, MEMORY_BLOCK_LIMIT)
-		matched = Math.max(matched, direct.length)
-	}
+	const ranked = diversifyHits([...candidates.values()].sort((a, b) => b.score - a.score), ordinaryLimit)
+	let matched = candidates.size + direct.matches.length
+	const source = !primary.ranked.length && aliases.ranked.length ? "keyword-kw" : "keyword"
 	// Attribute questions can have no content tokens (“我喜欢什么”). Only explicit
 	// subjects and interrogative predicates use this route, never incidental “喜欢”.
 	const subject = subjectHints(query)
 	if ((subject.self || subject.roles.length || subject.names.length) && !/^(?:最)?(?:喜欢|爱喝|爱吃)/.test(query.trim()) &&
 		/(?:最)?(?:喜欢|爱喝|爱吃)(?:什么|啥|哪些)/.test(query)) {
-		const preferences = pool.filter(m => /喜欢|爱喝|爱吃/.test(m.content))
-		for (const item of preferences) if (!ranked.some(r => r.item.id === item.id)) ranked.push({item, score: item.importance})
-		ranked = ranked.slice(0, MEMORY_BLOCK_LIMIT)
+		const preferences = searchable.filter(m => /喜欢|爱喝|爱吃/.test(m.content))
+		for (const item of preferences) {
+			if (ranked.length >= ordinaryLimit) break
+			if (!ranked.some(r => r.item.id === item.id)) ranked.push({item, score: item.importance})
+		}
 		matched = Math.max(matched, preferences.length)
 	}
+	const structured = historical ? direct.matches.slice(0, MEMORY_BLOCK_LIMIT) : direct.exact ? [direct.exact] : []
+	ranked.unshift(...structured.map(item => ({item, score: item.importance})))
 	return {query, searchQuery, generation: generationOf(store), limit: MEMORY_BLOCK_LIMIT, ranked,
+		exactId: direct.exact?.id, versions: recallVersions(ranked),
 		metrics: {elapsedMs: performance.now() - start, outcome: resolved.unresolved ? "unresolved" : "lexical",
 			candidates: Math.max(matched, ranked.length), channels: {lexical: primary.ranked.length, alias: aliases.ranked.length, diverse: 0, recent: 0, important: 0},
 			contextTurns: resolved.contextTurns, selected: ranked.length},
-		considered: pool.length, matched, source, historical: !!historicalFactKey(query),
-		note: ranked.length ? "" : pool.length ? "正文与别名都没命中" : "库里没有生效记忆"}
+		considered: pool.length, matched, source, historical, ambiguous: direct.ambiguous,
+		note: direct.ambiguous ? "同一字段存在冲突" : ranked.length ? "" : pool.length ? "正文与别名都没命中" : "库里没有生效记忆"}
 }
 
 /** 在真正发起请求前按 id 重新读取；整条放入预算，避免计数未发送的尾部。 */
-export const materializeRecall = (selection: MemoryRecall, maxChars = 1800): {text: string; ids: string[]} => {
+export const materializeRecall = (selection: MemoryRecall, maxChars = 1800): {
+	text: string; ids: string[]; sourceIds?: string[]; exactText?: string; otherText?: string; ambiguous?: boolean
+} => {
 	const store = syncMemoryFromDisk()
-	if (generationOf(store) !== selection.generation) return {text: "", ids: []}
+	if (!selection.limit || unreadableFiles.has(FILE) || generationOf(store) !== selection.generation) return {text: "", ids: []}
+	const opening = selection.source === "opening"
+	const search = selection.searchQuery ?? selection.query
+	const currentKey = opening || selection.historical ? null : selfQueryFactKey(selection.query)
+	const selected = new Set(selection.ranked.map(hit => hit.item.id))
+	const relevant = store.memories.filter(item => selected.has(item.id) || (currentKey && selfFact(item.content)?.key === currentKey))
+	const eligible = opening
+		? relevant.filter(item => isActiveMemory(item) && !item.deletedAt && !store.tombstones?.some(t => t.id === item.id) && !memoryBlocked(store, item))
+		: recallPool(store, selection.query, search, relevant)
+	if (currentKey && directRecall(eligible, currentKey, false).ambiguous) return {text: "", ids: [], ambiguous: true}
+	const byId = new Map(eligible.map(item => [item.id, item]))
 	const items: MemoryItem[] = []
 	for (const {item} of selection.ranked.slice(0, selection.limit)) {
-		const current = store.memories.find(m => m.id === item.id)
-		if (!current || contentBlocked(store, current.content) || current.fadedAt) continue
-		if (selection.source !== "opening" && !recallSubjectMatches(selection.searchQuery ?? selection.query, current)) continue
-		if (current.invalidAt && !(selection.historical && selfFact(current.content)?.key === historicalFactKey(selection.query))) continue
+		const current = byId.get(item.id)
+		if (!current || decisionVersion(current) !== selection.versions.get(item.id)) continue
 		const rendered = current.invalidAt ? {...current, content: `${current.content}（已作废的旧说法，仅供历史回顾）`} : current
 		if (buildMemoryBlock([...items, rendered], selection.limit).length <= maxChars) items.push(rendered)
 	}
-	return {text: buildMemoryBlock(items, selection.limit), ids: items.map(m => m.id)}
+	const exact = items[0]?.id === selection.exactId && items[0]
+	return {text: buildMemoryBlock(items, selection.limit), ids: items.map(m => m.id),
+		sourceIds: items.flatMap(item => (item.sourceMessages ?? []).map(source => source.id)),
+		...(exact ? {exactText: buildMemoryBlock([exact]), otherText: buildMemoryBlock(items.slice(1))} : {})}
 }
 const dispatchedRecalls = new Set<string>()
 /** 调用桥成功接受请求后提交一次，开场仍不强化。 */
@@ -2028,9 +1999,14 @@ export const commitRecall = (selection: MemoryRecall, requestId: string, sentIds
 	if (generationOf(store) !== selection.generation) return
 	const ids = new Set(sentIds)
 	const ranked = selection.ranked.filter(r => ids.has(r.item.id))
-	if (selection.source !== "opening" && ids.size) {
-		store.memories = store.memories.map(m => ids.has(m.id) ? {...m, lastAccessedAt: Date.now(), accessCount: m.accessCount + 1} : m)
-		persist()
+	if (selection.source !== "opening" && !unreadableFiles.has(FILE) && ids.size) {
+		let reinforced = false
+		store.memories = store.memories.map(m => {
+			if (!ids.has(m.id) || decisionVersion(m) !== selection.versions.get(m.id) || memoryBlocked(store, m)) return m
+			reinforced = true
+			return {...m, lastAccessedAt: Date.now(), accessCount: m.accessCount + 1}
+		})
+		if (reinforced) persist()
 	}
 	diagInject(selection.source, selection.query, selection.limit, ranked, selection.considered,
 		selection.matched, selection.note, selection.metrics)
@@ -2058,17 +2034,20 @@ export const selectRecallSmart = async (
 	onCandidates?: (data: Pick<RecallMetrics, "candidates" | "channels" | "contextTurns">) => void,
 ): Promise<MemoryRecall> => {
 	const start = performance.now()
-	const store = syncMemoryFromDisk()
 	const fallback = selectRecall(query, recent)
+	const effectiveLimit = Math.max(0, Math.min(topK, MEMORY_BLOCK_LIMIT))
+	const bounded = {...fallback, limit: effectiveLimit, ranked: fallback.ranked.slice(0, effectiveLimit)}
+	if (!effectiveLimit || fallback.historical || fallback.ambiguous || fallback.metrics?.outcome === "unresolved") return bounded
+	const store = load()
 	const search = fallback.searchQuery ?? query
-	if (fallback.metrics?.outcome === "unresolved") return fallback
-	// 只拿**有效**记忆当候选: 作废条从这里漏出去就会又被注入 (它连"高重要/最新"两路
-	// 粗筛都能进, 与 openingMemoryBlock 同一个坑)
-	const all = recallPool(store, search).filter(m => recallSubjectMatches(search, m) && recallIntentMatches(query, m))
-	if (!all.length) return {...fallback, metrics: {...fallback.metrics!, outcome: "no-candidates"}}
-	const candidate = smartCandidates(all, search, fallback.ranked.map(r => r.item))
+	// 单值字段独立保位，同一事实的其他表述也不进入精排。
+	const all = directRecall(recallPool(store, query, search), selfQueryFactKey(query), false).ordinary
+	if (!all.length) return bounded.ranked.length ? bounded : {...bounded, metrics: {...fallback.metrics!, outcome: "no-candidates"}}
+	const candidate = smartCandidates(all, search,
+		fallback.ranked.filter(hit => hit.item.id !== fallback.exactId).map(hit => hit.item))
 	const pre = candidate.items
 	onCandidates?.({candidates: pre.length, channels: candidate.channels, contextTurns: fallback.metrics?.contextTurns ?? 0})
+	const versions = recallVersions(pre.map(item => ({item})))
 	let picked: MemoryItem[] = []
 	let llmOk = false // LLM 成功返回 (即使无命中)
 	let outcome: RecallMetrics["outcome"] = "parse-error"
@@ -2091,8 +2070,8 @@ export const selectRecallSmart = async (
 			error instanceof Error && error.name === "AbortError" ? "cancelled" : "network-error"
 	}
 	// A valid empty selection stays empty; only failures use lexical fallback.
-	const effectiveLimit = Math.max(0, Math.min(topK, MEMORY_BLOCK_LIMIT))
-	picked = picked.slice(0, effectiveLimit)
+	const exact = fallback.ranked.find(hit => hit.item.id === fallback.exactId)
+	picked = (exact ? [exact.item, ...picked] : picked).slice(0, effectiveLimit)
 	// A3: 得分的计算必须在**强化之前**做 —— 那才是"被选中时的依据";
 	// 先 +1 再算, 记录里显示的分数与当时的决策就不是一回事了。
 	const scoreTokens = tokenize(query)
@@ -2100,9 +2079,10 @@ export const selectRecallSmart = async (
 	const sourceSmart: MemInjectSource = llmOk ? "smart-llm" : "smart-fallback"
 	const metrics: RecallMetrics = {elapsedMs: performance.now() - start, outcome, candidates: pre.length,
 		channels: candidate.channels, contextTurns: fallback.metrics?.contextTurns ?? 0, selected: llmOk ? picked.length : Math.min(fallback.ranked.length, effectiveLimit)}
-	if (!llmOk) return {...fallback, limit: effectiveLimit, ranked: fallback.ranked.slice(0, effectiveLimit), metrics,
+	if (!llmOk) return {...bounded, metrics,
 		source: "smart-fallback", note: `AI 召回降级：${outcome}`}
 	return {...fallback, limit: effectiveLimit, ranked: rankedSmart, source: sourceSmart,
+		versions: new Map([...versions, ...fallback.versions]),
 		metrics, matched: picked.length, note: picked.length ? "" : "AI 判定没有相关记忆"}
 }
 export const recallForQuerySmart = async (query: string, llmCall: (prompt: string) => Promise<string>, topK = MEMORY_BLOCK_LIMIT): Promise<string> =>
@@ -2157,7 +2137,7 @@ export const selectOpeningRecall = (query = "", limit = OPENING_LIMIT): MemoryRe
 	}
 	// A3: 开场注入以往完全不可见 —— 而"开场她到底知不知道我是谁"恰恰是这个函数存在的理由
 	const considered = store.memories.filter(isActiveMemory).length
-	return {query: q, generation: generationOf(store), limit, ranked, considered, matched: picked.length,
+	return {query: q, generation: generationOf(store), limit, ranked, versions: recallVersions(ranked), considered, matched: picked.length,
 		source: "opening", note: "开场注入：只读不强化"}
 }
 export const openingMemoryBlock = (query = "", limit = OPENING_LIMIT): string =>
@@ -2166,12 +2146,13 @@ export const openingMemoryBlock = (query = "", limit = OPENING_LIMIT): string =>
 /**
  * 读取当前可注入的历史总结块 (空串 = 无)
  */
-export const summaryBlock = (timeAware = false, historical = false): string => {
+export const summaryContext = (timeAware = false, historical = false) => {
 	const store = syncMemoryFromDisk()
 	const usable = (list: MemorySummary[]): MemorySummary[] => list
 		.map(s => filteredSummary(store, s, historical)).filter((s): s is MemorySummary => !!s)
-	return buildSummaryBlock(usable(store.summaries), {metas: usable(store.meta ?? []), timeAware})
+	return renderSummaryBlock(usable(store.summaries), {metas: usable(store.meta ?? []), timeAware})
 }
+export const summaryBlock = (timeAware = false, historical = false): string => summaryContext(timeAware, historical).text
 
 /**
  * 剥离 LLM 摘要末尾的「记忆要点」段 (⑩ 回流用).
@@ -2395,8 +2376,8 @@ const diagLibSnapshot = (store: MemoryStoreData): {active: number; faded: number
  * @returns 是否本次生成了摘要
  */
 export const summarizeIfNeeded = async (
-	messages: {role: string; content: string; ts?: number}[],
-	summarizeCall: (prompt: string) => Promise<string>,
+	messages: EvidenceMessage[],
+	summarizeCall: (prompt: string, sourceAvailable?: () => boolean) => Promise<string>,
 	/**
 	 * 是否在同一次调用里产出**记忆块** (默认 true)。
 	 * 传 false = 设置里关掉了「用 AI 提取与整理记忆」: 提示词退回文本式「记忆要点」,
@@ -2408,12 +2389,21 @@ export const summarizeIfNeeded = async (
 	 * 自动整理仍按阈值走 (省调用); 手动入口是给"想马上固化"的用户用的。
 	 */
 	force = false,
+	retryBatchKey?: string,
 ): Promise<boolean> => {
-	const store = load()
+	const store = syncMemoryFromDisk()
 	const total = messages.length
-	// 尚未摘要的起点 (累计已摘要 - 累计已裁剪, 并跳过开头的占位 system 条; 见 resumeIndex)
-	const start = resumeIndex(store, messages)
-	const pending = total - RAW_WINDOW - start
+	const end = Math.max(0, total - RAW_WINDOW)
+	const contiguousStart = resumeIndex(store, messages)
+	const coverage = scanOrganizeBatches(messages, contiguousStart, end, store.organizeBatches)
+	const retry = retryBatchKey ? coverage.deferred.find(batch => batch.key === retryBatchKey) :
+		force && coverage.next >= end ? coverage.deferred[0] : undefined
+	if (retryBatchKey && !retry) {
+		noteOrganize(false, "待重试的原对话已变化，请刷新后重试")
+		return false
+	}
+	const start = retry?.start ?? coverage.next
+	const pending = end - start
 	if (pending <= 0) {
 		// 无待压缩区间, 直接返回。
 		// 【曾经的 bug】这里曾把游标"收回上限" `= min(游标, total - RAW_WINDOW)`。
@@ -2432,52 +2422,114 @@ export const summarizeIfNeeded = async (
 	const disk = tryParse(diskRaw)
 	if (disk && disk.summarizedMsgCount > store.summarizedMsgCount) {
 		adoptFromDisk(disk)
-		return summarizeIfNeeded(messages, summarizeCall, withMemoryBlock, force)
+		return summarizeIfNeeded(messages, summarizeCall, withMemoryBlock, force, retryBatchKey)
 	}
 	// 只取新增区间里最旧的 MAX_SUMMARIZE_BATCH 条 (按时间正序)
-	let batch = Math.min(pending, MAX_SUMMARIZE_BATCH)
+	let batch = retry?.count ?? Math.min(pending, MAX_SUMMARIZE_BATCH)
 	let chars = 0
 	for (let i = 0; i < batch; i++) {
 		chars += messages[start + i]!.content.length
-		if (chars > 9000 && i > 0) { batch = i; break }
+		if (chars > 9000 && i > 0 && !retry) { batch = i; break }
 	}
 	const newer = messages.slice(start, start + batch)
 	const batchId = summaryIdFor(newer, start)
-	if (!force && store.organizeRetry?.id === batchId && !store.organizeRetry.ok && store.organizeRetry.attempts >= 3) {
-		const status = store.summaries.some(s => s.id === batchId) ? "部分完成" : "未完成"
-		noteOrganize(false, `${status}：整理已失败 3 次，原文保留；可点立即整理重试`)
-		return false
+	const batchRef = identifyOrganizeBatch(newer)
+	const attemptForBatch = () => store.organizeRetry?.id === batchId &&
+		(!store.organizeRetry.key || store.organizeRetry.key === batchRef.key) ? store.organizeRetry : undefined
+	const previousAttempt = attemptForBatch()
+	const deferBatch = (): void => {
+		store.organizeBatches = mergeOrganizeBatches(store.organizeBatches, [{...batchRef, completed: false}])
 	}
-	const recordAttempt = (ok: boolean): void => {
-		store.organizeRetry = {id: batchId, attempts: (store.organizeRetry?.id === batchId ? store.organizeRetry.attempts : 0) + 1,
+	if (!retry && previousAttempt && !previousAttempt.ok && previousAttempt.attempts >= 3) {
+		// Upgrade a batch blocked by the old version without sending it to the model a fourth time.
+		deferBatch()
+		store.organizeRetry = {...previousAttempt, key: batchRef.key}
+		persist()
+		noteOrganize(false, "这一批已移到待重试，原文已保留")
+		return (!force || pending > batch) && summarizeIfNeeded(messages, summarizeCall, withMemoryBlock, force)
+	}
+	const recordAttempt = (ok: boolean): boolean => {
+		if (retry) return false
+		const attempts = (attemptForBatch()?.attempts ?? 0) + 1
+		store.organizeRetry = {id: batchId, key: batchRef.key, attempts,
 			at: Math.max(Date.now(), (store.organizeRetry?.at ?? 0) + 1), ok}
+		const deferred = !ok && attempts >= 3
+		if (deferred) deferBatch()
+		return deferred
 	}
 	const pieces: typeof newer[] = newer.length === 1 && newer[0]!.content.length > 9000
 		? Array.from({length: Math.ceil(newer[0]!.content.length / 9000)}, (_, i) => [{...newer[0]!, content: newer[0]!.content.slice(i * 9000, (i + 1) * 9000)}]) : [newer]
 	if (pieces.length > 8) { noteOrganize(false, "单条消息过长，原文保留，请分段整理"); return false }
-	// 整理输入剔除已删除事实；收起事实保留原文和之后新证据的恢复通路。
-	const prompts = pieces.map(piece => buildSummaryPrompt(piece.map(msg => ({...msg,
-		content: filterDeletedText(store, msg.content)})), withMemoryBlock,
+	const eligible = new Set(filterMemoryMessages(store, newer))
+	const sources = pieces.map(piece => piece.map((msg, index) => eligible.has(newer[index]!) ? summarySource(store, msg) : null))
+	const prompts = sources.map(source => buildSummaryPrompt(source, withMemoryBlock,
 		withMemoryBlock ? knownMemoryList(store) : [], withMemoryBlock ? store.exampleSet : null))
 	const prompt = prompts[0]!
 	const generation = generationOf(store)
+	const cursorBefore = store.summarizedMsgCount
+	const trimmedBefore = store.trimmedMsgCount ?? 0
+	const snapshotCurrent = (): boolean => generationOf(syncMemoryFromDisk()) === generation && cache === store &&
+		store.summarizedMsgCount === cursorBefore && (store.trimmedMsgCount ?? 0) === trimmedBefore &&
+		identifyOrganizeBatch(messages.slice(start, start + batch)).key === batchRef.key &&
+		!store.organizeBatches?.some(part => part.key === batchRef.key && (part.completed || !retry))
 	let content = ""
 	const outputs: string[] = []
 	try {
 		for (const part of prompts) {
 			outputs.push((await summarizeCall(part)).trim())
-			if (generationOf(syncMemoryFromDisk()) !== generation || cache !== store) return false
+			if (!snapshotCurrent()) return false
 		}
 		content = outputs.join("\n")
 	} catch (e) {
-		if (generationOf(syncMemoryFromDisk()) !== generation || cache !== store) return false
-		recordAttempt(false)
+		if (!snapshotCurrent()) return false
+		const deferred = recordAttempt(false)
 		persist()
 		// A3: 整理失败此前**完全静默** —— 记下来再原样抛出 (调用方的错误处理路径一个字不变)
-		noteOrganize(false, `调用失败: ${e instanceof Error ? e.message : String(e)}`.slice(0, 120))
+		noteOrganize(false, deferred ? "未完成，原文已保留，这一批已移到待重试" :
+			`调用失败: ${e instanceof Error ? e.message : String(e)}`.slice(0, 120))
 		throw e
 	}
-	if (generationOf(syncMemoryFromDisk()) !== generation || cache !== store) return false
+	if (!snapshotCurrent()) return false
+	const parsedParts = outputs.map(raw => parseStructuredSummary(raw) ?? parseBlockOutput(raw))
+	const sections = parsedParts.map(part => splitSummaryKeys(part.summaryText))
+	const currentSources = () => {
+		const eligibleNow = new Set(filterMemoryMessages(store, newer))
+		return sources.map(piece => piece.map((message, index) =>
+			message && eligibleNow.has(newer[index]!) && deletedTextUnchanged(store, message.content) ? message : null))
+	}
+	let available = currentSources()
+	let validated = sections.map((section, index) => validateSummary(section.summaryText, available[index]!))
+	const retryIndex = validated.findIndex(part => part === "format" || part === "conflict")
+	let retried = false
+	// Manual recovery makes at most one extra request. Leave automatic calls on the original path.
+	if (force && retryIndex >= 0 && validated.filter(part => typeof part === "string").length === 1) {
+		const offered = available[retryIndex]!
+		const stillOffered = (current: readonly (EvidenceMessage | null)[]): boolean =>
+			offered.every((message, index) => !message || current[index] === message)
+		const sourceAvailable = (): boolean => snapshotCurrent() && !unreadableFiles.has(FILE) && stillOffered(currentSources()[retryIndex]!)
+		if (offered.some(Boolean) && sourceAvailable()) {
+			retried = true
+			const original = parsedParts[retryIndex]!
+			const includeMemory = withMemoryBlock && original.status !== "valid"
+			try {
+				const raw = await summarizeCall(buildSummaryRetryPrompt(offered, includeMemory), sourceAvailable)
+				content += "\n" + raw
+				const repaired = parseStructuredSummary(raw) ?? parseBlockOutput(raw)
+				const section = splitSummaryKeys(repaired.summaryText)
+				if (repaired.status === "valid") parsedParts[retryIndex] = repaired
+				sections[retryIndex] = {...section, keyFacts: section.keyFacts.length ? section.keyFacts : sections[retryIndex]!.keyFacts}
+			} catch {
+				// Keep the initial failure reason if the fallback request could not complete.
+			}
+			if (!snapshotCurrent()) return false
+			available = currentSources()
+			validated = sections.map((section, index) => validateSummary(section.summaryText, available[index]!))
+			if (unreadableFiles.has(FILE) || !stillOffered(available[retryIndex]!)) {
+				validated[retryIndex] = "source"
+			}
+		}
+	}
+	if (unreadableFiles.has(FILE)) return false
 	/* 诊断日志 (P1) 的公共字段: 提示词与原始输出 —— 开关关着时 recordOrganize 直接返回, 零开销 */
 	const diagBase = {
 		msgs: batch,
@@ -2487,22 +2539,40 @@ export const summarizeIfNeeded = async (
 		rawChars: content.length,
 		raw: content.slice(0, DIAG_RAW_MAX),
 	}
-	if (!content) {
-		recordAttempt(false)
-		persist()
-		recordOrganize({...diagBase, topic: "", items: [], gated: [], deadLink: [], write: {...NO_WRITE},
-			summaryChars: 0, blockId: null, lib: diagLibSnapshot(store), note: "模型返回空"})
-		noteOrganize(false, "模型返回空")
-		return false
+	const summaries = validated.filter(part => typeof part !== "string")
+	const evidence = combineSummaryEvidence(summaries.map(part => part.evidence))
+	const storedText = [...new Set(summaries.map(part => part.text))].join("\n")
+	const omitted = validated.includes("conflict") || summaries.some(part => part.omitted > 0)
+	const failure = validated.find(part => typeof part === "string" && part !== "conflict") ??
+		(!storedText ? "conflict" : summaryEvidenceBlocked(store, evidence, false, false) || !deletedTextUnchanged(store, storedText) ? "source" :
+			storedText.length > MAX_SUMMARY_CHARS ? "length" : undefined)
+	const range = rangeOfSummary(batchId)
+	const fullSummaryAlreadyExists = omitted && store.summaries.some(summary => {
+		if (summary.partial) return false
+		const existingRange = rangeOfSummary(summary.id)
+		return summary.id === batchId || (!!range && !!existingRange && summariesOverlap(range, existingRange))
+	})
+	const summarySaved = !failure && !fullSummaryAlreadyExists
+	const reason = failure ? {
+		empty: content ? "模型未返回摘要正文" : "模型返回空，未生成摘要正文",
+		format: "模型返回的摘要缺少可识别的引用标注",
+		citation: "摘要的引用编号超出本批原消息范围",
+		range: "摘要引用的编号顺序无效",
+		source: "摘要引用的原消息已不可用",
+		excerpt: "模型返回的是原话摘录，未生成摘要",
+		conflict: "摘要中的说话人、日期或数字与引用不符",
+		generic: "摘要只给出了泛泛的话题，缺少具体内容",
+		length: "摘要超出行数或字数限制",
+	}[failure] : omitted ? "部分摘要细节无法核对" : ""
+	const parsedBlock = {
+		topic: summarySaved && !omitted ? parsedParts.map(p => p.topic).filter(Boolean).join("、").slice(0, 16) : "",
+		items: parsedParts.flatMap(p => p.items),
 	}
+	const keyFacts = sections.flatMap(section => section.keyFacts)
+	// Extraction is independent of summary wording. Only original messages offered to the model and still usable can support facts.
+	const factSourcesNow = available.flat().filter((source): source is EvidenceMessage => !!source)
 	// ⑩ 摘要/记忆块两段式解析 (P2): 摘要本体只存纯叙述 (注入上下文干净), 记忆块进结构化记忆
-	const parsedParts = outputs.map(parseBlockOutput)
 	const extractionOk = !withMemoryBlock || parsedParts.every(p => p.status === "valid")
-	const parsedBlock = {summaryText: parsedParts.map(p => p.summaryText).join("\n"),
-		topic: parsedParts.map(p => p.topic).filter(Boolean).join("、").slice(0, 16), items: parsedParts.flatMap(p => p.items)}
-	// 摘要优先: 哨兵后什么都没有也必须有摘要文本 (模型只答了一半时不能把摘要丢了)
-	const {summaryText, keyFacts} = splitSummaryKeys(parsedBlock.summaryText)
-	const storedText = filterDeletedText(store, automaticSummary(summaryText, newer))
 	// 条目来源: ① 记忆块 JSON (主通道) → ② 「记忆要点」文本 (降级通道, 兼容旧格式/模型不听话)
 	const blockItems = parsedBlock.items
 	// **写入门槛 (S2)**: 提示词之外的确定性兜底 —— 一次性事件/低重要度的"垃圾"不进长期记忆。
@@ -2516,22 +2586,21 @@ export const summarizeIfNeeded = async (
 	const deadLink: string[] = []
 	if (worth.length) {
 		for (const it of worth) {
-			if (!automaticFactAllowed(it.content, newer)) { deadLink.push(it.content); continue }
+			if (!automaticFactAllowed(it.content, factSourcesNow)) { deadLink.push(it.content); continue }
 			// 已作废的旧说法不再从旧对话里回流成活记忆 (见 matchesInvalidated)
 			if (matchesInvalidated(store, it.content)) { deadLink.push(it.content); continue }
 			// 显式要求记住的给 core 类型 ⇒ decayDays=null (永不衰减), 与规则通道的 explicit 同效
 			// A1: `kw` 必须**一起带过来** —— 少了它等于关键词/别名解析完就扔, A1 白做
 			const m = makeMemoryItem({content: it.content, type: it.type, importance: it.importance, kw: it.kw, tags: ["llm"]})
-			const evidence = [...newer].reverse().find(msg => msg.role === "user" && textMentionsMemory(msg.content, m))
-			fresh.push({...m, sourceKind: "llm", sourceTs: evidence?.ts ?? newer[newer.length - 1]?.ts ?? 0,
+			fresh.push({...m, ...evidenceForFact(m.content, factSourcesNow), sourceKind: "llm",
 				sourceFromTs: newer[0]?.ts ?? 0})
 		}
 	} else if (!blockItems.length && keyFacts.length) {
 		for (const fact of keyFacts) {
 			for (const it of extractMemories(fact)) {
-				if (!automaticFactAllowed(it.content, newer)) { deadLink.push(it.content); continue }
+				if (!automaticFactAllowed(it.content, factSourcesNow)) { deadLink.push(it.content); continue }
 				if (matchesInvalidated(store, it.content)) { deadLink.push(it.content); continue }
-				fresh.push({...it, sourceKind: "rule", sourceTs: newer[newer.length - 1]?.ts ?? 0, sourceFromTs: newer[0]?.ts ?? 0})
+				fresh.push({...it, ...evidenceForFact(it.content, factSourcesNow), sourceKind: "rule", sourceFromTs: newer[0]?.ts ?? 0})
 			}
 		}
 	}
@@ -2541,7 +2610,7 @@ export const summarizeIfNeeded = async (
 	let diagNote = ""
 	if (!blockItems.length) diagNote = withMemoryBlock && extractionOk ? "合法空记忆块" : keyFacts.length
 		? "记忆要点文本通道" : withMemoryBlock ? "记忆块 JSON 未解析出来且无要点" : "已生成摘要，无长期记忆要点"
-	if (worth.length) {
+	if (worth.length && summarySaved && !omitted) {
 		// 段内自相矛盾先按数组顺序定序作废 (模型没听话时的兜底, 见 invalidateIntraBatchReversals)
 		const intra = invalidateIntraBatchReversals(fresh)
 		// 主通道: 条目 + 块一起写 (块是本段对话的"组织方式", 条目仍是唯一事实来源)
@@ -2552,6 +2621,7 @@ export const summarizeIfNeeded = async (
 			msgCount: batch,
 			topic: parsedBlock.topic,
 			summary: storedText,
+			evidence,
 			createdAt: Date.now(),
 			itemIds: [],
 		}
@@ -2566,29 +2636,46 @@ export const summarizeIfNeeded = async (
 			console.log(`[mem] 记忆块已写入 ${block.id}: ${worth.length} 条候选 → 新增 ${wres.added} / 升级 ${wres.updated} / 作废 ${wres.invalidated + intra}`)
 		}
 	} else if (fresh.length) {
+		const intra = worth.length ? invalidateIntraBatchReversals(fresh) : 0
 		const mres = applyMerge(store, fresh)
-		write = {added: mres.added, updated: mres.updated, invalidated: mres.invalidated, intra: 0,
+		write = {added: mres.added, updated: mres.updated, invalidated: mres.invalidated, intra,
 			expired: mres.expired, lowvalue: mres.lowvalue, revived: mres.revived}
 	}
 	// 摘要 id 用**消息时间戳**区间指纹: 双实例对同一区间并发总结时产出相同 id,
 	// 落盘合并按 id 去重只留一份。注意不能用下标 —— 自动裁剪会重排下标, 导致
 	// 每轮算出同一个 id 而被去重丢掉 (见 summaryIdFor 注释)
-	const newId = summaryIdFor(newer, start)
+	const newId = batchId
 	// 区间重叠去重: 主界面与悬浮窗的消息列表可能差 1 (主界面裁剪后会插占位 system),
 	// 于是同一段对话被算成 sum-2-26 与 sum-3-27 两条, id 不同去重不掉。
 	// 这里按区间重叠判定, 命中就**用新的替换旧的**, 而不是并存两份。
-	replaceOverlappingSummary(store, newId)
-	store.summaries.push(makeSummary(storedText, batch, newId, messageTimeRange(newer)))
-	// 等待期间的删除也约束新摘要；被拒绝的候选不能通过叙事层重新进入上下文。
-	for (const candidate of blockItems) {
-		if (contentBlocked(store, candidate.content)) suppressRelatedSummaries(store, makeMemoryItem(candidate))
+	if (summarySaved) {
+		replaceOverlappingSummary(store, newId)
+		store.summaries.push({...makeSummary(storedText, batch, newId, messageTimeRange(newer)), evidence,
+			...(omitted ? {partial: true as const} : {})})
+		// The narrative can still contain a blocked candidate even when it was rejected for memory.
+		for (const candidate of blockItems) {
+			if (contentBlocked(store, candidate.content)) suppressRelatedSummaries(store, makeMemoryItem(candidate))
+		}
+		trimSummariesToMax()
 	}
-	// ⑧ 条数上限: 超出丢最旧的 (被裁的登记墓碑, 防落盘合并时复活)
-	trimSummariesToMax()
 	// 取 max: await 摘要期间另一实例的游标可能已随磁盘合并进来, 别倒退覆盖。
 	// 累计口径 = 已裁剪条数 + 数组内下标 + 本批条数 (裁剪过的历史不在数组里, 必须加回来)
-	recordAttempt(extractionOk)
-	if (extractionOk) store.summarizedMsgCount = Math.max(store.summarizedMsgCount, (store.trimmedMsgCount ?? 0) + start + batch)
+	const completed = summarySaved && !omitted && extractionOk
+	const movedToRetry = recordAttempt(completed)
+	if (completed) {
+		const settled = mergeOrganizeBatches(store.organizeBatches, [{...batchRef, completed: true}])
+		const after = scanOrganizeBatches(messages, contiguousStart, end, settled)
+		// Normal contiguous batches need no ledger entry. Out-of-order successes and retries must survive reloads.
+		if (retry || start !== contiguousStart) store.organizeBatches = settled
+		store.summarizedMsgCount = Math.max(store.summarizedMsgCount, trimmedBefore + after.completedEnd)
+	}
+	const progress = [
+		summarySaved ? omitted ? "已保存可核对的摘要" : "已保存摘要" : "",
+		write.added || write.updated ? `已保存 ${write.added + write.updated} 条长期记忆` : "",
+	].filter(Boolean)
+	const resultNote = completed ? diagNote :
+		(progress.length ? `部分完成：${progress.join("，")}。` : retried ? "重试后仍未完成：" : movedToRetry ? "未完成：" : "") +
+		(reason || "长期记忆整理结果无效") + (movedToRetry ? "，聊天原文已保留，这一批已移到待重试" : "，聊天原文已保留")
 	/* 诊断日志 (P1): 一条记录 = 一次整理的完整证据 (提示词/原始输出/解析/门槛挡了什么/写库结果/库状态) */
 	recordOrganize({
 		...diagBase,
@@ -2597,15 +2684,85 @@ export const summarizeIfNeeded = async (
 		gated: gatedItems.map(it => ({c: it.content, t: it.type, i: it.importance})),
 		deadLink,
 		write,
-		summaryChars: storedText.length,
+		summaryChars: summarySaved ? storedText.length : 0,
 		blockId: diagBlockId,
 		lib: diagLibSnapshot(store),
-		note: diagNote,
+		note: resultNote,
 	})
 	// A3: 成功也登记一次 (带降级说明) —— 界面上"上次整理成功"与"最近一次怎么了"都靠它
-	noteOrganize(extractionOk, extractionOk ? diagNote : "部分完成：摘要已保存，记忆块无效；原文保留待重试")
+	noteOrganize(completed, resultNote)
 	persist()
-	return extractionOk
+	// Callers may trim immediately after true, so confirm publication first.
+	return completed && await flushMemoryPersist() && generationOf(store) === generation
+}
+
+const summarySource = (store: MemoryStoreData, message: EvidenceMessage): EvidenceMessage | null => {
+	if (message.origin === "touch" || !["user", "assistant"].includes(message.role)) return null
+	const content = filterDeletedText(store, message.content)
+	return content ? {...message, content} : null
+}
+
+/** 重写单条旧摘要，保持原区间、长期记忆和整理游标。 */
+export const repairHistorySummary = async (
+	id: string, readMessages: () => readonly EvidenceMessage[], summarizeCall: (prompt: string, sourceAvailable: () => boolean) => Promise<string>,
+): Promise<"saved" | "source" | "summary" | "storage"> => {
+	const store = syncMemoryFromDisk()
+	const generation = generationOf(store)
+	const target = store.summaries.find(summary => summary.id === id)
+	if (!target || unreadableFiles.has(FILE) || store.suppressedSummaryIds?.includes(id) ||
+		summaryEvidenceBlocked(store, target.evidence, true, false)) return "source"
+	const messages = readMessages()
+	const range = summaryRepairRange(target, messages)
+	if (!range) return "source"
+	const batch = messages.slice(range.start, range.start + range.batch)
+	const eligible = new Set(filterMemoryMessages(store, batch))
+	const sources = batch.map(message => eligible.has(message) ? summarySource(store, message) : null)
+	if (!sources.some(Boolean)) return "source"
+	const currentTarget = () => {
+		if (generationOf(syncMemoryFromDisk()) !== generation || cache !== store || unreadableFiles.has(FILE) ||
+			store.suppressedSummaryIds?.includes(id) || summaryEvidenceBlocked(store, target.evidence, true, false)) return null
+		const current = store.summaries.find(summary => summary.id === id)
+		if (!current || current.content !== target.content || current.updatedAt !== target.updatedAt) return null
+		const liveMessages = readMessages()
+		const liveRange = summaryRepairRange(current, liveMessages)
+		if (!liveRange) return null
+		const liveBatch = liveMessages.slice(liveRange.start, liveRange.start + liveRange.batch)
+		const eligibleNow = new Set(filterMemoryMessages(store, liveBatch))
+		return sources.every((source, index) => {
+			if (!source) return true
+			const live = liveBatch[index]!
+			return eligibleNow.has(live) && live.id === source.id && live.ts === source.ts &&
+				live.role === source.role && live.origin === source.origin && summarySource(store, live)?.content === source.content
+		}) ? current : null
+	}
+	let reply: string
+	try {
+		reply = await summarizeCall(buildSummaryRewritePrompt(sources), () => !!currentTarget())
+	} catch (error) {
+		if (!currentTarget()) return "source"
+		throw error
+	}
+	const current = currentTarget()
+	if (!current) return "source"
+	const verified = validateSummary(reply, sources)
+	if (typeof verified === "string") return verified === "source" ? "source" : "summary"
+	if (summaryEvidenceBlocked(store, verified.evidence, false, false) || !deletedTextUnchanged(store, verified.text)) return "source"
+	const at = Math.max(Date.now(), (current.updatedAt ?? current.createdAt) + 1)
+	store.summaries = store.summaries.map(summary => summary === current ? {...summary,
+		content: verified.text, evidence: verified.evidence, updatedAt: at, tokenCount: Math.ceil(verified.text.length / 4),
+	} : summary)
+	const block = store.blocks?.find(block => block.id === blockIdFor(batch, range.start))
+	if (block && needsSummaryRewrite(block.summary) && !store.suppressedSummaryIds?.includes(block.id) &&
+		!summaryEvidenceBlocked(store, block.evidence, true, false)) {
+		block.summary = verified.text
+		block.evidence = verified.evidence
+		block.updatedAt = Math.max(at, (block.updatedAt ?? block.createdAt) + 1)
+	}
+	persist()
+	if (!await flushMemoryPersist()) return "storage"
+	const saved = syncMemoryFromDisk()
+	return generationOf(saved) === generation && saved.summaries.some(summary => summary.id === id && summary.content === verified.text)
+		? "saved" : "source"
 }
 /**
  * 当前聊天数组里「下一个要摘要的消息」下标 (P5)。
@@ -2646,10 +2803,15 @@ export const safeTrimDrop = (total: number): number => {
  * 消息数 (pending); 它攒到 `threshold` 时会自动整理一次。近端窗口内的消息不算"待整理" ——
  * 那些话 nori 直接看得见 (在上下文里), 不需要先变成记忆。
  */
-export const organizeProgress = (messages: readonly {role?: string}[]): {pending: number; threshold: number} => {
+export const organizeProgress = (messages: readonly Partial<EvidenceMessage>[]): {
+	pending: number; threshold: number; deferred: number; retryKey?: string
+} => {
 	const store = load()
 	const start = resumeIndex(store, messages)
-	return {pending: Math.max(0, messages.length - RAW_WINDOW - start), threshold: SUMMARIZE_THRESHOLD}
+	const end = Math.max(0, messages.length - RAW_WINDOW)
+	const coverage = scanOrganizeBatches(messages, start, end, store.organizeBatches)
+	return {pending: Math.max(0, end - coverage.next), threshold: SUMMARIZE_THRESHOLD,
+		deferred: coverage.deferred.length, retryKey: coverage.deferred[0]?.key}
 }
 
 /**
@@ -2666,8 +2828,28 @@ export const organizeProgress = (messages: readonly {role?: string}[]): {pending
 export const CONTEXT_RAW_MAX = RAW_WINDOW + MAX_SUMMARIZE_BATCH
 
 /** 取本次要发进上下文的原文历史 (两个 WebView 入口共用同一规则) */
-export const contextHistory = <T extends {role: string; content: string; error?: boolean}>(messages: T[]): T[] =>
-	messages.filter(m => !m.error).slice(-CONTEXT_RAW_MAX)
+export const memoryHistoryForAi = <T extends MemoryUsageMessage>(messages: readonly T[]): T[] =>
+	filterMemoryMessages(syncMemoryFromDisk(), messages)
+
+export const memoryProfileEntries = <Message extends EvidenceMessage & MemoryUsageMessage>(
+	evidence: readonly Message[], view?: readonly MemoryItem[],
+) => {
+	const store = view ? load() : syncMemoryFromDisk()
+	if (unreadableFiles.has(FILE)) return []
+	const excluded = new Set((store.tombstones ?? []).map(item => item.id))
+	const eligible = (view ?? store.memories).filter(item => !excluded.has(item.id) && !memoryBlocked(store, item))
+	const sources = new Set(eligible.flatMap(item => (item.sourceMessages ?? []).map(source => source.id)))
+	return deriveProfile(eligible, filterMemoryMessages(store, evidence.filter(message => !!message.id && sources.has(message.id))))
+}
+
+export const chatProfileBlock = (query: string, evidence: readonly (EvidenceMessage & MemoryUsageMessage)[],
+	coveredIds: readonly string[], coveredText: readonly string[], coveredSources: readonly string[] = []): string =>
+	buildChatProfileBlock(memoryProfileEntries(evidence), query, new Set(coveredIds), coveredText, new Set(coveredSources))
+
+export const memoryTextForAi = (text: string): string => filterDeletedText(syncMemoryFromDisk(), text)
+
+export const contextHistory = <T extends MemoryUsageMessage & {error?: boolean}>(messages: T[]): T[] =>
+	memoryHistoryForAi(messages.filter(m => !m.error).slice(-CONTEXT_RAW_MAX))
 
 /**
  * 「最近聊过」的块话题 (P5, 近况注入): 最近 1~2 个记忆块的主题, 一行。
@@ -2679,10 +2861,10 @@ export const contextHistory = <T extends {role: string; content: string; error?:
 export const recentTopicsBlock = (limit = 2): string => {
 	const store = syncMemoryFromDisk()
 	const topics = (store.blocks ?? [])
-		.filter(b => summaryUsable(store, {id: b.id, content: `${b.topic}\n${b.summary}`}))
+		.filter(b => b.topic.trim() && !genericSummaryTopic(b.topic) && !isGenericSummary(b.summary) &&
+			summaryUsable(store, {id: b.id, content: `${b.topic}\n${b.summary}`, evidence: b.evidence}))
 		.slice(-limit)
-		.map(b => String(b.topic ?? "").trim())
-		.filter(Boolean)
+		.map(b => b.topic.trim())
 	if (!topics.length) return ""
 	// 新的在前 (块按时间正序存, slice 拿到的是最新的几个)
 	return `【最近聊过】${topics.reverse().join(" · ")}`
@@ -2693,6 +2875,9 @@ export const recentTopicsBlock = (limit = 2): string => {
  */
 export const clearMemory = (): void => {
 	const old = syncMemoryFromDisk()
+	const existingTombs = new Set((old.tombstones ?? []).map(t => t.id))
+	const clearedIds = [...old.memories, ...old.summaries, ...(old.blocks ?? [])].map(item => item.id)
+		.filter(id => !existingTombs.has(id))
 	if (old) {
 		markDeleted(old.memories)
 		markDeleted(old.summaries)
@@ -2706,6 +2891,7 @@ export const clearMemory = (): void => {
 		...EMPTY_MEMORY_STORE,
 		resetAt: Math.max(Date.now(), (old.resetAt ?? 0) + 1),
 		resetId: `reset-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+		clearedIds,
 		memories: [],
 		summaries: [],
 		summarizedMsgCount: 0,
@@ -2714,6 +2900,8 @@ export const clearMemory = (): void => {
 		tombstones: old?.tombstones ?? [],
 		blocks: [],   // 新数组: 别与常量共享引用 (push 会污染 EMPTY_MEMORY_STORE)
 		deletedBin: [],
+		contentActions: old?.contentActions ?? [],
+		suppressedSummaryIds: old?.suppressedSummaryIds ?? [],
 	}
 	persist()
 }
@@ -2741,6 +2929,12 @@ const hasPermanentTag = (m: MemoryItem): boolean =>
  */
 export const deleteMemory = (id: string): boolean => {
 	const store = syncMemoryFromDisk()
+	if (!moveMemoryToBin(store, id)) return false
+	persist()
+	return true
+}
+
+const moveMemoryToBin = (store: MemoryStoreData, id: string): boolean => {
 	const idx = store.memories.findIndex(m => m.id === id)
 	if (idx < 0) return false
 	const [item] = store.memories.splice(idx, 1)
@@ -2748,44 +2942,63 @@ export const deleteMemory = (id: string): boolean => {
 	setContentAction(store, item, "deleted")
 	const bin = store.deletedBin ?? (store.deletedBin = [])
 	bin.unshift({...item, deletedAt: Date.now()})
-	// 上限: 超出丢最旧的 (那些才是真正"永久删除"掉的)
-	if (bin.length > MAX_DELETED_BIN) {
-		bin.sort((a, b) => (b.deletedAt ?? 0) - (a.deletedAt ?? 0))
-		for (const m of bin.slice(MAX_DELETED_BIN)) {
-			setContentAction(store, m, "purged")
-			suppressRelatedSummaries(store, m)
-		}
-		store.deletedBin = bin.slice(0, MAX_DELETED_BIN)
-	}
 	pruneBlockRefs(store)   // 顺带清掉块里的悬空引用 (不等下次载入)
 	// 你把它删了 ⇒ 别再拿它当"该记"的例子 (示例集跟着你的取舍走, 见 stripFromExamples)
 	stripFromExamples(store, item.content, false)
+	return true
+}
+
+export const reviseMemory = (expected: MemoryItem, text: string, changed: boolean): boolean => {
+	const store = syncMemoryFromDisk()
+	const old = store.memories.find(item => item.id === expected.id)
+	if (!old || !isActiveMemory(old) || decisionVersion(old) !== decisionVersion(expected)) return false
+	const content = text.trim()
+	if (changed && !content) return false
+	const replacement = content ? makeMemoryItem({content, type: old.type, importance: old.importance,
+		confidence: 1, tags: [...(old.tags ?? [])]}) : null
+	if (replacement && (replacement.content !== content || normalizeContent(content) === normalizeContent(old.content))) return false
+	if (changed) {
+		const at = Math.max(Date.now(), old.updatedAt + 1)
+		store.memories = store.memories.map(item => item.id === old.id ? {...old, invalidAt: at,
+			updatedAt: at, supersededBy: replacement?.id} : item)
+		stripFromExamples(store, old.content, false)
+	} else if (!moveMemoryToBin(store, old.id)) return false
+	if (replacement) {
+		replacement.sourceKind = "manual"
+		replacement.sourceTs = Math.max(Date.now(), old.updatedAt + 2)
+		replacement.updatedAt = replacement.sourceTs
+		replacement.decayDays = old.decayDays
+		replacement.retentionBeforePin = old.retentionBeforePin
+		setContentAction(store, replacement, "authorized")
+		store.memories.push(replacement)
+	}
 	persist()
 	return true
 }
 
 /**
  * 固定/取消固定一条记忆: 固定 = 打 pinned 标签 + 永不衰减 (decayDays=null);
- * 取消固定 = 恢复该类型的默认衰减 —— 但**带 explicit/core 标签的除外**: 那是用户
- * 明确要求记住的内容, 取消"固定"只是取消置顶, 不该把它从永久降级为会过期。
+ * 取消固定恢复保存的原保留策略；旧固定条目缺原值时保持当前策略，不猜测过去。
  * 刷新 updatedAt 保证双实例落盘合并取最新。
  */
 export const pinMemory = (id: string, pin: boolean): boolean => {
 	const store = syncMemoryFromDisk()
 	const m = store.memories.find(x => x.id === id)
 	if (!m) return false
+	if (isPinned(m) === pin) return true
 	store.memories = store.memories.map(x => {
 		if (x.id !== id) return x
 		const tags = new Set(x.tags ?? [])
 		if (pin) tags.add(TAG_PIN)
 		else tags.delete(TAG_PIN)
-		// 取消固定: explicit/core 保持永久, 其余恢复类型默认衰减
-		const decayDays = pin ? null : (hasPermanentTag(x) ? null : defaultDecayDays(x.type))
+		const retentionBeforePin = pin ? x.decayDays : x.retentionBeforePin
+		const decayDays = pin || hasPermanentTag(x) ? null : (retentionBeforePin !== undefined ? retentionBeforePin : x.decayDays)
 		return {
 			...x,
 			tags: [...tags],
 			decayDays,
-			updatedAt: Date.now(),
+			retentionBeforePin: pin ? retentionBeforePin : undefined,
+			updatedAt: Math.max(Date.now(), x.updatedAt + 1),
 		}
 	})
 	persist()
@@ -2827,14 +3040,22 @@ export const restoreMemoryBackup = (): boolean => {
 	try {
 		const backup = tryParse(readFile(BACKUP_FILE))
 		if (!backup) return false
-		// 整体替换: 跳过落盘合并 (别把要恢复的旧内容又并掉), 清墓碑 (恢复即显式认可这些 id)
+		// 恢复旧备份不等于重新授权已单独删除的资料；保留当前身份和范围约束。
 		const previous = syncMemoryFromDisk()
+		const clearedIds = new Set(previous.clearedIds ?? [])
+		const guarded = mergeStores({...backup, resetAt: previous.resetAt, resetId: previous.resetId},
+			{...EMPTY_MEMORY_STORE, resetAt: previous.resetAt, resetId: previous.resetId,
+				memories: [], summaries: [], tombstones: previous.tombstones?.filter(t => !clearedIds.has(t.id) || t.at > (previous.resetAt ?? 0)),
+				contentActions: previous.contentActions, suppressedSummaryIds: previous.suppressedSummaryIds})
 		skipDiskMerge = false
 		deletedIds.clear()
 		restoredIds.clear(); purgedIds.clear(); examplesCleared = false
-		backup.resetAt = Math.max(Date.now(), (previous.resetAt ?? 0) + 1, (backup.resetAt ?? 0) + 1)
-		backup.resetId = `restore-${Date.now()}-${Math.random().toString(36).slice(2)}`
-		cache = backup
+		guarded.resetAt = Math.max(Date.now(), (previous.resetAt ?? 0) + 1, (backup.resetAt ?? 0) + 1)
+		guarded.resetId = `restore-${Date.now()}-${Math.random().toString(36).slice(2)}`
+		guarded.clearedIds = []
+		// 排除守卫不应把 v1 备份提前标成 v2；仍须走原有块迁移。
+		guarded.schemaVersion = backup.schemaVersion
+		cache = guarded
 		// 备份可能是重构前存的 (没有 blocks 字段): 就地补结构, 让内存里的库与载入路径一致。
 		// 传空 rawMain ⇒ 不写 v1 快照 (那份快照只对应 memory.json 的迁移, 不该被备份文件顶替)。
 		migrateToBlocks(cache, "")
@@ -2911,26 +3132,44 @@ export const removeGoal = (id: string): boolean => deleteMemory(id)
  * 并刷新该记忆的 updatedAt (双实例合并按 updatedAt 取新 → 不会两边重复触发).
  * 未到期/无目标返回 "" (不打扰、不加 token).
  */
-export const goalCarePrompt = (): string => {
-	const store = load()
+export interface GoalCareSelection {id: string; version: string; prompt: string}
+export const selectGoalCare = (): GoalCareSelection | null => {
+	const goals = listGoals()
+	const dueAt = (g: MemoryItem): number => Math.max(g.lastGoalCareAt ?? g.updatedAt ?? 0, g.createdAt ?? 0)
+	const oldest = goals.sort((a, b) => dueAt(a) - dueAt(b))[0]
 	const now = Date.now()
-	const goals = store.memories.filter(m => (m.tags ?? []).includes(TAG_GOAL) && isActiveMemory(m))
-	if (!goals.length) return ""
-	// 挑最久没被关心的目标 (updatedAt/createdAt 最早)
-	let oldest: MemoryItem | null = null
-	let oldestT = Infinity
-	for (const g of goals) {
-		const t = Math.max(g.updatedAt ?? 0, g.createdAt ?? 0)
-		if (t < oldestT) { oldestT = t; oldest = g }
-	}
-	if (!oldest || now - oldestT < GOAL_CARE_INTERVAL_MS) return ""
-	// 标记已关心 (下次要再隔一个间隔)
-	store.memories = store.memories.map(m =>
-		m.id === oldest.id ? {...m, updatedAt: now} : m
-	)
+	if (!oldest || now - dueAt(oldest) < GOAL_CARE_INTERVAL_MS) return null
+	const days = Math.max(1, Math.round((now - dueAt(oldest)) / 86400000))
+	return {id: oldest.id, version: decisionVersion(oldest),
+		prompt: `【自然地关心】主人有个目标「${oldest.content}」，已经 ${days} 天没问过进展了。可以在回复里自然地带一句问问进展，别说教，别每次都问。`}
+}
+export const commitGoalCare = (selection: GoalCareSelection): boolean => {
+	const store = syncMemoryFromDisk()
+	const current = store.memories.find(m => m.id === selection.id)
+	if (!current || !isActiveMemory(current) || decisionVersion(current) !== selection.version) return false
+	const now = Date.now()
+	store.memories = store.memories.map(m => m.id === current.id
+		? {...m, lastGoalCareAt: now, updatedAt: Math.max(now, m.updatedAt + 1)} : m)
 	persist()
-	const days = Math.max(1, Math.round((now - oldestT) / 86400000))
-	return `【自然地关心】主人有个目标「${oldest.content}」，已经 ${days} 天没问过进展了。可以在回复里自然地带一句问问进展，别说教，别每次都问。`
+	return true
+}
+/** Preparation is read-only. Ambient passes true only when it is about to display the line. */
+export const goalCarePrompt = (dispatched = false): string => {
+	const selection = selectGoalCare()
+	if (!selection) return ""
+	if (dispatched && !commitGoalCare(selection)) return ""
+	return selection.prompt
+}
+
+/** Closing a goal keeps its original record and outcome in inactive history. */
+export const closeGoal = (id: string, outcome: "completed" | "abandoned", version?: string): boolean => {
+	const store = syncMemoryFromDisk()
+	const goal = store.memories.find(m => m.id === id && m.tags.includes(TAG_GOAL) && isActiveMemory(m))
+	if (!goal || (version && decisionVersion(goal) !== version)) return false
+	const at = Math.max(Date.now(), goal.updatedAt + 1)
+	store.memories = store.memories.map(m => m.id === id ? {...m, invalidAt: at, updatedAt: at, goalOutcome: outcome} : m)
+	persist()
+	return true
 }
 
 /* ---------------- 目标是否已完成 (LLM 判定, "陪着你的事"的收尾) ----------------
@@ -3045,8 +3284,10 @@ export const pruneDoneGoals = async (
 	recent: {role: string; content: string}[] = [],
 ): Promise<string[]> => {
 	if (!llmCall) return []
+	const completion = factualClauses(userText, true).filter(c => /完成|做完|考完|结束|搞定|达成|跑完|读完|写完|不做了|放弃了|不打算了|没必要了|算了不弄了/.test(c))
+	if (!completion.length) return []
 	const generation = generationOf(syncMemoryFromDisk())
-	const goals = listGoals()
+	const goals = listGoals().map(g => ({...g, tags: [...g.tags]}))
 	if (!goals.length) return []
 	let raw = ""
 	try {
@@ -3065,7 +3306,7 @@ export const pruneDoneGoals = async (
 	for (const h of hits) {
 		const g = goals.find(x => x.id === h.id)
 		if (!g) continue
-		if (removeGoal(h.id)) removed.push(g.content)
+		if (closeGoal(h.id, /不做了|放弃了|不打算了|没必要了|算了不弄了/.test(completion.join("")) ? "abandoned" : "completed", decisionVersion(g))) removed.push(g.content)
 	}
 	return removed
 }

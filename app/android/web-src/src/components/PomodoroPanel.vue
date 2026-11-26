@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed, ref, watch} from "vue"
 import type {PomoConfig} from "../services/pomodoro"
+import {saveContinuationNote} from "../services/chat/continuation"
 const props = defineProps<{
   config: PomoConfig; phase: string; paused: boolean; time: string; percent: number; phaseText: string
   endText: string; goal: string; sessionId: string; rounds: number; longEvery: number; cycleEnabled: boolean
@@ -8,11 +9,19 @@ const props = defineProps<{
   error: string; message: string; syncText: string; reminderText: string; reminderAction: string
   quietHeld: boolean; rebootPending: boolean; bars: {day: string; label: string; min: number; h: number}[]
   restorePreview: string; confirmStop: boolean
+  chatGoals?: readonly string[]
 }>()
 const emit = defineEmits<{
   action: [kind: string]; reminder: [kind: string]; export: [kind: "json" | "csv"]
 }>()
 const confirmEnd = ref(props.confirmStop)
+const idea = ref("")
+const ideaMessage = ref("")
+const saveIdea = (): void => {
+  const result = saveContinuationNote(idea.value)
+  ideaMessage.value = result.feedback
+  if (result.draft === "") idea.value = ""
+}
 watch(() => props.confirmStop, value => { confirmEnd.value = value })
 watch(() => [props.sessionId, props.phase], () => { confirmEnd.value = false })
 const selectedBar = ref("")
@@ -24,23 +33,39 @@ const stop = () => { if (props.phase === "focus") confirmEnd.value = true; else 
 
 <template>
   <div class="focus-panel">
-    <div class="focus-intro"><span class="focus-eyebrow">Nori · 专注时光</span><span class="focus-companion">一点一点，也是在向前</span></div>
     <section class="focus-clock" :class="{'is-rest': phase === 'break', 'is-paused': paused}">
-      <div class="focus-clock-top"><span class="focus-status"><i></i>{{ phaseText }}</span><span v-if="cycleEnabled" class="focus-round">已完成 {{ rounds }} 段 · 每 {{ longEvery }} 段长休息</span><span v-else class="focus-round">{{ phase === 'countUp' ? '跟随自己的节奏' : '留一段时间给自己' }}</span></div>
-      <div class="focus-time">{{ active ? time : String(config.focusMin).padStart(2, '0') + ':00' }}</div>
-      <div class="focus-end">{{ endText || (active ? 'Nori 陪你，慢慢来' : '准备好了，就从这一刻开始') }}</div>
-      <div v-if="active && phase !== 'countUp'" class="focus-track"><i :style="{transform: `scaleX(${percent / 100})`}"></i></div>
-      <div v-if="active && goal" class="focus-current-goal">{{ goal }}</div>
-      <label v-if="!active" class="focus-goal-input"><span>这段想做什么</span><input v-model="config.goal" maxlength="100" placeholder="写几页书、读一会儿…也可以留空" /></label>
+      <div class="focus-clock-top">
+        <span class="focus-status" role="status"><i aria-hidden="true"></i>{{ phaseText }}</span>
+        <span v-if="cycleEnabled" class="focus-round">已完成 {{ rounds }} 段 · 每 {{ longEvery }} 段长休息</span>
+      </div>
+      <div class="focus-time" role="timer">{{ active ? time : String(config.focusMin).padStart(2, '0') + ':00' }}</div>
+      <div class="focus-end">{{ endText || (active ? '' : `倒计时 ${config.focusMin} 分钟 · 休息 ${config.breakMin} 分钟`) }}</div>
+      <div v-if="active && phase !== 'countUp'" class="focus-track" role="progressbar" aria-label="本段计时进度" :aria-valuenow="percent"><i :style="{transform: `scaleX(${percent / 100})`}"></i></div>
+      <p v-if="active && goal" class="focus-current-goal">{{ goal }}</p>
+      <label v-if="!active && chatGoals?.length" class="focus-goal-input"><span>从聊天选一句</span>
+        <select aria-label="从聊天选专注目标" :value="config.goal" @change="config.goal = ($event.target as HTMLSelectElement).value">
+          <option value="" disabled>选一条消息作为目标</option>
+          <option v-for="text in chatGoals" :key="text" :value="text">{{ text }}</option>
+        </select>
+      </label>
+      <label v-if="!active" class="focus-goal-input"><span>本段目标（选填）</span><input v-model="config.goal" maxlength="100" placeholder="例如：读完一章" /></label>
       <div v-if="rebootPending" class="focus-recovery" role="status"><b>检测到设备重启</b><p>正向计时已暂停。是否把离线时段计入本段？</p><div class="focus-actions"><button @click="emit('action', 'rebootExclude')">不计入，继续</button><button @click="emit('action', 'rebootInclude')">计入并继续</button></div></div>
-      <div v-else class="focus-actions pomo-act">
-        <button v-if="!active" class="focus-primary pomo-go" :disabled="busy" @click="emit('action', 'start')"><span>▶</span> 开始专注</button>
-        <button v-if="!active" class="pomo-go alt" :disabled="busy" @click="emit('action', 'countUp')">正向计时 ↗</button>
+      <div v-else class="focus-actions focus-clock-actions pomo-act">
+        <button v-if="!active" class="focus-primary" :disabled="busy" @click="emit('action', 'start')"><span aria-hidden="true">▶</span> 开始专注</button>
+        <button v-if="!active" :disabled="busy" @click="emit('action', 'countUp')">正向计时 ↗</button>
         <button v-if="active" class="focus-primary" :disabled="busy" @click="emit('action', 'pause')">{{ paused ? '▶ 继续' : 'Ⅱ 暂停' }}</button>
         <button v-if="active" :disabled="busy" @click="stop">{{ phase === 'break' ? '结束休息' : '结束并保存' }}</button>
       </div>
-      <button v-if="active && !rebootPending" class="focus-switch" :disabled="busy" @click="emit('action', phase === 'countUp' ? 'start' : 'countUp')">{{ phase === 'countUp' ? '保存本段，转倒计时' : '保存本段，转正向计时' }} ↗</button>
       <div v-if="confirmEnd && phase === 'focus'" class="focus-confirm" role="alertdialog" aria-label="结束专注"><b>结束这一段？</b><p>已经专注的时间会保留，本次不计完整番茄。</p><div class="focus-actions"><button @click="confirmEnd = false">继续专注</button><button :disabled="busy" @click="confirmEnd = false; emit('action', 'stop')">确认结束并保存</button></div></div>
+      <button v-if="active && !rebootPending" class="focus-switch" :disabled="busy" @click="emit('action', phase === 'countUp' ? 'start' : 'countUp')">{{ phase === 'countUp' ? '保存本段，转倒计时' : '保存本段，转正向计时' }} ↗</button>
+      <details v-if="phase === 'focus' || phase === 'countUp'" class="focus-idea">
+        <summary>暂存灵感</summary>
+        <form class="focus-goal-input" @submit.prevent="saveIdea">
+          <input v-model="idea" maxlength="500" aria-label="想留到下次的事" placeholder="想到什么，先留一句…" />
+          <div class="focus-actions"><button type="submit" :disabled="!idea.trim()">留到下次</button></div>
+        </form>
+        <span v-if="ideaMessage" role="status">{{ ideaMessage }}</span>
+      </details>
     </section>
     <div v-if="error" class="focus-notice is-error" role="alert"><span>{{ error }}</span><button @click="emit('action', 'retry')">重试</button></div>
     <div v-if="message" class="focus-notice" role="status">{{ message }}</div>
@@ -77,16 +102,19 @@ const stop = () => { if (props.phase === "focus") confirmEnd.value = true; else 
 </template>
 
 <style scoped>
-.focus-panel{--focus-accent:var(--px-cyan);--focus-soft:var(--px-cyan-deep);color:var(--px-text);display:grid;gap:18px;padding:2px 0 10px}
-.focus-intro,.focus-clock-top,.focus-section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.focus-eyebrow{font-size:11px;letter-spacing:2px;color:var(--px-cyan)}.focus-companion{font-size:11px;color:var(--px-grey)}
-.focus-clock{position:relative;border:1px solid var(--px-stroke);border-radius:var(--ui-radius-card);background:radial-gradient(ellipse at 50% 10%,var(--focus-soft),transparent 75%),var(--px-bg);padding:22px;overflow:hidden}.focus-clock.is-rest{--focus-accent:var(--px-hilite)}.focus-clock.is-paused{--focus-accent:var(--px-grey)}
-.focus-status{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--focus-accent)}.focus-status i{width:6px;height:6px;background:currentColor;border-radius:50%;box-shadow:0 0 10px var(--focus-accent)}.is-paused .focus-status i{box-shadow:none}.focus-round{font-size:10px;color:var(--px-grey)}
-.focus-time{text-align:center;font:500 clamp(48px,12vw,70px)/1.2 ui-monospace,monospace;font-variant-numeric:tabular-nums;letter-spacing:-3px;margin:22px 0 8px;color:var(--px-white)}.focus-end{text-align:center;color:var(--px-grey);font-size:12px;min-height:18px;margin-bottom:22px}.focus-current-goal{text-align:center;overflow-wrap:anywhere;font-size:13px;padding:14px 0 2px}.focus-track{height:4px;background:var(--px-line);border-radius:var(--ui-radius-pill);overflow:hidden}.focus-track i{display:block;width:100%;height:100%;transform-origin:left;background:var(--focus-accent);transition:transform .3s linear}
+.focus-panel{--focus-accent:var(--px-cyan);color:var(--px-text);display:grid;gap:18px;padding:2px 0 10px}
+.focus-clock-top,.focus-section-head{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap}
+.focus-clock{border:1px solid var(--px-stroke);border-radius:var(--ui-radius-card);background:var(--px-panel);padding:18px 20px;min-width:0}.focus-clock.is-rest{--focus-accent:var(--px-hilite)}.focus-clock.is-paused{--focus-accent:var(--px-grey)}
+.focus-status{display:inline-flex;align-items:center;gap:7px;font-size:13px;font-weight:600;color:var(--focus-accent)}.focus-status i{width:7px;height:7px;flex:none;background:currentColor;border-radius:50%}.focus-round{font-size:11px;color:var(--px-grey)}
+.focus-time{text-align:center;font:600 56px/1.15 ui-monospace,monospace;font-variant-numeric:tabular-nums;letter-spacing:0;margin:14px 0 4px;color:var(--px-white)}.is-paused .focus-time{color:var(--px-grey)}.focus-end{text-align:center;color:var(--px-grey);font-size:12px;line-height:1.5;margin:0 0 14px}.focus-current-goal{margin:12px 0 0;overflow-wrap:anywhere;font-size:13px}.focus-track{height:5px;background:var(--px-line);border-radius:var(--ui-radius-pill);overflow:hidden}.focus-track i{display:block;width:100%;height:100%;transform-origin:left;background:var(--focus-accent);transition:transform .3s linear}
 .focus-goal-input{display:block;margin:8px 0 18px}.focus-goal-input>span,.focus-field>span,.focus-fields label>span{display:block;color:var(--px-grey);font-size:11px;margin-bottom:8px}.focus-panel input:not([type=checkbox]),.focus-panel select{box-sizing:border-box;width:100%;min-width:0;border:1px solid var(--px-line);background:var(--px-bg);color:var(--px-text);border-radius:var(--ui-radius-ctl);padding:11px 12px;font:inherit;font-size:13px;min-height:44px}.focus-panel input::placeholder{color:var(--px-grey);opacity:.7}.focus-panel input:focus,.focus-panel select:focus{outline:1px solid var(--px-cyan);border-color:var(--px-cyan)}
 .focus-actions{display:flex;gap:10px;margin-top:16px}.focus-panel button{cursor:pointer;font:inherit}.focus-actions button{flex:1;min-height:46px;border:1px solid var(--px-stroke);background:var(--px-panel-2);color:var(--px-text);border-radius:var(--ui-radius-ctl);padding:10px 8px;font-size:12px}.focus-actions .focus-primary{background:var(--px-cyan);border-color:var(--px-cyan);color:var(--px-bg);font-weight:700}.focus-panel button:disabled{opacity:.45;cursor:default}.focus-panel button:focus-visible,.focus-panel summary:focus-visible{outline:2px solid var(--px-hilite);outline-offset:3px}.focus-switch,.focus-text-button{display:block;border:0;background:none;color:var(--px-cyan);font-size:11px;min-height:44px;padding:10px 0}.focus-switch{margin:4px auto -10px}.focus-section-head h3{font-size:13px;font-weight:600;margin:0}.focus-section-head>button{border:0;background:none;color:var(--px-cyan);font-size:11px;padding:7px 0;min-height:36px}
 .focus-today,.focus-plan,.focus-week{border:1px solid var(--px-line);border-radius:var(--ui-radius-card);padding:16px;background:var(--px-panel)}.focus-metrics{display:grid;grid-template-columns:repeat(3,1fr);margin:14px 0 18px;gap:10px}.focus-metrics>div{display:flex;flex-direction:column;gap:7px}.focus-metrics strong{font-size:26px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--px-white)}.focus-metrics small{font-size:10px;margin-left:4px;color:var(--px-grey);font-weight:400}.focus-metrics>div>span{font-size:10px;color:var(--px-grey)}.focus-daily>div:first-child{display:flex;justify-content:space-between;font-size:10px;color:var(--px-grey);margin:8px 0}.focus-footnote{font-size:11px;line-height:1.7;color:var(--px-grey);margin:9px 0 0;overflow-wrap:anywhere}.focus-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}.focus-presets{display:flex;gap:7px;margin:15px 0;flex-wrap:wrap}.focus-presets button{flex:1;min-height:44px;padding:8px 5px;border:1px solid var(--px-line);border-radius:var(--ui-radius-ctl);background:var(--px-bg);color:var(--px-grey);white-space:nowrap;font-size:11px}.focus-presets b{font-weight:600;font-size:14px;color:var(--px-text)}.focus-presets .selected{background:var(--px-cyan-deep);border-color:var(--px-cyan);color:var(--px-cyan)}
 .focus-bars{display:grid;grid-template-columns:repeat(7,1fr);height:96px;gap:8px;margin-top:14px}.focus-bars button{display:flex;flex-direction:column;align-items:center;gap:7px;border:0;background:none;padding:0;color:var(--px-grey);min-width:0}.focus-bar-space{display:flex;align-items:flex-end;width:100%;height:72px;background:var(--px-bg);border-radius:var(--ui-radius-ctl);overflow:hidden}.focus-bar-space i{display:block;width:100%;background:var(--px-cyan-dim);border-top:2px solid var(--px-cyan)}.focus-bars .selected i{background:var(--px-cyan)}.focus-bars small{font-size:10px}
 .focus-options{border:1px solid var(--px-line);border-radius:var(--ui-radius-card);overflow:hidden;background:var(--px-panel)}.focus-options summary{cursor:pointer;padding:17px 16px;font-size:12px;min-height:20px}.focus-options summary>span{float:right;color:var(--px-grey);font-size:10px;padding-top:1px}.focus-option-body{padding:0 16px 16px;display:grid;gap:12px}.focus-toggle{display:flex;align-items:center;justify-content:space-between;gap:15px;min-height:44px;font-size:12px}.focus-toggle input{accent-color:var(--px-cyan);width:19px;height:19px;flex-shrink:0}.focus-field{display:block}.focus-notice{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px;border:1px solid var(--px-stroke);border-radius:var(--ui-radius-ctl);font-size:11px;line-height:1.7;background:var(--px-bg);overflow-wrap:anywhere}.focus-notice button{border:0;color:var(--px-cyan);background:none;white-space:nowrap;min-height:36px}.focus-notice.is-error{border-color:var(--px-cyan);color:var(--px-hilite)}.focus-confirm,.focus-recovery{padding:14px;margin-top:16px;background:var(--px-panel-2);border:1px solid var(--px-stroke);border-radius:var(--ui-radius-ctl);font-size:12px}.focus-confirm p,.focus-recovery p{line-height:1.7;font-size:11px;color:var(--px-grey);margin-bottom:0}.focus-footer{text-align:center;font-size:10px;letter-spacing:1px;color:var(--px-grey);margin:0;padding:5px 0}
-@media(max-width:380px){.focus-clock{padding:17px}.focus-companion{display:none}.focus-options summary>span{display:none}.focus-metrics strong{font-size:23px}.focus-round{font-size:9px}}
+.focus-clock-actions{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:8px;margin:12px 0 0}.focus-clock-actions button{font-size:13px;min-height:48px;line-height:1.4}
+.focus-clock .focus-goal-input{margin:0}.focus-clock .focus-switch{width:100%;margin:4px 0 0;font-size:12px}
+.focus-idea{margin-top:6px;border-top:1px solid var(--px-line);font-size:13px}.focus-idea summary{box-sizing:border-box;min-height:44px;padding:12px 0;color:var(--px-text);cursor:pointer}.focus-idea .focus-actions{justify-content:flex-end;margin-top:8px}.focus-idea .focus-actions button{flex:0 1 auto;padding-inline:14px}.focus-idea > span{display:block;margin-top:8px;color:var(--px-grey);overflow-wrap:anywhere}
+@media(max-width:380px){.focus-clock{padding:16px}.focus-time{font-size:44px}.focus-options summary>span{display:none}.focus-metrics strong{font-size:23px}}
 @media(prefers-reduced-motion:reduce){.focus-track i{transition:none}}
 </style>

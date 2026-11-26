@@ -1,4 +1,4 @@
-// ../src/services/live2d/petEffect.ts
+// src/services/live2d/petEffect.ts
 var LAYER_ID = "nori-pet-fx";
 var MAX_LIVE = 28;
 var Z_INDEX = "3";

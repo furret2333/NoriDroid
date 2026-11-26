@@ -10,6 +10,7 @@
  * - test(s): 连接测试
  */
 import type {Settings} from "../chat"
+import {withTtsTransport, recordingChapter} from "./transportQueue"
 import {DEFAULT_FISH_TTS, cleanSpeechText, streamFishTTS, testFishTTS, type FishTTSConfig} from "./fishaudio"
 import {streamCosyTTS, type CosyConfig} from "./cosyvoice"
 import {pickVoiceModel} from "./cosy-models"
@@ -134,9 +135,9 @@ const streamTTS = async (
 		onChunk(bytes)
 	}
 	if (providerOf(s) === "cosyvoice") {
-		return streamCosyTTS(text, cosyConfigOf(s), wrapped, signal)
+		return withTtsTransport(false, () => streamCosyTTS(text, cosyConfigOf(s), wrapped, signal))
 	}
-	return streamFishTTS(text, fishConfigOf(s), wrapped, signal)
+	return withTtsTransport(false, () => streamFishTTS(text, fishConfigOf(s), wrapped, signal))
 }
 
 /**
@@ -257,6 +258,7 @@ export const stop = (): void => {
 	// 通知原生桥停止流式 HTTP 请求 (两个提供商都停, 无副作用)
 	try {
 		const nori = (window as unknown as {NoriChat?: {ttsStop?: () => void; cosyTtsStop?: () => void}}).NoriChat
+		if (recordingChapter()) return
 		nori?.ttsStop?.()
 		nori?.cosyTtsStop?.()
 	} catch {
@@ -274,13 +276,13 @@ export const test = async (s: Settings): Promise<{ok: boolean; error?: string}> 
 	if (providerOf(s) === "cosyvoice") {
 		if (!(s.cosyApiKey ?? "").trim()) return {ok: false, error: "请先填写千问 API Key"}
 		let gotBytes = 0
-		const res = await streamCosyTTS("测试", cosyConfigOf(s), () => { gotBytes++ })
+		const res = await withTtsTransport(false, () => streamCosyTTS("测试", cosyConfigOf(s), () => { gotBytes++ }))
 		if (!res.ok) return {ok: false, error: res.error}
 		if (!gotBytes) return {ok: false, error: "连接成功但未收到音频数据"}
 	} else {
 		const cfg = fishConfigOf(s)
 		if (!cfg.apiKey.trim()) return {ok: false, error: "请先填写 Fish Audio API Key"}
-		const res = await testFishTTS(cfg)
+		const res = await withTtsTransport(false, () => testFishTTS(cfg))
 		if (!res.ok) return {ok: false, error: res.error}
 	}
 	// 试播 (测试未播放, 这里重新合成一段短音并播放)

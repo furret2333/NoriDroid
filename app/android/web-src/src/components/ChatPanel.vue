@@ -3,20 +3,21 @@
 	<div v-if="portraitLayout || chatOpen" v-show="!portraitLayout || !panelOpen" class="chat-panel" :class="{'history-open': chatOpen, 'portrait-chat': portraitLayout, 'keyboard-open': keyboardOpen}">
 		<transition name="ai">
 			<button v-if="portraitLayout && !chatOpen && portraitReply" class="portrait-reply" type="button" title="点击展开聊天记录" @click="emit('openHistory')">
-				<span v-for="(seg, i) in bubbleSegments(portraitReply)" :key="i" class="portrait-reply-text">{{ bubbleText(seg) }}</span>
+				<span v-for="(seg, i) in bubbleSegments(visiblePreview)" :key="i" class="portrait-reply-text">{{ bubbleText(seg) }}</span>
 			</button>
 		</transition>
 		<button v-if="portraitLayout" class="history-toggle" type="button" :aria-expanded="chatOpen" aria-controls="chat-history" :aria-label="chatOpen ? '收起聊天记录' : '展开聊天记录'" @click="emit('toggleHistory')">
 			<svg viewBox="0 0 24 24" aria-hidden="true" :class="{expanded: chatOpen}"><path d="m6 15 6-6 6 6" /></svg>
 		</button>
-		<div id="chat-history" class="chat-history" v-show="chatOpen">
+		<transition name="history"><div id="chat-history" class="chat-history" v-show="chatOpen">
 		<div class="chat-head">
 			<span class="chat-title">对话 · {{ modelName }}</span>
+			<button v-if="!followingChat" type="button" class="x latest" @click="emit('latest')">回到底部</button>
 			<button v-if="chatStreaming || touchStreaming" class="x stop" @click="emit('stopGenerate')">■ 停止生成</button>
 			<button v-if="speaking" class="x stop" @click="emit('stopSpeech')">■ 停止</button>
 			<button class="x" aria-label="收起聊天记录" @click="chatOpen = false">✕</button>
 		</div>
-		<div ref="scrollElement" class="chat-msgs" :style="{ fontSize: chatFontPX, '--bubble-w': bubbleWidthNum + '%' }" @click="imageMenu = false">
+		<div ref="scrollElement" class="chat-msgs" :style="{ fontSize: chatFontPX, '--bubble-w': bubbleWidthNum + '%' }" @click="imageMenu = false" @scroll.passive="emit('scrollHistory', $event)">
 			<div v-if="!messages.length" class="chat-empty">和我说点什么吧</div>
 			<div
 				v-for="m in messages"
@@ -24,6 +25,7 @@
 				class="bubble-wrap"
 				:class="m.role"
 				:data-message-ts="m.ts"
+				:data-message-id="m.id" tabindex="-1"
 			>
 				<div v-if="m.role === 'user' && messageImageUrl(m)" class="message-image-wrap">
 					<img class="message-image" :src="messageImageUrl(m) ?? ''" alt="已发送图片" />
@@ -33,12 +35,27 @@
 					v-for="(seg, j) in messageSegments(m)"
 					:key="j"
 					class="bubble"
+					:tabindex="canBookmark(m) ? 0 : undefined" :aria-haspopup="canBookmark(m) ? 'dialog' : undefined"
+					@contextmenu="onContextMenu($event, m, j, seg)" @keydown.enter.self="bookmark(m, j, seg)"
+					@pointerdown="beginHold($event, m, j, seg)" @pointermove="moveHold"
+					@pointerup="cancelHold" @pointercancel="cancelHold" @pointerleave="cancelHold"
 				>{{ bubbleText(seg) }}</div>
+				<small v-if="m.replyStatus" class="chat-tool-hint">{{ m.replyStatus === 'stopped' ? '已停止' : '连接中断' }}</small>
 			</div>
 			<div v-if="(typing && !chatStreaming) || (touchStreaming && messages[messages.length - 1]?.role === 'user')" class="bubble-wrap assistant"><div class="bubble typing sea-dots"><span></span><span></span><span></span></div></div>
 		</div>
+		</div></transition>
+		<details v-if="pending.length" class="queue-hint">
+			<summary>已排队 {{ pending.length }} 条</summary>
+			<div v-for="item in pending" :key="item.message.id">
+				<span>{{ item.message.content.slice(0, 32) }}</span>
+				<button class="chat-tool" type="button" @click="emit('cancelQueued', item.message.id!)">取消待发</button>
+			</div>
+		</details>
+		<div v-if="diaryReference" class="queue-hint">
+			<span>引用 {{ diaryReference }} 的日记</span>
+			<button class="chat-tool" type="button" @click="emit('removeDiary')">移除引用</button>
 		</div>
-		<div v-if="pendingCount" class="queue-hint">已排队 {{ pendingCount }} 条</div>
 		<div v-if="pendingImage" class="image-preview-row">
 			<img class="image-preview" :src="pendingImage.dataUrl" alt="待发送图片" />
 			<div class="image-preview-meta"><span>已选图片 · 仅随本条发送</span><button class="image-remove" title="移除图片" aria-label="移除图片" @click="pendingImage = null">✕</button></div>
@@ -52,21 +69,27 @@
 				@keydown.enter="emit('inputEnter', $event)"
 			/>
 			<div v-if="portraitLayout" class="image-entry composer-more">
-				<button class="chat-tool" type="button" title="图片与戳戳" aria-label="图片与戳戳" aria-haspopup="menu" :aria-expanded="imageMenu" @click="imageMenu = !imageMenu">＋</button>
+				<button class="chat-tool" type="button" title="聊天工具" aria-label="聊天工具" aria-haspopup="menu" :aria-expanded="imageMenu" @click="imageMenu = !imageMenu">＋</button>
 				<div v-show="imageMenu" class="image-menu" role="menu" @keydown.esc="imageMenu = false">
 					<button role="menuitem" :disabled="imagePicking" @click="emit('chooseImage', 'album')">{{ imagePicking ? '选图中…' : '从相册选图' }}</button>
 					<button role="menuitem" :disabled="imagePicking" @click="emit('chooseImage', 'camera')">直接拍摄</button>
 					<button class="poke" role="menuitem" :disabled="!modelReady || typing || chatStreaming || touchStreaming" @click="imageMenu = false; emit('poke')">戳戳 Nori</button>
+					<button role="menuitem" :disabled="!!diaryReference || !!pendingImage" @click="imageMenu = false; emit('recallContinuation')">接着上次</button>
+					<button role="menuitem" @click="imageMenu = false; emit('focusSession')">一起专注</button>
+					<button role="menuitem" @click="imageMenu = false; emit('bookmarks', null)">收藏的回复</button>
 				</div>
 			</div>
 			<button class="send" :class="{stop: portraitLayout && (chatStreaming || touchStreaming)}" @click="portraitLayout && (chatStreaming || touchStreaming) ? emit('stopGenerate') : emit('send')" :disabled="!(portraitLayout && (chatStreaming || touchStreaming)) && !draft.trim() && !pendingImage">{{ portraitLayout && (chatStreaming || touchStreaming) ? '停止' : '发送' }}</button>
 		</div>
 		<div v-if="!portraitLayout" class="chat-tools">
 			<div class="image-entry">
-				<button class="chat-tool" title="添加图片" aria-haspopup="menu" :aria-expanded="imageMenu" :disabled="imagePicking" @click="imageMenu = !imageMenu">{{ imagePicking ? '选图中…' : '图片' }}</button>
+				<button class="chat-tool" title="聊天工具" aria-haspopup="menu" :aria-expanded="imageMenu" :disabled="imagePicking" @click="imageMenu = !imageMenu">{{ imagePicking ? '选图中…' : '更多' }}</button>
 				<div v-if="imageMenu" class="image-menu" role="menu" @keydown.esc="imageMenu = false">
 					<button role="menuitem" @click="emit('chooseImage', 'album')">从相册选图</button>
 					<button role="menuitem" @click="emit('chooseImage', 'camera')">直接拍摄</button>
+					<button role="menuitem" :disabled="!!diaryReference || !!pendingImage" @click="imageMenu = false; emit('recallContinuation')">接着上次</button>
+					<button role="menuitem" @click="imageMenu = false; emit('focusSession')">一起专注</button>
+					<button role="menuitem" @click="imageMenu = false; emit('bookmarks', null)">收藏的回复</button>
 				</div>
 			</div>
 			<button class="chat-tool poke" title="戳戳 Nori，聊一句" @click="emit('poke')" :disabled="!modelReady || typing || chatStreaming || touchStreaming">戳戳</button>
@@ -77,10 +100,11 @@
 </template>
 
 <script setup lang="ts">
-import {ref} from "vue"
+import {computed, onBeforeUnmount, ref, watch} from "vue"
+import {useReplyReveal} from "../composables/useReplyReveal"
+import type {ChatBookmark} from "../services/chat/bookmarks"
 import type {ChatMsg, ImagePickedResult} from "../services/chat"
-import {splitSpeechText} from "../services/tts"
-import {stripInternalPromptMetadata} from "../services/chat/replyMetadata"
+import {bubbleSegments,bubbleText} from "../services/chat/bubbles"
 
 type PendingImage = Pick<ImagePickedResult, "dataUrl" | "mime" | "width" | "height" | "size">
 const props = defineProps<{
@@ -96,7 +120,9 @@ const props = defineProps<{
 	messages: ChatMsg[]
 	chatFontPX: string
 	bubbleWidthNum: number
-	pendingCount: number
+	pending: readonly {message: ChatMsg}[]
+	diaryReference: string
+	followingChat: boolean
 	modelReady: boolean
 	imagePicking: boolean
 	imagePreviews: ReadonlyMap<number, string>
@@ -110,21 +136,70 @@ const emit = defineEmits<{
 	toggleHistory: []
 	stopGenerate: []
 	stopSpeech: []
+	latest: []
+	scrollHistory: [event: Event]
+	cancelQueued: [id: string]
+	recallContinuation: []
+	removeDiary: []
 	composerFocus: []
 	composerBlur: []
 	inputEnter: [event: KeyboardEvent]
 	chooseImage: [source: "album" | "camera"]
 	poke: []
+	focusSession: []
+	bookmarks: [candidate: ChatBookmark | null]
 	send: []
 }>()
 const scrollElement = ref<HTMLElement | null>(null)
-defineExpose({scrollElement})
-const MAX_BUBBLE_LEN = 60
+const latestMessage = computed(() => props.messages[props.messages.length - 1])
+const streaming = () => props.chatStreaming || props.touchStreaming
+const visibleReply = useReplyReveal(
+	() => latestMessage.value?.role === "assistant" ? latestMessage.value.content : "",
+	() => chatOpen.value && streaming(),
+	() => latestMessage.value,
+)
+const visiblePreview = useReplyReveal(() => props.portraitReply, () => !chatOpen.value && streaming())
+watch(visibleReply, () => {
+	const el = scrollElement.value
+	if (el && chatOpen.value && props.followingChat) el.scrollTop = el.scrollHeight
+}, {flush: "post"})
+const locateMessage = (id: string) => {
+	const el = Array.from(scrollElement.value?.querySelectorAll<HTMLElement>("[data-message-id]") ?? []).find(el => el.dataset.messageId === id)
+	el?.focus({preventScroll: true})
+	el?.scrollIntoView({block: "center"})
+}
+defineExpose({scrollElement, locateMessage})
+const canBookmark = (m: ChatMsg) => m.role === "assistant" && !!m.id && !m.error &&
+	!((props.chatStreaming || props.touchStreaming) && props.messages[props.messages.length - 1] === m)
+const bookmark = (m: ChatMsg, segment: number, text: string) => {
+	if (props.panelOpen || !canBookmark(m) || !m.id) return
+	emit("bookmarks", {messageId: m.id, segment, text: bubbleText(text), ts: m.ts})
+}
+let holdTimer: ReturnType<typeof setTimeout> | undefined
+let holdX = 0, holdY = 0
+const cancelHold = () => { clearTimeout(holdTimer); holdTimer = undefined }
+const beginHold = (event: PointerEvent, m: ChatMsg, segment: number, text: string) => {
+	cancelHold()
+	if (!canBookmark(m) || !event.isPrimary || event.button !== 0) return
+	holdX = event.clientX
+	holdY = event.clientY
+	holdTimer = setTimeout(() => bookmark(m, segment, text), 550)
+}
+const moveHold = (event: PointerEvent) => {
+	if (holdTimer && Math.hypot(event.clientX - holdX, event.clientY - holdY) > 8) cancelHold()
+}
+const onContextMenu = (event: MouseEvent, m: ChatMsg, segment: number, text: string) => {
+	if (!canBookmark(m)) return
+	event.preventDefault()
+	cancelHold()
+	bookmark(m, segment, text)
+}
+onBeforeUnmount(cancelHold)
 
 const messageImageUrl = (message: ChatMsg): string | null => props.imagePreviews.get(message.ts) ?? null
 
 const messageSegments = (message: ChatMsg): string[] => {
-	if (message.role === "assistant") return bubbleSegments(message.content)
+	if (message.role === "assistant") return bubbleSegments(message === latestMessage.value ? visibleReply.value : message.content)
 	// 有预览时不再显示历史占位符；纯图片没有文字气泡。
 	const text = messageImageUrl(message) && message.content.startsWith("[图片]")
 		? message.content.slice("[图片]".length).trimStart()
@@ -132,67 +207,6 @@ const messageSegments = (message: ChatMsg): string[] => {
 	return text ? [text] : []
 }
 
-/**
- * 气泡显示文本: 统一省略号显示, 防止被 CSS 断行拆开.
- * - 连续英文点 (AI 可能输出 "......") → 单个中文省略号 "…"
- * - 中文省略号 (…… 或 ······) → 合并为单个 "…"
- * 单个字符永远不会被断行拆开.
- */
-
-const bubbleText = (content: string): string =>
-	stripInternalPromptMetadata(content)
-		.replace(/\.{2,20}/g, "…")
-		.replace(/…{2,}/g, "…")
-		.replace(/·{2,}/g, "…")
-
-/**
- * 按句拆气泡 (仅显示用): 存储里一条消息, 显示时按句末标点切成多个独立气泡.
- * 复用 splitSpeechText 的切分规则 (。！？!?\n…), 超长无标点段用 MAX_BUBBLE_LEN 兜底.
- * 结果按内容缓存 (性能): 流式时每个增量都触发重渲染, 模板里直接调用会让
- * 全部历史消息每帧重切一遍 —— 长对话打字/流式输出卡顿的根源. 内容字符串
- * 不可变 → 缓存按内容做键, 只有正在生长的那条会重算.
- */
-const segCache = new Map<string, string[]>()
-const bubbleSegments = (content: string): string[] => {
-	const cleaned = stripInternalPromptMetadata(content)
-	const hit = segCache.get(cleaned)
-	if (hit) return hit
-	const segs = computeBubbleSegments(cleaned)
-	if (segCache.size > 150) segCache.clear() // 防止极长对话下缓存膨胀 (内容键不可枚举复用)
-	segCache.set(cleaned, segs)
-	return segs
-}
-
-const computeBubbleSegments = (content: string): string[] => {
-	const raw = content ?? ""
-	const segs: string[] = []
-	let rest = raw
-	const pushSeg = (t: string): void => {
-		if (!t.trim()) return
-		if (t.length > MAX_BUBBLE_LEN) {
-			for (let i = 0; i < t.length; i += MAX_BUBBLE_LEN) {
-				segs.push(t.slice(i, i + MAX_BUBBLE_LEN))
-			}
-		} else {
-			segs.push(t)
-		}
-	}
-	// 防死循环: 迭代上限 (正常回复最多几十句)
-	for (let guard = 0; guard < 200; guard++) {
-		// 气泡显示: 省略号不当句子边界 (否则 "……" 会被单独切出/挤到下一行)
-		const {sentences, rest: r} = splitSpeechText(rest, 40, false)
-		for (const s of sentences) pushSeg(s.trim())
-		if (!r.trim()) break
-		rest = r
-		// splitSpeechText 对 <40 字的无标点 rest 不产生 sentences, 直接作为最后一段
-		if (rest.length < 40) {
-			pushSeg(rest.trim())
-			break
-		}
-		// rest >= 40 字无标点: 下一轮 splitSpeechText 会按弱分隔或整段切出 sentences
-	}
-	return segs.filter(Boolean)
-}
 
 /**
  * v-for 稳定 key: 按消息对象身份分配自增 id (WeakMap, 不影响持久化/响应式).
@@ -247,7 +261,11 @@ const msgKey = (m: ChatMsg): number => {
 	min-height: 0;
 	overflow: hidden;
 }
-.chat-title { font-size: 14px; font-weight: 600; color: var(--fg); }
+.chat-title {
+	min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	font-size: 14px; font-weight: 600; color: var(--fg);
+}
+.chat-head button { flex-shrink: 0; }
 .chat-msgs {
 	flex: 1; min-height: 120px; overflow-y: auto;
 	padding: 12px 14px;
@@ -257,47 +275,7 @@ const msgKey = (m: ChatMsg): number => {
 	touch-action: pan-y;
 }
 .chat-empty { text-align: center; color: var(--fg-dim); font-size: 13px; }
-.bubble-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; animation: msg-land 0.26s ease-out both; }
-@keyframes msg-land {
-	0% { opacity: 0; transform: translateY(10px) scale(0.97); }
-	100% { opacity: 1; transform: none; }
-}
-.bubble-wrap.user { align-items: flex-end; }
-.bubble-wrap.assistant { align-items: flex-start; }
-.bubble {
-	min-width: 0;
-	max-width: var(--bubble-w, 82%);
-	padding: 9px 12px;
-	border-radius: var(--ui-radius-card);
-	font-size: 1em;
-	white-space: pre-wrap;
-	/* 中文按字自然换行 (与微信等一致): 之前的 keep-all 会让无标点长句整段不可断,
-	   到气泡边缘被迫在任意位置硬切 —— 这正是"长句中间被强制换行"的根源;
-	   line-break: strict 保留标点禁则 (。！？等不出现在行首), 英文长单词由
-	   overflow-wrap 只在整行放不下时才拆 */
-	word-break: normal;
-	line-break: strict;
-	overflow-wrap: break-word;
-	color: var(--fg);
-}
-.bubble-wrap.user .bubble {
-	/* 扁平着色 (配合面板级毛玻璃): 气泡不再各自开 backdrop-filter */
-	background: linear-gradient(135deg, rgba(56, 189, 248, 0.55) 0%, rgba(99, 102, 241, 0.55) 100%);
-	border: 1px solid var(--line);
-	color: #fff;
-	text-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
-	border-bottom-right-radius: 4px;
-}
-.bubble-wrap.assistant .bubble {
-	/* 面板透明后, Nori 的气泡自己承担"可读又可透"的平衡:
-	   底色由 0.62 降到 0.34 (纯填充, 不产生合成层, 不采样背景 → 零 backdrop-filter 成本),
-	   并补一层文字投影 —— 半透明底压到模型亮部时, 光靠底色对比不够. */
-	background: rgba(30, 41, 59, 0.34);
-	border: 1px solid var(--line-strong);
-	color: #e8eef7;
-	text-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
-	border-bottom-left-radius: 4px;
-}
+@import "../assets/style/chat-bubbles.less";
 /* 裁剪占位符: 居中弱化显示 (重启后不再消失, FE-M4) */
 .bubble-wrap.system { align-items: center; }
 .bubble-wrap.system .bubble {
@@ -307,11 +285,6 @@ const msgKey = (m: ChatMsg): number => {
 	font-size: 12px;
 }
 .bubble-wrap.assistant .bubble.typing { color: var(--fg-3); }
-.chat-input {
-	display: flex; gap: 8px;
-	padding: 10px 12px 4px;
-	border-top: 1px solid var(--line-soft);
-}
 .chat-tools {
 	display: flex;
 	align-items: center;
@@ -337,6 +310,8 @@ const msgKey = (m: ChatMsg): number => {
 }
 .image-entry { position: relative; }
 .image-menu {
+	max-height: 50vh;
+	overflow-y: auto;
 	position: absolute;
 	bottom: calc(100% + 6px);
 	left: 0;
@@ -397,48 +372,8 @@ const msgKey = (m: ChatMsg): number => {
 	color: var(--accent);
 	text-align: right;
 }
-.chat-input input {
-	flex: 1;
-	min-width: 0;
-	background: rgba(30, 41, 59, 0.9);
-	border: 1px solid var(--line-strong);
-	border-radius: var(--ui-radius-ctl);
-	padding: 10px 12px;
-	color: var(--fg);
-	font-size: 14px;
-	outline: none;
-}
-.chat-input .send {
-	flex-shrink: 0;
-	padding: 0 16px;
-	border-radius: var(--ui-radius-ctl);
-	background: linear-gradient(135deg, var(--accent-strong) 0%, #6366f1 100%);
-	color: #fff;
-	font-size: 14px;
-	font-weight: 600;
-	&:disabled { opacity: 0.4; }
-}
 
-.sea-dots {
-	display: inline-flex;
-	align-items: center;
-	gap: 4px;
-	span {
-		width: 6px;
-		height: 6px;
-		border-radius: 50%;
-		background: var(--accent);
-		animation: sea-dot 1.2s ease-in-out infinite;
-		&:nth-child(2) { animation-delay: 0.15s; }
-		&:nth-child(3) { animation-delay: 0.3s; }
-	}
-}
-@keyframes sea-dot {
-	0%, 60%, 100% { opacity: 0.25; transform: translateY(0); }
-	30% { opacity: 1; transform: translateY(-3px); }
-}
-
-.x.stop {
+.x.stop, .x.latest {
 	width: auto; min-width: 32px; height: 32px;
 	padding: 0 8px;
 	white-space: nowrap;
@@ -447,6 +382,11 @@ const msgKey = (m: ChatMsg): number => {
 
 .chat-enter-active, .chat-leave-active { transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.2, 0.8, 0.2, 1); }
 .chat-enter-from, .chat-leave-to { opacity: 0; transform: translateY(16px); }
+.portrait-chat .history-enter-active, .portrait-chat .history-leave-active {
+	transform-origin: bottom center;
+	transition: opacity 150ms ease, transform 210ms cubic-bezier(.2,.75,.25,1);
+}
+.portrait-chat .history-enter-from, .portrait-chat .history-leave-to { opacity: 0; transform: translateY(6px) scaleY(.98); }
 
 .ai-enter-active, .ai-leave-active { transition: opacity 0.24s ease, transform 0.24s cubic-bezier(0.2, 0.8, 0.2, 1); }
 .ai-enter-from, .ai-leave-to { opacity: 0; transform: translateY(14px) scale(0.98); }
@@ -547,5 +487,8 @@ const msgKey = (m: ChatMsg): number => {
 .chat-panel.portrait-chat.keyboard-open {
 	.chat-history { height: min(28vh, 120px); }
 	.portrait-reply { bottom: calc(100% + 8px); }
+}
+@media (prefers-reduced-motion: reduce) {
+	.chat-panel, .chat-panel *, .chat-panel *::after { animation-duration: 0s !important; transition-duration: 0s !important; }
 }
 </style>

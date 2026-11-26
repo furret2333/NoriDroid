@@ -32,8 +32,8 @@ const send = (method, params = {}, sessionId) => {
 	const m = ++id
 	ws.send(JSON.stringify({id: m, method, params, ...(sessionId ? {sessionId} : {})}))
 	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
+		const timer = setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
+		pending.set(m, {res, rej, timer})
 	})
 }
 const results = []
@@ -60,7 +60,7 @@ try {
 	ws.onmessage = (ev) => {
 		const m = JSON.parse(ev.data)
 		if (m.method === "Runtime.exceptionThrown") jsErrors.push(m.params?.exceptionDetails?.exception?.description || "?")
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); clearTimeout(p.timer); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
 	const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true})
@@ -72,6 +72,7 @@ try {
 		return r.result.value
 	}
 
+	await send("Page.addScriptToEvaluateOnNewDocument", {source: `localStorage.setItem("intro_seen_v1", "1"); localStorage.setItem("storage_asked", "1")`}, sessionId)
 	await send("Page.navigate", {url: "http://127.0.0.1:8123/assets/web/index.html"}, sessionId)
 	await sleep(4500)
 
@@ -277,6 +278,7 @@ try {
 	console.error("探针异常:", e?.message || e)
 	process.exitCode = 2
 } finally {
+	for (const p of pending.values()) clearTimeout(p.timer)
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
 	await sleep(400)

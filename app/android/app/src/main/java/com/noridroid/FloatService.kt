@@ -53,7 +53,7 @@ class FloatService : Service() {
         @Volatile
         var modelFeetY = -1
         /** 悬浮窗页面上报的模型身体矩形 (相对悬浮窗窗口, 物理像素); null = 未知.
-         *  只有按在模型身上才弹聊天气泡 (透明区不误触) */
+         *  只有按在模型身上才显示轻触问候 (透明区不误触) */
         @Volatile
         var modelRect: IntArray? = null
         private var activeService: WeakReference<FloatService>? = null
@@ -65,6 +65,7 @@ class FloatService : Service() {
             val generation = modelGeneration.incrementAndGet()
             activeService?.get()?.let { service -> service.mainHandler.post {
                 if (generation != modelGeneration.get()) return@post
+                service.greeting.dismiss()
                 service.geometryGeneration = generation
                 service.geometryRevision = 0
                 service.modelCropRect = null
@@ -211,6 +212,9 @@ class FloatService : Service() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val greeting by lazy { FloatGreeting(this, ::launchFloatBubble) }
+    private val edgeDock = FloatEdgeDock()
+    private val touchGesture = FloatTouchGesture()
     private var wm: WindowManager? = null
     private var floatView: View? = null
     private var webView: WebView? = null
@@ -237,10 +241,12 @@ class FloatService : Service() {
     private var dragStartY = 0f
     private var winStartX = 0
     private var winStartY = 0
+    private var dragOriginX = 0
+    private var dragOriginY = 0
     private var dragging = false
     private var pinchDist = 0f
     private var scaledByPinch = false
-    /** 按下点在模型身体矩形内 → 轻点弹聊天 */
+    /** 按下点在模型身体矩形内 → 轻点打招呼 */
     private var touchMode = false
     private var touchSlop = 8
     /** 已超过系统触摸容差，抬起不再按轻点处理 */
@@ -429,12 +435,31 @@ class FloatService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        greeting.dismiss()
+        touchGesture.clear()
+        restoreDock()
         updateCrop(true)
+    }
+
+    private fun restoreDock() {
+        val origin = edgeDock.origin ?: return
+        val params = floatParams ?: return
+        edgeDock.clear(webView)
+        params.x = origin.x + cropLeft
+        params.y = origin.y + cropTop
+        updateCrop(true)
+        submitFloatLayout()
+        acknowledgeGeometry()
+        setRenderPaused(renderPaused)
+        webView?.apply {
+            alpha = 0f
+            animate().alpha(1f).setStartDelay(0).setDuration(160).start()
+        }
     }
 
     /** 用最新矩形缩小 native 窗口；WebView 保留完整画布坐标，避免无变化时重复更新布局。 */
     private fun updateCrop(clampPosition: Boolean = false) {
-        if (floatView == null) return
+        if (floatView == null || edgeDock.origin != null) return
         if (chatTransitionPending) return
         if (gestureActive && !scaledByPinch) return
         val child = webView ?: return
@@ -470,7 +495,7 @@ class FloatService : Service() {
     }
 
     private fun acknowledgeGeometry() {
-        if (chatTransitionPending) return
+        if (chatTransitionPending || edgeDock.origin != null) return
         val (generation, revision) = pendingGeometryAck ?: return
         if (!submitFloatLayout()) return
         pendingGeometryAck = null
@@ -478,6 +503,8 @@ class FloatService : Service() {
     }
 
     private fun resetWindow() {
+        greeting.dismiss()
+        restoreDock()
         chatTransitionId = frameTransitionGeneration.incrementAndGet()
         finishChatTransition()
         val params = floatParams ?: return
@@ -494,15 +521,20 @@ class FloatService : Service() {
     }
 
     private fun setRenderPaused(paused: Boolean) {
+        if (paused) { greeting.dismiss(); touchGesture.clear(); touchMode = false }
         renderPaused = paused
+        val suspendModel = paused || edgeDock.origin != null
         webView?.let { view ->
             view.evaluateJavascript(
-                "window.__noriFloatNativePaused = $paused; window.__noriSetPaused && window.__noriSetPaused($paused)", null)
-            if (paused) view.onPause() else view.onResume()
+                "window.__noriFloatNativePaused = $suspendModel; window.__noriSetPaused && window.__noriSetPaused($suspendModel)", null)
+            if (suspendModel) view.onPause() else view.onResume()
         }
     }
 
     private fun setChatWindow(token: IBinder?, onDetached: (() -> Unit)? = null) {
+        greeting.dismiss()
+        touchGesture.clear()
+        restoreDock()
         // onStop must cancel an unfinished close and detach synchronously, before token teardown.
         if (chatTransitionPending && pendingChatToken == token && token != null) return
         var notified = false
@@ -832,14 +864,14 @@ class FloatService : Service() {
             getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putInt(KEY_W, winW)
                 .putInt(KEY_H, winH)
-                .putInt(KEY_X, p.x - cropLeft)
-                .putInt(KEY_Y, p.y - cropTop)
+                .putInt(KEY_X, edgeDock.origin?.x ?: (p.x - cropLeft))
+                .putInt(KEY_Y, edgeDock.origin?.y ?: (p.y - cropTop))
                 .putFloat(KEY_DENSITY, resources.displayMetrics.density)
                 .apply()
         } catch (_: Exception) { /* 忽略 */ }
     }
 
-    /** 轻点模型打开聊天，传入完整画布原点，保持物理像素坐标一致。 */
+    /** 只由轻触气泡里的聊天按钮调用。 */
     private fun launchFloatBubble() {
         if (FloatBubbleActivity.isOpen) return
         val now = SystemClock.uptimeMillis()
@@ -958,6 +990,8 @@ class FloatService : Service() {
 
     private fun handleFloatTouch(event: MotionEvent): Boolean {
         val params = floatParams ?: return false
+        if (edgeDock.origin != null) return true
+        if (event.actionMasked != MotionEvent.ACTION_DOWN) touchGesture.track(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 gestureActive = true
@@ -968,14 +1002,20 @@ class FloatService : Service() {
                 dragStartY = event.rawY
                 winStartX = params.x
                 winStartY = params.y
+                dragOriginX = params.x - cropLeft
+                dragOriginY = params.y - cropTop
                 val r = modelRect
                 touchMode = !FloatBubbleActivity.isOpen && r != null && isInModelRect(event, params, r)
+                val center = if (touchMode && r != null) dragOriginX + (r[0] + r[2]) / 2f else null
+                webView?.let { touchGesture.begin(it, event, center) }
                 notifyTouchActive()
                 // 首先交给 WebView，保留 Live2D 的轻点/抚摸；越过 touch slop 后转为原生拖动。
                 return false
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 if (event.pointerCount >= 2) {
+                    touchGesture.clear()
+                    greeting.dismiss()
                     cancelWebTouch(event)
                     scaledByPinch = true
                     dragging = false
@@ -1001,6 +1041,8 @@ class FloatService : Service() {
                     val dy = event.rawY - dragStartY
                     val moved = dx * dx + dy * dy
                     if (!dragging && moved > touchSlop * touchSlop) {
+                        touchGesture.releaseLean(false)
+                        greeting.dismiss()
                         dragging = true
                         touchMovedFar = true
                         cancelWebTouch(event)
@@ -1020,7 +1062,7 @@ class FloatService : Service() {
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 if (event.pointerCount <= 2) {
-                    // 保留缩放标记直到最后一指抬起，避免剩余手指跳位或触发聊天。
+                    // 保留缩放标记直到最后一指抬起，避免剩余手指跳位或触发问候。
                     pinchDist = 0f
                     touchMode = false
                     touchMovedFar = true
@@ -1029,10 +1071,22 @@ class FloatService : Service() {
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                val held = touchGesture.releaseLean(true)
+                val screen = safeFloatBounds()
+                val edge = if (dragging && !scaledByPinch && touchMode) pushedDockEdge(event.rawX,
+                    event.rawX - dragStartX, event.rawY - dragStartY, touchGesture.horizontalSpeed(), screen,
+                    resources.displayMetrics.density) else null
+                touchGesture.clear()
                 gestureActive = false
                 updateCrop()
                 acknowledgeGeometry()
                 if (dragging || scaledByPinch) {
+                    val root = floatView as? FrameLayout
+                    val model = webView
+                    if (edge != null && root != null && model != null) {
+                        edgeDock.fold(edge, android.graphics.Point(dragOriginX, dragOriginY), screen, root, model,
+                            params, ::submitFloatLayout, { setRenderPaused(renderPaused) }, ::restoreDock)
+                    }
                     saveState()
                     notifyTouchActive()
                     dragging = false
@@ -1040,14 +1094,29 @@ class FloatService : Service() {
                     touchMode = false
                     return true
                 }
-                if (touchMode && !touchMovedFar) {
-                    launchFloatBubble()
+                if (held) {
+                    cancelWebTouch(event)
+                    touchMode = false
+                    notifyTouchActive()
+                    return true
+                }
+                if (touchMode && !touchMovedFar && !renderPaused && !chatTransitionPending && !FloatBubbleActivity.isOpen) {
+                    val rect = modelRect
+                    if (rect != null) {
+                        val x = params.x - cropLeft
+                        val y = params.y - cropTop
+                        val body = FloatingBounds(x + rect[0], y + rect[1], x + rect[2], y + rect[3])
+                        if (greeting.show(params.type, body, safeFloatBounds())) {
+                            webView?.evaluateJavascript("window.__noriPlayMarker?.('开心', '点头')", null)
+                        }
+                    }
                 }
                 notifyTouchActive()
                 touchMode = false
                 return false
             }
             MotionEvent.ACTION_CANCEL -> {
+                touchGesture.clear()
                 val handled = dragging || scaledByPinch
                 gestureActive = false
                 updateCrop()
@@ -1128,9 +1197,12 @@ class FloatService : Service() {
     }
 
     private fun removeFloat() {
+        greeting.dismiss()
+        touchGesture.clear()
         chatTransitionId = frameTransitionGeneration.incrementAndGet()
         finishChatTransition()
         saveState() // 退出前记忆尺寸/位置
+        edgeDock.clear(webView)
         try { floatView?.let { wm?.removeViewImmediate(it) } } catch (_: Exception) { /* 忽略 */ }
         try { webView?.let { destroyNoriWebView(it) } } catch (_: Exception) { /* 忽略 */ }
         webView = null

@@ -2,7 +2,7 @@ package com.noridroid
 
 /** Caller must hold the shared file lock across both callbacks. */
 internal object ConditionalFileWrite {
-    val supportedNames = setOf("memory.json", "nori-diary.json", "nori-diary.json.bak", "nori-diary-src.json")
+    val supportedNames = setOf("memory.json", "chat.json", "nori-diary.json", "nori-diary.json.bak", "nori-diary-src.json")
 
     fun run(name: String, expected: String, content: String,
             read: () -> Pair<String, String>, write: (String) -> String): String {

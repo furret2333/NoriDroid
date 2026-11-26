@@ -1,4 +1,4 @@
-// ../src/services/live2d/markerRules.ts
+// src/services/live2d/markerRules.ts
 var EMOTION_RULES = [
   { key: /开心|高兴|happy|哈哈|嘿嘿|太棒|好呀|超棒|真棒|喜欢|笑嘻嘻|耶|太好了|好耶|开心极了|好开心|好高兴|太开心/, match: ["happy", "smile", "kira"] },
   { key: /被夸|夸我|好温柔|温柔|贴心|谢谢你|谢谢|感动|暖心|暖暖的/, match: ["happy", "smile", "kira", "shy"] },

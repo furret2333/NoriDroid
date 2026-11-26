@@ -1,5 +1,5 @@
 import {computed, nextTick, reactive, ref, watch, type Ref, type UnwrapNestedRefs} from "vue"
-import {readFileState} from "../services/chat"
+import {readFileState, type ChatMsg} from "../services/chat"
 import {DEFAULT_POMO, normalizePomo, projectLiveDays, parsePomoBackup, pomoCsv} from "../services/pomodoro"
 import {
     summarize as pomoSummarize, buildHeatmap, monthlyRollup, migrateStats, addToStore,
@@ -654,7 +654,21 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	    if (pomo.value.phase === "focus") { pomoConfirmEnd.value = true; showPanel("pomo") }
 	    else pomoAction("stop")
 	}
-	watch(panel, value => { if (value !== "pomo") pomoConfirmEnd.value = false })
+	const chatGoalChoices = ref<string[]>([])
+	const openFocusFromChat = (draft: string, messages: readonly ChatMsg[]) => {
+		pomoRefresh()
+		showPanel("pomo")
+		if (pomo.value.phase !== "idle") return
+		const recent = messages.filter(m => m.role === "user" && m.origin !== "touch").slice(-20).reverse()
+		const texts = [draft, ...recent.map(m => m.content.replace(/^\[图片\]\s*/, ""))]
+		chatGoalChoices.value = [...new Set(texts.map(text => text.trim().slice(0, 100)).filter(Boolean))]
+		if (chatGoalChoices.value.length) pomoCfg.goal = chatGoalChoices.value[0]
+	}
+	watch(panel, value => {
+		if (value === "pomo") return
+		pomoConfirmEnd.value = false
+		chatGoalChoices.value = []
+	})
 
 	/* 悬浮窗: 拖拽 + 缩放 (位置/大小 localStorage 持久化; 组件根 pointerdown.stop 截断, 不惊动摸头/缩放手势) */
 	const pomoWidgetEl = ref<HTMLElement | null>(null)
@@ -761,7 +775,7 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	}
 
 	return {
-	    pomo, pomoCfg, pomoWidgetOn, pomoMini, pomoPos, pomoFocusMuteOn,
+	    pomo, pomoCfg, pomoWidgetOn, pomoMini, pomoPos, pomoFocusMuteOn, openFocusFromChat, chatGoalChoices,
 	    pomoStats, pomoStatsReady, pomoError, pomoConfigError, pomoMessage,
 	    pomoBusy, pomoQuietHeld, pomoRestorePreview, pomoConfirmEnd,
 	    pomoFmt, pomoPct, pomoPhaseText, pomoEndText, pomoLiveMin,

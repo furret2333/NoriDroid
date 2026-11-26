@@ -1,14 +1,4 @@
-/* E2E: 首次打开的新手引导弹窗 + 设置页「新手引导」按钮 (2026-09-26 用户要求)。
- *
- * 断言真实 DOM + 真实 localStorage + 真实音效调用:
- *   ① 首次打开 (未建立目录 / 无 intro_seen 标记) → 自动弹出, 停在「第 1 / 4 步」;
- *   ② 分步内容与文档一致 (同人二创 / 小桧重构 / 洱海·亓才孑 / API 需付费 / 白夜Tira·I_Nori / 反馈 bug);
- *   ③ 下一步/上一步能走完 4 步, 结束时弹窗关闭并写下 intro_seen 标记;
- *   ④ 每一步切换都调用了按键音 (监听 Audio 构造与 play);
- *   ⑤ 再看一次不会自动弹; 设置页底部「新手引导」按钮能重新打开 (且「更新记录」已删除)。
- *
- * 运行: node tmp-memcheck/e2e-intro.mjs   (需 harness 在 8123)
- */
+// Browser regression for first-run setup, persistence and chat.
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
@@ -82,169 +72,143 @@ try {
 		await evalJs(HOOK_AUDIO)   // 页面内钩子 (导航后要重装)
 	}
 
-	/* ---- 首次打开: 清掉标记, 让它像新装一样 ---- */
-	await nav()
-	await evalJs(`localStorage.removeItem("intro_seen_v1"); localStorage.removeItem("storage_asked"); "ok"`)
-	await nav()
-	// 自动弹出有 1.6s 延迟
-	await sleep(2200)
-	const step1 = await evalJs(`(() => {
-		const m = document.querySelector(".intro-mask")
-		if (!m) return {shown: false}
-		return {
-			shown: true,
-			step: (m.querySelector(".intro-step") || {}).innerText || "",
-			emoji: (m.querySelector(".intro-emoji") || {}).innerText || "",
-			title: (m.querySelector(".intro-title") || {}).innerText || "",
-			body: (m.querySelector(".intro-body") || {}).innerText || "",
-			dots: m.querySelectorAll(".intro-dots i").length,
-			nextLabel: (m.querySelector(".intro-next") || {}).innerText || "",
-			hasPrev: !!m.querySelector(".intro-prev"),
-			zIndex: getComputedStyle(m).zIndex,
-		}
-	})()`)
-	console.log(`   第1屏: ${JSON.stringify(step1)}`)
-	check("首次打开自动弹出新手引导", step1.shown === true, JSON.stringify(step1))
-	check("显示为多步 (第 1 / 4 步, 4 个圆点)", step1.step.includes("1 / 4") && step1.dots === 4, JSON.stringify(step1))
-	check("第 1 步含「同人二创」与免责说明", step1.body.includes("同人二创") && step1.body.includes("与原作无关"), step1.body)
-	check("第 1 步没有「上一步」按钮", step1.hasPrev === false)
-	check("弹窗层级在面板之上 (z-index ≥ 80)", Number(step1.zIndex) >= 80, step1.zIndex)
-
-	/* ---- 逐步走完, 收集每步正文 + 音效 ---- */
-	const seen = []
-	const walk = [
-		["第2步 作者", ["小桧", "471419518", "洱海", "亓才孑", "DeepEr", "可共存"]],
-		["第3步 API", ["LLM", "DeepSeek", "TTS", "Fish Audio", "千问", "Audio 3.1", "群里自行截取"]],
-		["第4步 致谢", ["白夜", "Tira", "I_Nori", "反馈 bug", "越来越好"]],
-	]
-	for (const [label, keys] of walk) {
-		await evalJs(`document.querySelector(".intro-next")?.click()`)
-		await sleep(400)
-		const s = await evalJs(`(() => {
-			const m = document.querySelector(".intro-mask")
-			if (!m) return {shown: false}
-			return {shown: true, step: (m.querySelector(".intro-step")||{}).innerText||"",
-				body: (m.querySelector(".intro-body")||{}).innerText||"",
-				nextLabel: (m.querySelector(".intro-next")||{}).innerText||"",
-				hasPrev: !!m.querySelector(".intro-prev")}
-		})()`)
-		seen.push({label, s})
-		const missing = keys.filter(k => !s.body.includes(k))
-		check(`${label}: 弹窗仍在且内容完整`, s.shown === true && missing.length === 0, `缺 ${JSON.stringify(missing)} | ${s.body.slice(0, 120)}`)
+	// Retain the mock settings file across page reloads, just like the native bridge.
+	await send("Page.addScriptToEvaluateOnNewDocument", {source: `
+		window.NoriShare = {peek: () => sessionStorage.getItem("cold-share") || "",
+			acknowledge: id => {
+				if (JSON.parse(sessionStorage.getItem("cold-share") || "null")?.id !== id) return false;
+				sessionStorage.removeItem("cold-share"); return true;
+			}};
+		let bridge;
+		Object.defineProperty(window, "NoriChat", {configurable:true, get:() => bridge, set: original => {
+			const read = original.readFile, write = original.writeFile;
+			const reply = () => setTimeout(() => window.__noriChatDone?.(JSON.stringify({ok:true,content:"你好呀！"})), 15);
+			bridge = {...original, isStorageReady:() => true,
+				hasAllFilesAccessJs:() => !!window.__granted, requestAllFilesAccess:() => { window.__requested = true },
+				readFile:name => name === "settings.json" ? sessionStorage.getItem("mock-settings") || read(name) : read(name),
+				writeFile:(name, value) => {
+					if (name === "settings.json") {
+						if (window.__failSave) return "err:fixture";
+						sessionStorage.setItem("mock-settings", value);
+					}
+					return write(name, value);
+				},
+				fetchModels:() => setTimeout(() => window.__noriModelsRes?.(JSON.stringify({ok:true,models:["test-a","test-b"]})), 10),
+				chatStream:reply, memoryDispatchToken:() => "browser",
+				chatStreamWithMemory:() => { window.__noriChatDispatched?.(); reply() }
+			};
+		}});
+	`}, sessionId)
+	const click = async selector => {
+		await evalJs(`document.querySelector(${JSON.stringify(selector)}).click()`)
+		await sleep(150)
 	}
-	const last = seen[seen.length - 1].s
-	check("最后一步按钮变成「开始使用」", last.nextLabel.includes("开始使用"), last.nextLabel)
-	check("第 2 步起出现「上一步」", seen[0].s.hasPrev === true)
-
-	/* ---- 最后一步的**按钮排版**: 四个按钮必须完整落在弹窗与视口内 ----
-	 * 2026-10-02 用户截图: 加了「项目仓库」之后, 四个按钮(项目仓库 / 加入 Steam 愿望单 /
-	 * 上一步 / 开始使用)挤在同一行 ≈525px, 而 360px 屏的弹窗内容宽只有 294px,
-	 * 整行溢出到屏幕右边, 右侧两个按钮被裁掉(截图里只看得到半个「加入 Steam 愿…」)。
-	 * 这里量 getBoundingClientRect(): 每个按钮 left ≥ 0 且 right ≤ 视口宽, 并且不超出弹窗本身。
-	 * 反向验证: 把布局改回"一行挤爆"的样子, 这一条必须红。 */
-	const INTRO_BTNS = ["intro-repo", "intro-steam", "intro-prev", "intro-next"]
-	const measureIntroBtns = () => evalJs(`(() => {
-		const panel = document.querySelector(".intro")
-		const mask = document.querySelector(".intro-mask")
-		if (!panel || !mask) return {ok: false, why: "弹窗不在"}
-		const pr = panel.getBoundingClientRect()
-		const list = ${JSON.stringify(INTRO_BTNS)}.map(cls => {
-			const el = document.querySelector("." + cls)
-			if (!el) return {cls, missing: true}
-			const r = el.getBoundingClientRect()
-			return {cls, text: (el.innerText || "").replace(/\\s+/g, " ").trim(),
-				left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: r.width}
-		})
-		return {ok: true, vw: innerWidth, vh: innerHeight,
-			panel: {left: pr.left, right: pr.right},
-			maskScrollW: mask.scrollWidth, maskClientW: mask.clientWidth, list}
-	})()`)
-	/** 逐个按钮断言: 完整落在视口内 + 不超出弹窗左右缘 (容差 1px, 弹窗有 -0.45° 旋转) */
-	const checkIntroBtnsInside = (tag, m) => {
-		const bad = []
-		for (const b of (m.list || [])) {
-			if (b.missing) { bad.push(`${b.cls}: 按钮不存在`); continue }
-			const why = []
-			if (b.left < -0.5) why.push(`left=${b.left.toFixed(1)} < 0`)
-			if (b.right > m.vw + 0.5) why.push(`right=${b.right.toFixed(1)} > 视口宽 ${m.vw}`)
-			if (b.top < -0.5) why.push(`top=${b.top.toFixed(1)} < 0`)
-			if (b.bottom > m.vh + 0.5) why.push(`bottom=${b.bottom.toFixed(1)} > 视口高 ${m.vh}`)
-			if (b.right > m.panel.right + 1) why.push(`right=${b.right.toFixed(1)} 超出弹窗右缘 ${m.panel.right.toFixed(1)}`)
-			if (b.left < m.panel.left - 1) why.push(`left=${b.left.toFixed(1)} 超出弹窗左缘 ${m.panel.left.toFixed(1)}`)
-			if (why.length) bad.push(`${b.cls}(${b.text || "?"}): ${why.join(" / ")}`)
-		}
-		const brief = (m.list || []).map(b => `${b.cls}=[${b.missing ? "缺" : `${Math.round(b.left)}→${Math.round(b.right)}`}]`).join(" ")
-		check(`${tag}: 四个按钮完整落在弹窗与视口内  ${brief}`, m.ok === true && bad.length === 0,
-			`视口 ${m.vw}×${m.vh} | ${bad.join(" ; ")}`)
+	const fill = async (selector, value) => {
+		await evalJs(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event("input", {bubbles:true})) })()`)
 	}
-
-	const wide = await measureIntroBtns()
-	console.log(`   最后一步按钮实测 (默认视口 ${wide.vw}×${wide.vh}): ${JSON.stringify(wide.list)}`)
-	checkIntroBtnsInside("引导最后一步按钮排版 (默认视口)", wide)
-	check("弹窗自身没有横向溢出 (mask.scrollWidth ≤ 视口宽)",
-		wide.ok === true && Number(wide.maskScrollW) <= Number(wide.maskClientW) + 1,
-		JSON.stringify({scrollW: wide.maskScrollW, clientW: wide.maskClientW}))
-
-	/* 窄视口 360×760: 最容易挤爆的那种手机宽度, 四个按钮同样必须完整可见 */
-	await send("Emulation.setDeviceMetricsOverride", {width: 360, height: 760, deviceScaleFactor: 1, mobile: true}, sessionId)
-	await sleep(600)
-	const narrow = await measureIntroBtns()
-	console.log(`   最后一步按钮实测 (窄视口 ${narrow.vw}×${narrow.vh}): ${JSON.stringify(narrow.list)}`)
-	checkIntroBtnsInside("引导最后一步按钮排版 (窄视口 360×760)", narrow)
-	check("窄视口下弹窗也不横向溢出 (mask.scrollWidth ≤ 360)",
-		narrow.ok === true && Number(narrow.maskScrollW) <= Number(narrow.maskClientW) + 1,
-		JSON.stringify({scrollW: narrow.maskScrollW, clientW: narrow.maskClientW}))
-	await send("Emulation.clearDeviceMetricsOverride", {}, sessionId)
-	await sleep(500)
-	const sfxLog = await evalJs(`(window.__sfxLog || [])`)
-	console.log(`   当前按键音调用明细: ${JSON.stringify(sfxLog)}`)
-	check("切换步骤时调用了按键音效 (每步一记)", sfxLog.filter(s => /button_click/.test(s)).length >= 3,
-		`count=${sfxLog.filter(s => /button_click/.test(s)).length}`)
-
-	/* ---- 点「开始使用」: 关闭 + 写标记 ---- */
-	const beforeFinish = await evalJs(`({log: (window.__sfxLog||[]).length, step: (document.querySelector(".intro-step")||{}).innerText||"", label: (document.querySelector(".intro-next")||{}).innerText||""})`)
-	console.log(`   点开始使用前: ${JSON.stringify(beforeFinish)}`)
-	await evalJs(`document.querySelector(".intro-next")?.click()`)
+	const contains = text => evalJs(`document.querySelector(".intro")?.innerText.includes(${JSON.stringify(text)})`)
+	const stepIs = n => contains(`第 ${n} / 4 步`)
+	const buttonsFit = () => evalJs(`(() => {
+		const panel = document.querySelector(".intro").getBoundingClientRect();
+		return [...document.querySelectorAll(".intro button")].filter(b => b.offsetWidth).every(b => {
+			const r = b.getBoundingClientRect();
+			return r.left >= panel.left && r.right <= panel.right + 1 && r.top >= 0 && r.bottom <= innerHeight + 1;
+		});
+	})()`)
+	await nav()
+	check("新装且基础存储就绪时也会打开引导", await stepIs(1))
+	await click(".intro-body > button")
+	check("申请已送达，仍等系统确认", await evalJs("window.__requested === true") && !await contains("已允许访问所有文件。"))
+	await evalJs("window.__granted = true; window.dispatchEvent(new Event('focus'))")
+	check("返回后按实际权限更新", await contains("已允许访问所有文件。"))
+	await click(".intro-body summary")
+	check("能展开作者、致谢及外部链接", await contains("亓才孑") && await contains("白夜 Tira") && await contains("加入 Steam 愿望单"))
+	await send("Emulation.setDeviceMetricsOverride", {width:360,height:640,deviceScaleFactor:1,mobile:true}, sessionId)
+	check("窄屏致谢与导航按钮完整可见", await buttonsFit())
+	await click(".intro-next")
+	await click(".intro-next")
+	check("缺少连接信息时留在表单并提示", await stepIs(2) && await contains("请填写有效"))
+	await fill(".intro input[type=url]", "https://intro.test/v1")
+	await fill(".intro input[type=password]", "fixture-only")
+	await click(".intro .intro-links button")
+	check("通过桥加载可选择的模型", await evalJs('document.querySelector(".intro select")?.options.length === 3'))
+	const modelInput = ".intro label:last-of-type input"
+	await fill(modelInput, "custom-intro-model")
+	await evalJs("window.__failSave = true")
+	await click(".intro-next")
+	check("保存失败保留表单，允许重试", await stepIs(2) && await contains("设置保存失败") && await evalJs('!JSON.parse(sessionStorage.getItem("mock-settings") || "{}").apiKey'))
+	await evalJs("window.__failSave = false")
+	await click(".intro-next")
+	check("保存设置后进入可选的语音步骤", await stepIs(3) && await contains("custom-intro-model"))
+	await click(".intro-prev")
+	check("返回可修改已填写的模型", await stepIs(2) && await evalJs(`document.querySelector(${JSON.stringify(modelInput)}).value === "custom-intro-model"`))
+	await click(".intro-next")
+	await click(".intro-body > button")
+	await click(".tts-page .primary")
+	check("未配置语音时保留表单并提示", await evalJs('!!document.querySelector(".tts-page [role=alert]")'))
+	await click(".tts-page input[type=checkbox]")
+	await fill(".tts-page input[placeholder*='fish.audio']", "fixture-voice")
+	await click(".tts-page .primary")
+	await sleep(350)
+	check("保存语音后回到引导最后一步", await stepIs(4) && await evalJs('JSON.parse(sessionStorage.getItem("mock-settings")).ttsEnabled === true'))
+	await fill(".intro label input", "你好 Nori")
+	check("发送按钮在手机视口内", await buttonsFit())
+	await click(".intro-next")
 	await sleep(800)
-	const afterClose = await evalJs(`({mask: !!document.querySelector(".intro-mask"), seen: localStorage.getItem("intro_seen_v1"), log: (window.__sfxLog||[]).length})`)
-	console.log(`   点开始使用后: ${JSON.stringify(afterClose)}`)
-	check("点「开始使用」后弹窗关闭", afterClose.mask === false, JSON.stringify(afterClose))
-	check(`关闭时也响了按键音 (关闭前 log=${beforeFinish.log} → 关闭后 ${afterClose.log})`,
-		afterClose.log > beforeFinish.log, JSON.stringify({beforeFinish, afterClose}))
-	check("关闭后写下 intro_seen 标记", afterClose.seen === "1", JSON.stringify(afterClose))
-
-	/* ---- 再打开 App: 不该自动弹 ---- */
+	check("首句与回复进入普通聊天记录", await evalJs(`!document.querySelector(".intro-mask") && document.querySelector(".chat-history")?.innerText.includes("你好 Nori") && document.querySelector(".chat-history")?.innerText.includes("你好呀！")`))
+	check("已写入已读标记，切换步骤播放按键音", await evalJs('localStorage.getItem("intro_seen_v1") === "1" && window.__sfxLog.some(s => /button_click/.test(s))'))
+	const pressText = async (selector, label) => {
+		await evalJs(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(b => b.textContent.trim() === ${JSON.stringify(label)}).click()`)
+		await sleep(300)
+	}
+	await click(".composer-more > button")
+	await pressText(".composer-more [role=menuitem]", "一起专注")
+	check("更多里的专注使用刚才的聊天目标，等待确认", await evalJs('document.querySelector(".focus-goal-input input").value === "你好 Nori" && !!document.querySelector(".focus-primary")'))
+	await click(".sheet-head .x")
+	await sleep(350)
+	await evalJs('document.querySelector(".bubble-wrap.assistant .bubble").dispatchEvent(new PointerEvent("pointerdown", {bubbles:true,pointerType:"touch",isPrimary:true,button:0}))')
+	await sleep(700)
+	await pressText(".bookmarks button", "收藏这句话")
+	check("收藏保存在独立文件，可搜索原话", await evalJs('JSON.parse(window.NoriChat.readFile("chat-bookmarks.json")).items[0].text === "你好呀！"'))
+	await fill(".bookmarks input", "没有这一句")
+	check("搜索无结果有反馈", await evalJs('document.querySelector(".bookmarks").innerText.includes("没有找到")'))
+	await fill(".bookmarks input", "你好")
+	await pressText(".bookmarks article button", "回到原对话")
+	check("定位到原消息", await evalJs('document.activeElement?.classList.contains("assistant")'))
+	await click(".composer-more > button")
+	await pressText(".composer-more [role=menuitem]", "收藏的回复")
+	await pressText(".bookmarks article button", "取消收藏")
+	check("取消收藏写回文件", await evalJs('JSON.parse(window.NoriChat.readFile("chat-bookmarks.json")).items.length === 0'))
+	await click(".sheet-head .x")
+	await sleep(350)
+	await fill(".chat-input input", "原有草稿")
+	await evalJs(`window.__shares = [{id:"1",text:"一段分享"},{id:"2",text:"第二条"}];
+		window.NoriShare = {peek:()=>window.__shares.length ? JSON.stringify(window.__shares[0]) : "",
+			acknowledge:id=>window.__shares[0]?.id === id && !!window.__shares.shift()};
+		window.dispatchEvent(new Event("nori-shared-text"))`)
+	await fill(".share-preview textarea", "编辑后的分享")
+	await pressText(".share-preview button", "加入聊天草稿")
+	check("连续分享逐条预览", await evalJs('document.querySelector(".share-preview textarea").value === "第二条"'))
+	await pressText(".share-preview button", "丢弃这条分享")
+	check("分享留在原有草稿且没有自动发送", await evalJs('document.querySelector(".chat-input input").value.includes("原有草稿") && document.querySelector(".chat-input input").value.includes("编辑后的分享") && document.querySelectorAll(".bubble-wrap.user").length === 1'))
+	await evalJs('sessionStorage.setItem("cold-share", JSON.stringify({id:"cold",text:"冷启动前收到的分享"}))')
 	await nav()
-	await sleep(2400)
-	check("第二次打开不再自动弹", (await evalJs(`!!document.querySelector(".intro-mask")`)) === false)
-
-	/* ---- 设置页: 更新记录已删, 新手引导按钮可重开 ---- */
-	await evalJs(`[...document.querySelectorAll(".fab")].find(x => /设置/.test(x.textContent))?.click()`)
-	await sleep(900)
-	const settings = await evalJs(`(() => {
-		const sheet = document.querySelector(".sheet")
-		const txt = sheet.innerText || ""
-		return {
-			hasChangelog: txt.includes("更新记录") || sheet.querySelectorAll(".changelog").length > 0,
-			// v2.4.0 起这个入口改叫「新手教程 / 致谢」，仍在基础设置顶部（.settings-intro-entry）
-			hasIntroBtn: !!([...sheet.querySelectorAll("button")].find(b => /新手教程|新手引导/.test(b.textContent))),
-			introBtnText: ([...sheet.querySelectorAll("button")].find(b => /新手教程|新手引导/.test(b.textContent)) || {}).textContent || "",
-		}
-	})()`)
-	console.log(`   设置页: ${JSON.stringify(settings)}`)
-	check("设置页最下方的「更新记录」已删除", settings.hasChangelog === false, JSON.stringify(settings))
-	check("设置页有「新手教程 / 致谢」入口（可重开新手引导）", settings.hasIntroBtn === true, JSON.stringify(settings))
-
-	await evalJs(`[...document.querySelectorAll(".sheet button")].find(b => /新手教程|新手引导/.test(b.textContent))?.click()`)
-	await sleep(600)
-	const reopened = await evalJs(`(() => {
-		const m = document.querySelector(".intro-mask")
-		if (!m) return {shown: false}
-		return {shown: true, step: (m.querySelector(".intro-step")||{}).innerText||"", zIndex: getComputedStyle(m).zIndex}
-	})()`)
-	check("「新手引导」按钮能重新弹出 (并回到第 1 步)", reopened.shown === true && reopened.step.includes("1 / 4"), JSON.stringify(reopened))
-	check("从设置重开时层级仍在面板之上", Number(reopened.zIndex) >= 80, reopened.zIndex)
-
+	check("启动后读取原生待处理分享", await evalJs('document.querySelector(".share-preview textarea").value === "冷启动前收到的分享"'))
+	await pressText(".share-preview button", "加入聊天草稿")
+	check("确认后只带入草稿并移出分享队列", await evalJs('!sessionStorage.getItem("cold-share") && document.querySelector(".chat-input input").value === "冷启动前收到的分享"'))
+	check("重新启动后不再自动弹出", !await evalJs('!!document.querySelector(".intro-mask")'))
+	await click(".side-rail-handle")
+	await evalJs('[...document.querySelectorAll(".side-action")].find(b => b.innerText.includes("设置")).click()')
+	await sleep(500)
+	check("普通设置显示重启读回的手填模型", await evalJs('document.querySelector(".model-pick select").value === "custom-intro-model"'))
+	await click(".settings-intro-entry")
+	check("设置入口从第一步重新开始", await stepIs(1))
+	await click(".intro-next")
+	check("已保存的配置可以直接复用", await evalJs(`document.querySelector(${JSON.stringify(modelInput)}).value === "custom-intro-model"`))
+	await fill(modelInput, "discard-me")
+	await click(".intro-skip")
+	await sleep(400)
+	check("跳过时保留原配置并回到设置", await evalJs('!document.querySelector(".intro-mask") && document.querySelector(".model-pick select").value === "custom-intro-model"'))
 	check("全程无未捕获 JS 异常", jsErrors.length === 0, JSON.stringify(jsErrors.slice(0, 3)))
 
 	const failed = results.filter(r => !r.cond)

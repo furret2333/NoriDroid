@@ -350,6 +350,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 
 /* ============ T6 FE-M4: 占位符重启后保留 ============ */
 {
+	chat.__resetChatCutoffForTest()
 	files.set("chat.json", JSON.stringify({v: 1, cutoff: 0, msgs: [
 		{role: "system", content: "（更早的对话已压缩为历史总结，可在设置→记忆系统查看）", ts: 1, placeholder: true},
 		{role: "system", content: "普通系统消息不该回读", ts: 2},
@@ -369,6 +370,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 
 /* ============ T7 FE-M9: persistChat 真拷贝快照 ============ */
 {
+	files.clear(); chat.__resetChatCutoffForTest()
 	const arr = [{role: "user", content: "写入时的内容", ts: 1}]
 	chat.persistChat(arr)
 	arr[0].content = "防抖窗口内被改成的内容" // 快照后调用方继续改对象
@@ -431,7 +433,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
  */
 {
 	const PH = "（更早的对话已压缩为历史总结，可在设置→记忆系统查看）"
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	let clock = 1_700_000_000_000
 	let messages = []
 	// 反复裁剪 12 轮, 每轮都新建占位符 (逐字复刻 App.vue 的动作)
@@ -462,7 +464,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 	check("T10: 无重复的真实消息", repeated.length === 0,
 		JSON.stringify(repeated.slice(0, 3)))
 	// 合法重复内容不得被吞: 同一句"好的"在不同 ts 下必须都保留
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	chat.persistChat([
 		mkMsg("user", "好的", 1000),
 		mkMsg("assistant", "嗯嗯", 1001),
@@ -490,7 +492,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
  * 修复前该流程在第 12 轮就出现 ×2 重复并迅速翻倍。
  */
 {
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	chat.__resetChatCutoffForTest()   // 复位裁剪边界: 前面的块留下的 cutoff 会高于本块所有 ts,
 	                                  // 导致归并全部丢弃而掩盖 bug (实测踩到过)
 	let clock = 1_700_000_000_000
@@ -551,7 +553,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 	check("T11: 消息总数不爆炸 (原 bug 下 40 轮会到数百条)",
 		diskMsgs.length <= 60, `磁盘=${diskMsgs.length}`)
 	// 同内容不同 ts 的合法重复必须保留
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	chat.persistChat([
 		mkMsg("user", "好的", 5000), mkMsg("assistant", "嗯嗯", 5001),
 		mkMsg("user", "好的", 6000), mkMsg("assistant", "嗯嗯", 6001),
@@ -563,7 +565,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 		&& keptSame.filter(m => m.content === "嗯嗯").length === 2,
 		JSON.stringify(keptSame.map(m => m.content)))
 	// 同 ts 同内容必须去重 (这是防重复的根本)
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	chat.persistChat([mkMsg("user", "重复", 7000), mkMsg("user", "重复", 7000)])
 	chat.flushChatPersist()
 	check("T11: 同 ts 同内容被去重",
@@ -572,7 +574,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 	// 注: 这条曾写作"同 ts 不同内容都保留", 那其实**固化了 bug** —— 用户会看到两条
 	// 助手气泡 (一条部分、一条完整)。代价: 同一毫秒内同角色两条真消息会被合并且留长者,
 	// 概率极低 (Date.now 毫秒级) 且只影响 assistant/user 同角色撞车。
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	chat.persistChat([mkMsg("assistant", "部分", 8000), mkMsg("assistant", "完整回复内容", 8000)])
 	chat.flushChatPersist()
 	const sameTs = JSON.parse(files.get("chat.json")).msgs
@@ -580,12 +582,12 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 		sameTs.length === 1 && sameTs[0].content === "完整回复内容",
 		JSON.stringify(sameTs.map(m => m.content)))
 	// 但**不同角色**在同一毫秒必须都保留 (防丢: 用户与助手各一条)
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	chat.persistChat([mkMsg("user", "甲", 8500), mkMsg("assistant", "乙", 8500)])
 	chat.flushChatPersist()
 	check("T11: 同 ts 不同角色都保留 (不丢消息)",
 		JSON.parse(files.get("chat.json")).msgs.length === 2)
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	// 磁盘为空时走捷径, 也必须遵守同一套规则
 	chat.persistChat([mkMsg("assistant", "短", 8700), mkMsg("assistant", "更长的完整回复", 8700)])
 	chat.flushChatPersist()
@@ -617,7 +619,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 		onDelta: () => {}, onDone: resolve, onError: reject,
 	}))
 	check("T12: 流式同样保留图片", payload[0].content[1].image_url.url === dataUrl)
-	files.clear()
+	files.clear(); chat.__resetChatCutoffForTest()
 	chat.persistChat([image])
 	chat.flushChatPersist()
 	check("T12: chat.json 不存图片或 parts", !files.get("chat.json").includes("base64") && !files.get("chat.json").includes('"parts"'))
@@ -694,6 +696,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 		window.NoriChat.chatStream = (_u, _k, _m, raw) => payloads.push(JSON.parse(raw))
 		const historyTs = new RealDate(2026, 9, 6, 23, 30).getTime()
 		const msgs = [mkMsg("system", "人格", 0), mkMsg("system", "记忆", 0), mkMsg("assistant", "晚安，去睡吧", historyTs), mkMsg("user", "有点困", nowTs)]
+		for (const m of msgs) if (m.role !== "system") m.utcOffsetMinutes = -new RealDate(m.ts).getTimezoneOffset()
 		const original = JSON.stringify(msgs)
 		chat.sendChatStream("u", "k", "m", msgs, callbacks, false, undefined, {timeAware: true})
 		await tick()
@@ -728,7 +731,7 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 		window.__noriChatDone('{"ok":true,"content":"完成"}')
 		await tick()
 		check("T14: 图片请求对象没有被添加时间标记", JSON.stringify(image) === imageOriginal)
-		files.clear()
+		files.clear(); chat.__resetChatCutoffForTest()
 		chat.persistChat([image]); chat.flushChatPersist()
 		check("T14: 时间标记和图片都不写入聊天记录", !files.get("chat.json").includes("消息发送时间") && !files.get("chat.json").includes("base64"))
 
@@ -752,6 +755,85 @@ const mkMsg = (role, content, ts) => ({role, content, ts})
 		window.NoriChat.chatStream = oldStream
 		window.NoriChat.chat = oldChat
 	}
+}
+
+/* ============ T15 Durable submissions, stable identities and CAS conflicts ============ */
+{
+	files.clear(); chat.__resetChatCutoffForTest()
+	const a = chat.createChatMessage("user", "同一毫秒第一句", 9000)
+	const b = chat.createChatMessage("user", "同一毫秒第二句", 9000)
+	check("T15: 同毫秒两次提交具有不同稳定 ID", a.id && b.id && a.id !== b.id)
+	check("T15: 接受提交前已确认落盘", chat.acceptChatMessage(a) && JSON.parse(files.get("chat.json")).msgs[0].id === a.id)
+	check("T15: 同毫秒的独立用户消息均保留", chat.acceptChatMessage(b) && chat.loadChat().length === 2)
+	check("T15: 重载后身份和原时区不变", chat.loadChat()[0].id === a.id && chat.loadChat()[0].utcOffsetMinutes === a.utcOffsetMinutes)
+	const sameReply = chat.createChatMessage("assistant", "部分", 9100)
+	chat.persistChat([sameReply]); chat.flushChatPersist()
+	chat.persistChat([{...sameReply, content: "完整回复"}]); chat.flushChatPersist()
+	check("T15: 流式版本按 ID 合并为完整一条", chat.loadChat().filter(m => m.id === sameReply.id).length === 1 && chat.loadChat().find(m => m.id === sameReply.id).content === "完整回复")
+
+	const remote = chat.createChatMessage("user", "另一窗口同时提交", 9200)
+	let conflicts = 0
+	window.NoriChat.writeFileIfUnchanged = (name, expected, content) => {
+		if (!conflicts++) {
+			const file = JSON.parse(files.get(name)); file.msgs.push(remote)
+			files.set(name, JSON.stringify(file))
+			return "conflict"
+		}
+		if ((files.get(name) ?? "") !== expected) return "conflict"
+		files.set(name, content); return "ok"
+	}
+	const local = chat.createChatMessage("user", "本窗口提交", 9200)
+	check("T15: CAS 冲突重读后同时保留两窗口提交", chat.acceptChatMessage(local) && chat.loadChat().some(m => m.id === remote.id) && chat.loadChat().some(m => m.id === local.id) && conflicts === 2)
+	delete window.NoriChat.writeFileIfUnchanged
+
+	writeFileRawReturn = "err:storage"
+	const rejected = chat.createChatMessage("user", "未接受的草稿", 9300)
+	const before = files.get("chat.json")
+	check("T15: 保存失败不接受提交且保留原文件", !chat.acceptChatMessage(rejected) && files.get("chat.json") === before && !!chat.getChatPersistError())
+	writeFileRawReturn = "ok"
+	chat.persistChat(chat.loadChat()); chat.flushChatPersist()
+	check("T15: 失败提交不会在后台偷偷重试", !chat.loadChat().some(m => m.id === rejected.id))
+	files.set("chat.json", "{broken")
+	check("T15: 解析失败不会以空历史覆盖旧文件", !chat.acceptChatMessage(rejected) && files.get("chat.json") === "{broken")
+	window.NoriChat.readFileState = () => JSON.stringify({status: "error", message: "permission"})
+	files.set("chat.json", before)
+	check("T15: 读取错误不会覆盖无法确认的历史", !chat.acceptChatMessage(rejected) && files.get("chat.json") === before)
+	delete window.NoriChat.readFileState
+	files.clear(); chat.__resetChatCutoffForTest()
+	files.set("chat.json", JSON.stringify([mkMsg("user", "旧记录", 100)]))
+	const old = chat.loadChat()[0]
+	check("T15: 旧记录迁移 ID 可重复且不编造原时区", old.id === chat.loadChat()[0].id && old.utcOffsetMinutes === undefined)
+	chat.setChatTrimCutoff(200)
+	chat.persistChat([old, chat.createChatMessage("user", "新记录", 300)]); chat.flushChatPersist()
+	check("T15: 过期窗口本地快照也不能复活已裁消息", chat.loadChat().length === 1 && chat.loadChat()[0].content === "新记录")
+	files.clear(); chat.__resetChatCutoffForTest()
+	const removed = chat.createChatMessage("user", "已裁剪的同毫秒消息", 400)
+	const kept = chat.createChatMessage("user", "保留的同毫秒消息", 400)
+	chat.acceptChatMessage(removed); chat.acceptChatMessage(kept)
+	chat.setChatTrimCutoff(400, [removed])
+	chat.persistChat([kept]); chat.flushChatPersist()
+	chat.persistChat([removed, kept]); chat.flushChatPersist()
+	check("T15: 按 ID 裁剪，同毫秒保留项不受影响且旧快照不复活", chat.loadChat().length === 1 && chat.loadChat()[0].id === kept.id)
+	const backwards = chat.createChatMessage("user", "设备时钟回拨后的新提交", 300)
+	check("T15: 时钟回拨后仍能可靠保存新提交", chat.acceptChatMessage(backwards) && chat.loadChat().some(m => m.id === backwards.id))
+	files.clear(); chat.__resetChatCutoffForTest()
+	files.set("chat.json", JSON.stringify([{role: "user", content: "缺少时间甲"}, {role: "user", content: "缺少时间乙"}]))
+	check("T15: 缺少时间的独立旧消息保持可读且不合并", chat.loadChat().length === 2 && chat.loadChat()[0].id !== chat.loadChat()[1].id)
+	files.clear(); chat.__resetChatCutoffForTest()
+	const oldStream = window.NoriChat.chatStream
+	let timedPayload
+	window.NoriChat.chatStream = (_u, _k, _m, raw) => {
+		timedPayload = JSON.parse(raw)
+		queueMicrotask(() => window.__noriChatDone(JSON.stringify({ok: true, content: "ok"})))
+	}
+	const timed = {...chat.createChatMessage("user", "昨天的事", Date.UTC(2026, 10, 11, 18, 45)), utcOffsetMinutes: 345}
+	await chat.sendChatStream("u", "k", "m", [timed], {onDelta() {}, onDone() {}, onError() {}}, false, undefined, {timeAware: true})
+	check("T15: 原始非整小时时区在后续发送中保持当地日期", timedPayload.find(m => m.role === "user").content.includes("2026-11-12 00:30（UTC+05:45）"))
+	const warning = chat.createChatMessage("user", "⚠ 明天去医院", 9400)
+	check("T15: 用户主动输入警告符号也必须实际保存", chat.acceptChatMessage(warning) && chat.loadChat().some(m => m.id === warning.id))
+	await chat.sendChatStream("u", "k", "m", [mkMsg("user", "旧记录", timed.ts)], {onDelta() {}, onDone() {}, onError() {}}, false, undefined, {timeAware: true})
+	check("T15: 旧记录原时区缺失时使用 UTC 并明示未知", timedPayload.find(m => m.role === "user").content.includes("2026-11-11 18:45（UTC+00:00，原时区未记录）"))
+	window.NoriChat.chatStream = oldStream
 }
 
 /* ============ 汇总 ============ */

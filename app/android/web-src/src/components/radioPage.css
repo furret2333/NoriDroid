@@ -1,0 +1,31 @@
+.radio-page { position:fixed; inset:0; z-index:120; overflow:auto; box-sizing:border-box; padding: max(12px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) max(24px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left)); background:var(--px-bg); color:var(--px-text); font:inherit; text-align:left; touch-action:pan-y; animation:radio-enter .24s ease-out both; }
+header,.brand,nav,.transport,.station { display:flex; align-items:center; gap:12px; }
+header { justify-content:space-between; border-bottom:1px solid var(--px-line); padding-bottom:10px; }
+.brand img { width:30px; height:30px; } h1 { font:inherit; font-weight:700; font-size:20px; margin:0; }
+main { width:min(100%,560px); margin:0 auto; } nav { min-height:48px; } .library { margin-left:auto; }
+ol { display:flex; gap:8px; list-style:none; padding:0; margin:12px 0 26px; }
+li { flex:1; border-top:2px solid var(--px-line); color:var(--px-grey); font-size:12px; padding-top:9px; }
+li[aria-current=step] { color:var(--px-cyan); border-color:currentColor; }
+h2 { font:inherit; font-size:22px; font-weight:700; margin:0 0 20px; overflow-wrap:anywhere; }
+.view { animation:radio-enter .18s ease-out both; } .routes,.cards { display:grid; gap:10px; margin:12px 0; }
+button,input,select { font:inherit; box-sizing:border-box; max-width:100%; }
+button,select,input:not([type=range]):not([type=checkbox]) { color:var(--px-text); background:var(--px-panel); border:1px solid var(--px-stroke); border-radius:var(--ui-radius-ctl); padding:10px 14px; min-height:44px; }
+button { cursor:pointer; overflow-wrap:anywhere; } button:disabled { opacity:.5; } button:active { transform:translateY(1px); }
+button.primary,button[aria-pressed=true] { background:var(--px-cyan); border-color:var(--px-cyan); color:var(--px-bg); }
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible { outline:2px solid var(--px-hilite); outline-offset:2px; }
+nav button,header button { background:transparent; } .choices,form,.options { display:flex; gap:8px; flex-wrap:wrap; margin:12px 0; }
+form input { min-width:100px; flex:1; } .options label { flex:1; min-width:100px; } select { display:block; width:100%; margin:6px 0; }
+section>button + button,details button,article button { margin:3px; } details { border-top:1px solid var(--px-line); margin-top:20px; } summary { padding:14px 0; cursor:pointer; }
+.station { justify-content:space-between; color:var(--px-grey); margin-bottom:12px; } .station .lit,output { color:var(--px-cyan); }
+.resume { width:100%; margin-bottom:14px; } .dial { position:relative; padding-top:14px; background:repeating-linear-gradient(90deg,var(--px-line) 0 1px,transparent 1px 3%) top / 100% 10px no-repeat; }
+.dial i { position:absolute; top:0; height:12px; border-left:2px solid var(--px-hilite); } .dial input { width:100%; accent-color:var(--px-cyan); }
+.transport output { margin-left:auto; } article { padding:12px 0; border-bottom:1px solid var(--px-line); } article p { white-space:pre-wrap; line-height:1.65; overflow-wrap:anywhere; }
+[role=status] { color:var(--px-hilite); } @keyframes radio-enter { from { opacity:0; transform:translateY(9px); } to { opacity:1; transform:translateY(0); } }
+@media (orientation:landscape) and (min-width:600px) { .routes { grid-template-columns:1fr 1fr; } }
+ .broadcast { padding:0; background:transparent; overscroll-behavior:contain; }
+.broadcast header { position:sticky; top:0; z-index:2; padding:max(8px,env(safe-area-inset-top)) 16px 8px; background:var(--px-bg); }
+.broadcast main { box-sizing:border-box; width:100%; min-height:100%; background:var(--px-bg); padding:0 max(16px,calc((100% - 560px)/2)) max(24px,env(safe-area-inset-bottom)); border-top:2px solid var(--px-cyan); }
+.booth { height:clamp(140px,29dvh,270px); box-sizing:border-box; position:relative; display:flex; flex-direction:column; align-items:flex-start; justify-content:end; padding:14px max(16px,calc((100% - 560px)/2)); color:white; text-shadow:0 1px 4px black; background:linear-gradient(0deg,#09192399,transparent 48%); }
+.booth span,.booth i { font:600 11px monospace; }.booth strong { font-size:22px; }.booth i { position:absolute; right:16px; top:14px; background:#163d37; color:#a9f1c8; padding:4px 8px; }
+@media(orientation:landscape){.booth{height:clamp(112px,30dvh,250px)}}
+@media (prefers-reduced-motion:reduce) { .radio-page,.view { animation:none; } }

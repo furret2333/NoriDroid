@@ -29,6 +29,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var assetLoader: WebViewAssetLoader
     private val modelBridge by lazy { ModelBridge(applicationContext) }
     private val chatBridge by lazy { ChatBridge(this) }
+    private val sharedText by lazy { SharedTextInbox(this) }
     /** 是否处于前台 (onPause 延迟判断悬浮窗是否要启动) */
     private var isResumed = false
     /** "离开前台"的世代号: onPause 排的延迟任务只在自己这一代仍然有效时才动手 */
@@ -63,6 +64,8 @@ class MainActivity : AppCompatActivity() {
 
         webView.addJavascriptInterface(modelBridge, "NoriBridge")
         webView.addJavascriptInterface(chatBridge, "NoriChat")
+        webView.addJavascriptInterface(sharedText, "NoriShare")
+        if (savedInstanceState == null) sharedText.receive(intent)
         chatBridge.attach(webView)
         modelBridge.attach(webView)
 
@@ -203,6 +206,9 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (sharedText.receive(intent)) {
+            webView.evaluateJavascript("window.dispatchEvent(new Event('nori-shared-text'))", null)
+        }
         if (intent.getBooleanExtra("nori_pomo", false)) webView.evaluateJavascript("window.dispatchEvent(new Event('nori-open-pomo'))", null)
     }
 

@@ -76,6 +76,8 @@ try {
 	assert.equal(legacy.cfg.lipSyncEnabled, false)
 	assert.equal(legacy.cfg.memoryRealtimeExtract, false)
 	assert.equal(legacy.cfg.memoryAutoTuneExamples, false)
+	assert.equal(legacy.cfg.memoryProfileInChat, false)
+	legacy.cfg.memoryProfileInChat = true
 	assert.equal(legacy.cfg.uiFont, "system")
 	assert.deepEqual(legacy.cfg.cosyCloneVoices, [{id: "cosyvoice-v3.5-flash-old", model: "cosyvoice-v3.5-flash"}])
 	legacy.cfg.deepseekThinking = false
@@ -84,6 +86,12 @@ try {
 	const migrated = make()
 	migrated.hydrateSettings(loadSettings())
 	assert.equal(migrated.cfg.deepseekThinking, false)
+	assert.equal(migrated.cfg.memoryProfileInChat, true)
+	migrated.cfg.memoryProfileInChat = false
+	assert.equal(migrated.persistSettings(), "ok")
+	assert.equal(loadSettings().memoryProfileInChat, false)
+	disk = JSON.stringify({...JSON.parse(disk), memoryProfileInChat: "true"})
+	assert.equal(loadSettings().memoryProfileInChat, false)
 	console.log("PASS legacy background and voice migration, one-time thinking default and subsequent explicit choice")
 
 	const invalid = {...loadSettings(), renderScale: Infinity, floatRenderScale: NaN, l2dFps: 17, uiFont: "invalid", quietMode: "invalid", ttsVolume: -1, bgmVolume: 3, sfxVolume: "bad"}

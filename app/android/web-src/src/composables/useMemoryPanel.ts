@@ -1,15 +1,17 @@
 import {computed, onBeforeUnmount, onMounted, reactive, ref, type Ref, type UnwrapNestedRefs} from "vue"
-import {sendChat, writeFile, type ChatMsg} from "../services/chat"
+import {loadChat, sendChat, writeFile, type ChatMsg} from "../services/chat"
 import {listDiary} from "../services/nori-diary"
+import {needsSummaryRewrite, summaryRepairRange} from "../services/memory/summary"
+import {readMemoryDispatchToken} from "../services/memory/storage"
 import {
 	listAll, listInvalidMemories, listFadedMemories, listDeletedMemories,
 	listBlocks, listUnblockedMemories, organizeProgress, listGoals,
 	hasMemoryBackup, restoreMemoryBackup, backupMemoryNow,
 	restoreFadedMemory, fadeMemoryManually, restoreDeletedMemory, deleteMemoryForever,
-	restoreMemory, deleteMemory, pinMemory, addGoal, removeGoal,
+	restoreMemory, deleteMemory, reviseMemory, pinMemory, addGoal, memoryProfileEntries,
 	getMemoryExamples, rebuildMemoryExamples, clearMemoryExamples, shouldRebuildMemoryExamples,
 	diagCount, injectCount, memoryHealth, buildInjectJsonl, buildDiagJsonl,
-	setDiagEnabled, clearDiag, clearInjects, summarizeIfNeeded,
+	setDiagEnabled, clearDiag, clearInjects, summarizeIfNeeded, repairHistorySummary,
 	clearMemory, pruneStalePreview, pruneStaleMemories, flushMemoryPersist, reloadMemory,
 	type MemoryItem, type MemorySummary, type MemoryBlockView, type MemoryType,
 	type MemoryBlock, type MemoryHealth,
@@ -22,6 +24,7 @@ export interface MemoryPanelConfig {
 	memoryLlmExtract: boolean
 	memoryAutoTuneExamples: boolean
 	memoryDiagnostics: boolean
+	memoryProfileInChat: boolean
 }
 export interface MemoryPanelOptions {
 	cfg: MemoryPanelConfig
@@ -33,6 +36,15 @@ export interface MemoryPanelOptions {
 export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	const {cfg, messages, persistSettings, notify: triggerBubble} = options
 	const memView = reactive<{memories: MemoryItem[]; summaries: MemorySummary[]}>(listAll())
+	const profileEntries = computed(() => memoryProfileEntries(messages.value, memView.memories))
+	const setProfileInChat = (enabled: boolean): void => {
+		const previous = cfg.memoryProfileInChat
+		cfg.memoryProfileInChat = enabled
+		if (persistSettings() !== "ok") {
+			cfg.memoryProfileInChat = previous
+			triggerBubble("未能保存画像开关，请检查存储后重试")
+		}
+	}
 
 	/**
 	 * 记忆块视图数据 (P4): 块 + 解析出的条目。**浏览态**按块排时间线, 块内再按类型分小节。
@@ -43,6 +55,13 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	const memUnblocked = ref<MemoryItem[]>([])
 	/** 「待整理 N 条」: {pending, threshold}; pending 攒到 threshold 会自动整理 */
 	const memPending = ref(organizeProgress([]))
+
+	const reportSaved = async (success: string): Promise<void> => {
+		refreshMemView()
+		const saved = await flushMemoryPersist()
+		refreshMemView()
+		triggerBubble(saved ? success : `改动尚未保存：${health.value.lastPersistError || "请检查存储权限后重试"}`, saved ? undefined : 4000)
+	}
 
 	const TYPE_LABELS: Record<string, string> = {
 		fact: "事实",
@@ -56,7 +75,7 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	const typeLabel = (t: string): string => TYPE_LABELS[t] ?? t
 
 	const summaryLabel = (s: MemorySummary): string =>
-		`${new Date(s.createdAt).toLocaleString()} · 覆盖 ${s.msgCount} 条消息`
+		`${new Date(s.createdAt).toLocaleString()} · ${s.partial ? "部分摘要 · " : ""}覆盖 ${s.msgCount} 条消息`
 
 	const refreshMemView = () => {
 		const data = listAll()
@@ -149,15 +168,13 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	/** 把一条被收起的记忆放回生效 */
 	const doRestoreFaded = (m: MemoryItem) => {
 		if (!restoreFadedMemory(m.id)) { triggerBubble("这条已经放回去了"); return }
-		refreshMemView()
-		triggerBubble("已经放回生效啦")
+		void reportSaved("已经放回生效啦")
 	}
 
 	/** 从回收站还原一条被删的记忆 */
 	const doRestoreDeleted = (m: MemoryItem) => {
 		if (!restoreDeletedMemory(m.id)) { triggerBubble("这条已经不在回收站里了"); return }
-		refreshMemView()
-		triggerBubble(m.invalidAt ? "已还原到已作废，需另行还原才会生效" : m.fadedAt ? "已还原到已收起，点留下才会生效" : "已还原到生效列表")
+		void reportSaved(m.invalidAt ? "已还原到已作废，需另行还原才会生效" : m.fadedAt ? "已还原到已收起，点留下才会生效" : "已还原到生效列表")
 	}
 
 	/** 记忆优化 (整理优化) 的界面状态: 当前示例集 + 是否展开查看 */
@@ -183,14 +200,12 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 			if (!ok) { triggerBubble("那我等你整理好啦"); return }
 		}
 		const built = rebuildMemoryExamples()
-		refreshMemView()
-		triggerBubble(built ? "示例已更新，我照你的口味来记" : "记忆还太少，先不生成示例")
+		void reportSaved(built ? "示例已更新，我照你的口味来记" : "记忆还太少，先不生成示例")
 	}
 
 	const doClearExamples = () => {
 		clearMemoryExamples()
-		refreshMemView()
-		triggerBubble("示例已清除，回到默认规则")
+		void reportSaved("示例已清除，回到默认规则")
 	}
 
 	/** 自动优化: 每次整理成功后检查一次 (新增 ≥20 条才重建, 零额外调用) */
@@ -239,15 +254,13 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	/** 永久删除 (从回收站抹掉): 这是**唯一不可逆**的操作, 所以要二次确认 */const doDeleteForever = (m: MemoryItem) => {
 		if (!window.confirm(`永久删除这条记忆？删了就找不回来了。\n「${m.content}」`)) return
 		deleteMemoryForever(m.id)
-		refreshMemView()
-		triggerBubble("已永久删除")
+		void reportSaved("已永久删除")
 	}
 
 	/** 还原一条被作废的记忆 (B1) */
 	const doRestoreInvalid = (m: MemoryItem) => {
 		if (!restoreMemory(m.id)) { triggerBubble("这条已经还原过了"); return }
-		refreshMemView()
-		triggerBubble("已还原，我又记起来啦")
+		void reportSaved("已还原，我又记起来啦")
 	}
 
 	/** 长期记忆展示列表: 排除目标条目 (目标有专门的"陪着你的事"小节, 避免两处重复) */
@@ -349,37 +362,79 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	 */
 	const memOrgMsg = ref("")
 	const memOrgMsgOk = ref(false)
+	const repairingSummaryId = ref("")
+	const summaryRepairMessage = ref<{id: string; text: string}>()
+	const repairableSummaryIds = computed(() => new Set(memView.summaries
+		.filter(summary => summaryRepairRange(summary, messages.value)).map(summary => summary.id)))
+	const callSummaryModel = async (prompt: string, sourceAvailable?: () => boolean): Promise<string> => {
+		const ts = Date.now()
+		const request: ChatMsg[] = [
+			{role: "system", content: prompt, ts},
+			{role: "user", content: "请按要求整理以上对话，并标注对应的消息编号。", ts},
+		]
+		let memoryToken: string | undefined
+		const r = await sendChat(cfg.baseUrl, cfg.apiKey, cfg.model, request, false, sourceAvailable ? {
+			prepareMessages: () => {
+				memoryToken = readMemoryDispatchToken()
+				if (!sourceAvailable()) throw new Error("原对话或总结已变动")
+				return request
+			},
+			memoryDispatchToken: () => memoryToken,
+		} : undefined)
+		if (!r.ok) throw new Error(r.message || "模型调用失败")
+		return r.content ?? ""
+	}
+	const doRepairSummary = async (id: string): Promise<void> => {
+		if (memOrganizing.value || repairingSummaryId.value || !repairableSummaryIds.value.has(id)) return
+		repairingSummaryId.value = id
+		summaryRepairMessage.value = undefined
+		try {
+			const result = await repairHistorySummary(id, () => loadChat(false), callSummaryModel)
+			if (result === "saved") triggerBubble("历史总结已重新整理")
+			else summaryRepairMessage.value = {id, text: {
+				source: "原对话或总结已变动，本次未能重新整理",
+				summary: "模型没有生成有效摘要，已保留原总结",
+				storage: "新总结尚未保存，请检查存储权限",
+			}[result]}
+		} catch (e) {
+			console.error("[mem] 重新整理失败:", e)
+			summaryRepairMessage.value = {id, text: "重新整理失败，可稍后重试"}
+		} finally {
+			refreshMemView()
+			repairingSummaryId.value = ""
+		}
+	}
 	/** 有没有东西可整理 (B: 没有就把按钮置灰, 别让它"可点但无事发生") */
 	const canOrganize = computed(() => memPending.value.pending > 0)
-	const doOrganizeNow = async () => {
-		if (memOrganizing.value || !canOrganize.value) return
+	const doOrganizeNow = async (retryKey?: string) => {
+		if (memOrganizing.value || repairingSummaryId.value || !(retryKey ? retryKey === memPending.value.retryKey : canOrganize.value)) return
 		memOrganizing.value = true
 		memOrgMsg.value = ""
 		try {
-			const summarized = await summarizeIfNeeded(messages.value, async (prompt) => {
-				const r = await sendChat(cfg.baseUrl, cfg.apiKey, cfg.model, [
-					{role: "system", content: prompt} as ChatMsg,
-				])
-				return r.ok ? (r.content ?? "") : ""
-			}, !!cfg.memoryLlmExtract, true)
+			const summarized = await summarizeIfNeeded(messages.value, callSummaryModel, !!cfg.memoryLlmExtract, true, retryKey)
+			const saved = await flushMemoryPersist()
 			maybeAutoTuneExamples()   // 自动优化 (开关打开时): 新增够 20 条就顺手刷新示例
 			refreshMemView()
 			const left = memPending.value.pending
-			if (summarized) {
+			if (!saved) {
+				memOrgMsg.value = "整理结果尚未保存，聊天原文已保留"
+				memOrgMsgOk.value = false
+			} else if (summarized) {
 				memOrgMsg.value = left > 0
-					? `已整理一批，还剩 ${left} 条待整理（再点一次可继续）`
-					: "已经整理完啦，刚才聊的我都记住了"
+					? `已整理一批较早的对话，还剩 ${left} 条待整理`
+					: "较早的对话已整理，最近的对话仍保留原文"
 				memOrgMsgOk.value = true
 			} else {
-				// 走到这里有两种: 模型没回内容 (有可整理的东西但失败了) / 整理期间待整理被清空
-				memOrgMsg.value = left > 0
-					? "这次没能整理出来（模型没回内容），稍后再试"
-					: "没有待整理的内容 —— 最近的话都还在我眼前，不用整理"
+				const status = memoryHealth().lastOrganize
+				memOrgMsg.value = left > 0 || memPending.value.deferred
+					? status && !status.ok && status.note || "未完成整理，原文保留，可重试"
+					: "没有待整理的内容，最近的对话仍保留原文"
 				memOrgMsgOk.value = false
 			}
 		} catch (e) {
 			console.error("[mem] 立即整理失败:", e)
-			memOrgMsg.value = "整理失败，稍后再试"
+			refreshMemView()
+			memOrgMsg.value = memoryHealth().lastOrganize?.note || "整理失败，稍后再试"
 			memOrgMsgOk.value = false
 		} finally {
 			memOrganizing.value = false
@@ -392,9 +447,10 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	}
 
 	const doTogglePin = (m: MemoryItem) => {
+		const unknownRetention = isPinnedId(m.id) && m.retentionBeforePin === undefined
 		pinMemory(m.id, !isPinnedId(m.id))
-		refreshMemView()
-		triggerBubble(isPinnedId(m.id) ? "已固定，这条不会淡忘" : "已取消固定")
+		void reportSaved(isPinnedId(m.id) ? "已固定，这条不会淡忘" :
+			unknownRetention ? "已取消固定，原保留期限未知，保持当前保留方式" : "已取消固定")
 	}
 
 	/**
@@ -403,38 +459,43 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	 */
 	const doFadeMemory = (m: MemoryItem) => {
 		if (!fadeMemoryManually(m.id)) { triggerBubble("这条已经收起来了"); return }
-		refreshMemView()
-		triggerBubble("已收起，随时能在「已收起」里点「留下」放回来")
+		void reportSaved("已收起，随时能在「已收起」里点「留下」放回来")
 	}
 
 	const doDeleteMemory = (m: MemoryItem) => {
 		if (!window.confirm(`删除这条记忆？\n「${m.content}」\n（会先进「已删除」，能还原；想不删只是暂时不重要，可以用「收起」）`)) return
-		deleteMemory(m.id)
-		refreshMemView()
-		triggerBubble("已删除，可在「已删除」里还原")
+		if (!deleteMemory(m.id)) { triggerBubble("记忆已变化，请刷新后重试"); return }
+		void reportSaved("已删除，可在「已删除」里还原")
+	}
+	const doReviseMemory = (memory: MemoryItem, text: string, changed: boolean): boolean => {
+		if (!reviseMemory(memory, text, changed)) {
+			triggerBubble("未能更新：请填写不同的内容，或刷新后再试")
+			return false
+		}
+		void reportSaved(changed ? "已记下变化，旧说法留在「已作废」" : "已纠正，原说法移入「已删除」")
+		return true
+	}
+	const memorySource = (memory: MemoryItem): ChatMsg | undefined => {
+		const verified = profileEntries.value.find(entry => entry.memory.id === memory.id)?.source
+		if (verified) return verified
+		const ids = new Set(memory.sourceMessages?.map(source => source.id))
+		return messages.value.find(message => message.id && ids.has(message.id) && message.role === "user" && message.origin !== "touch")
 	}
 
 	/** 撤销上次清空/清理 (用 before-clear 快照整体还原) */
 	const doRestoreMemory = () => {
 		if (!hasMemoryBackup()) { triggerBubble("没有可恢复的备份"); return }
 		if (!window.confirm("用最近一次清理前的记忆覆盖当前内容？")) return
-		restoreMemoryBackup()
-		refreshMemView()
-		triggerBubble("已恢复清理前的记忆")
+		if (!restoreMemoryBackup()) { triggerBubble("备份未能恢复，请检查存储权限"); return }
+		void reportSaved("已恢复清理前的记忆")
 	}
 
 	const doAddGoal = () => {
 		const t = goalDraft.value.trim()
 		if (!t) return
-		addGoal(t)
+		if (!addGoal(t)) { triggerBubble("目标尚未添加"); return }
 		goalDraft.value = ""
-		refreshMemView()
-		triggerBubble("好，我会陪你盯着这件事的")
-	}
-
-	const doRemoveGoal = (id: string) => {
-		removeGoal(id)
-		refreshMemView()
+		void reportSaved("好，我会陪你盯着这件事的")
 	}
 
 	/* ---------------- 导出 (C4): 记忆+总结+日记 → Markdown 文件 ---------------- */
@@ -539,24 +600,26 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	const doClearMemory = () => {
 		if (!window.confirm("确定清空全部长期记忆和历史摘要吗？")) return
 		// 清空前自动备份 → 可"撤销上次清理"一键还原
-		backupMemoryNow()
+		if ((health.value.total || health.value.summaries) && !backupMemoryNow()) { triggerBubble("清空前备份失败，已保留当前记忆"); return }
 		clearMemory()
-		refreshMemView()
-		triggerBubble("已清空记忆")
+		void reportSaved("已清空记忆")
 	}
 
 	const memPruneMsg = ref("")
 	const memPruneMsgOk = ref(false)
 
-	const doPruneMemories = () => {
+	const doPruneMemories = async () => {
 		// 只在该次清理真会删东西时才备份 —— 无效清理若覆盖备份,
 		// 会把"清空前"的撤销点弄丢 (上次清空的备份被空操作顶掉)
-		if (pruneStalePreview() > 0) backupMemoryNow()
+		if (pruneStalePreview() > 0 && !backupMemoryNow()) { triggerBubble("清理前备份失败，已保留当前记忆"); return }
 		const removed = pruneStaleMemories()
 		if (removed > 0) {
 			refreshMemView()
 			memPruneMsg.value = `已收起 ${removed} 条低频记忆，可在「已收起」里点「留下」放回`
-			memPruneMsgOk.value = true
+			const saved = await flushMemoryPersist()
+			refreshMemView()
+			memPruneMsgOk.value = saved
+			if (!saved) memPruneMsg.value = `改动尚未保存：${health.value.lastPersistError}`
 		} else {
 			memPruneMsg.value = "没有需要清理的低频记忆（都很新鲜或有价值）"
 			memPruneMsgOk.value = false
@@ -571,7 +634,8 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 	}
 	return {
 		cfg, TYPE_LABELS,
-		memView, memPending, summaryLabel, refreshMemView, goals,
+		memView, memBlocks, memUnblocked, profileEntries, setProfileInChat, memPending, summaryLabel, refreshMemView, goals,
+		needsSummaryRewrite, repairableSummaryIds, repairingSummaryId, summaryRepairMessage, doRepairSummary,
 		goalDraft, hasBackup, invalidMems, fadedMems, deletedMems,
 		diagN, injectN, health, fmtWhen, injectSummary,
 		doExportInject, fadeReasonLabel, doRestoreFaded, doRestoreDeleted, tuneShow,
@@ -580,8 +644,8 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 		doRestoreInvalid, nonGoalMemories, memSearch, memFilter, filteredMems,
 		isInferred, memProvenance, PROV_TIP, memSections, memOrganizing,
 		memOrgMsg, memOrgMsgOk, canOrganize, doOrganizeNow, isPinnedId,
-		doTogglePin, doFadeMemory, doDeleteMemory, doRestoreMemory, doAddGoal,
-		doRemoveGoal, fmtTs, doExportAll, doClearMemory, memPruneMsg,
+		doTogglePin, doFadeMemory, doDeleteMemory, doReviseMemory, memorySource, doRestoreMemory, doAddGoal,
+		fmtTs, doExportAll, doClearMemory, memPruneMsg,
 		memPruneMsgOk, doPruneMemories, refreshMemFromDisk,
 	}
 }

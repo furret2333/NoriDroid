@@ -48,11 +48,182 @@ var formatLocalTime = (date) => {
   return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())} ${p(date.getHours())}:${p(date.getMinutes())}\uFF08${zone}\uFF09`;
 };
 var isValidTimestamp = (ts) => typeof ts === "number" && Number.isFinite(ts) && ts > 0 && Number.isFinite(new Date(ts).getTime());
+var formatMessageTime = (ts, utcOffsetMinutes) => {
+  const known = typeof utcOffsetMinutes === "number" && Number.isInteger(utcOffsetMinutes) && Math.abs(utcOffsetMinutes) <= 840;
+  const offset = known ? utcOffsetMinutes : 0;
+  const date = new Date(ts + offset * 6e4);
+  const p = (n) => String(n).padStart(2, "0");
+  const zone = `UTC${offset >= 0 ? "+" : "-"}${p(Math.floor(Math.abs(offset) / 60))}:${p(Math.abs(offset) % 60)}`;
+  return `${date.getUTCFullYear()}-${p(date.getUTCMonth() + 1)}-${p(date.getUTCDate())} ${p(date.getUTCHours())}:${p(date.getUTCMinutes())}\uFF08${zone}${known ? "" : "\uFF0C\u539F\u65F6\u533A\u672A\u8BB0\u5F55"}\uFF09`;
+};
 
 // src/services/ui-font.ts
 var normalizeUiFont = (v) => v === "wenkai" || v === "kuaile" ? v : "system";
 
+// src/services/chat/history.ts
+var messageSequence = 0;
+var instanceId = Math.random().toString(36).slice(2);
+var createChatMessage = (role, content, ts = Date.now()) => ({
+  role,
+  content,
+  ts,
+  origin: "input",
+  id: globalThis.crypto?.randomUUID?.() ?? `${instanceId}:${Date.now().toString(36)}:${++messageSequence}`,
+  utcOffsetMinutes: -new Date(ts).getTimezoneOffset()
+});
+var legacyId = (m) => {
+  if (typeof m.ts === "number" && Number.isFinite(m.ts) && m.ts > 0) return `legacy:${m.ts}:${m.role}`;
+  let hash = 2166136261;
+  for (const character of m.content) hash = Math.imul(hash ^ character.charCodeAt(0), 16777619);
+  return `legacy:unknown:${m.role}:${(hash >>> 0).toString(36)}`;
+};
+var identityOf = (m) => typeof m.id === "string" && m.id ? m.id : legacyId(m);
+var isPlaceholder = (m) => m.role === "system" && (m.placeholder === true || m.content.startsWith("\uFF08\u66F4\u65E9\u7684\u5BF9\u8BDD\u5DF2\u538B\u7F29"));
+var filterMessages = (arr) => {
+  let placeholderKept = false;
+  return arr.filter((value) => {
+    if (!value || typeof value !== "object") return false;
+    const m = value;
+    if (typeof m.content !== "string" || m.error || m.role === "assistant" && m.content.startsWith("\u26A0 ")) return false;
+    if (m.role === "system") {
+      if (!isPlaceholder(m) || placeholderKept) return false;
+      placeholderKept = true;
+      return true;
+    }
+    return m.role === "user" || m.role === "assistant";
+  }).map((m) => ({ ...m, id: identityOf(m) }));
+};
+var parseFile = (raw) => {
+  if (!raw) return { cutoff: 0, msgs: [] };
+  const data = JSON.parse(raw);
+  if (Array.isArray(data)) return { cutoff: 0, msgs: filterMessages(data) };
+  if (!data || data.v !== void 0 && data.v !== 1 || !Array.isArray(data.msgs)) {
+    throw new Error("\u804A\u5929\u8BB0\u5F55\u683C\u5F0F\u65E0\u6CD5\u8BC6\u522B\uFF0C\u5DF2\u4FDD\u7559\u539F\u6587\u4EF6");
+  }
+  return {
+    v: 1,
+    cutoff: Number.isFinite(data.cutoff) ? data.cutoff : 0,
+    msgs: filterMessages(data.msgs),
+    trimmedIds: Array.isArray(data.trimmedIds) ? data.trimmedIds.filter((id) => typeof id === "string") : []
+  };
+};
+var snapshot = (messages) => messages.map((m) => {
+  const copy = { ...m, id: identityOf(m) };
+  delete copy.parts;
+  return copy;
+});
+var wasTrimmed = (m, cutoff, trimmedIds) => !isPlaceholder(m) && (trimmedIds.has(identityOf(m)) || identityOf(m).startsWith("legacy:") && m.ts > 0 && m.ts < cutoff);
+var merge = (disk, local, cutoff, trimmedIds) => {
+  const byId = /* @__PURE__ */ new Map();
+  let placeholderKept = false;
+  for (const m of [...local.filter(isPlaceholder), ...disk, ...local.filter((m2) => !isPlaceholder(m2))]) {
+    if (wasTrimmed(m, cutoff, trimmedIds)) continue;
+    if (isPlaceholder(m)) {
+      if (placeholderKept) continue;
+      placeholderKept = true;
+    }
+    const id = identityOf(m);
+    const previous = byId.get(id);
+    if (!previous || m.content.length > previous.content.length || m.content === previous.content && m.replyStatus && !previous.replyStatus) byId.set(id, m);
+  }
+  return [...byId.values()].sort((a, b) => isPlaceholder(a) ? -1 : isPlaceholder(b) ? 1 : a.ts - b.ts);
+};
+var createChatHistory = (storage) => {
+  let cutoff = 0;
+  const trimmedIds = /* @__PURE__ */ new Set();
+  let timer = null;
+  let pending = null;
+  let persistError = "";
+  let lastLoaded = [];
+  const loadChat2 = (allowCached = true) => {
+    try {
+      const state = storage.read();
+      if (state.status === "error") throw new Error(state.message);
+      const file = parseFile(state.content);
+      cutoff = Math.max(cutoff, file.cutoff);
+      for (const id of file.trimmedIds ?? []) trimmedIds.add(id);
+      lastLoaded = file.msgs.filter((m) => !wasTrimmed(m, cutoff, trimmedIds));
+      return snapshot(lastLoaded);
+    } catch (e) {
+      persistError = e instanceof Error ? e.message : "\u804A\u5929\u8BB0\u5F55\u8BFB\u53D6\u5931\u8D25";
+      if (!allowCached) throw e;
+      return snapshot(lastLoaded);
+    }
+  };
+  const commit = (messages, discarded = []) => {
+    try {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const state = storage.read();
+        if (state.status === "error") throw new Error(state.message);
+        const disk = parseFile(state.content);
+        cutoff = Math.max(cutoff, disk.cutoff);
+        for (const id of disk.trimmedIds ?? []) trimmedIds.add(id);
+        const excluded = /* @__PURE__ */ new Set([...trimmedIds, ...discarded]);
+        const msgs = merge(disk.msgs, filterMessages(messages), cutoff, excluded);
+        const result = storage.compareAndWrite(state.content, JSON.stringify({ v: 1, cutoff, msgs, trimmedIds: [...excluded] }));
+        if (result.status === "conflict") continue;
+        if (result.status !== "ok") throw new Error(result.reason || "\u804A\u5929\u8BB0\u5F55\u5199\u5165\u5931\u8D25");
+        for (const id of discarded) trimmedIds.add(id);
+        lastLoaded = msgs;
+        persistError = "";
+        return true;
+      }
+      throw new Error("\u804A\u5929\u8BB0\u5F55\u6B63\u5728\u66F4\u65B0\uFF0C\u8BF7\u91CD\u8BD5");
+    } catch (e) {
+      persistError = e instanceof Error ? e.message : "\u804A\u5929\u8BB0\u5F55\u5199\u5165\u5931\u8D25";
+      console.error("[chat] journal commit failed");
+      return false;
+    }
+  };
+  const flushChatPersist2 = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!pending) return true;
+    if (commit(pending)) {
+      pending = null;
+      return true;
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      flushChatPersist2();
+    }, 1e3);
+    return false;
+  };
+  const persistChat2 = (messages) => {
+    pending = snapshot(messages);
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      flushChatPersist2();
+    }, 3e3);
+  };
+  const acceptChatMessage2 = (message, visible = []) => commit(snapshot([...pending ?? [], ...visible, message]));
+  return {
+    loadChat: loadChat2,
+    persistChat: persistChat2,
+    flushChatPersist: flushChatPersist2,
+    acceptChatMessage: acceptChatMessage2,
+    discardChatMessages: (ids, visible) => commit(snapshot([...pending ?? [], ...visible]), ids),
+    getChatPersistError: () => persistError,
+    setChatTrimCutoff: (ts, removed = []) => {
+      if (ts > cutoff) cutoff = ts;
+      for (const m of removed) if (!isPlaceholder(m)) trimmedIds.add(identityOf(m));
+    },
+    __resetChatCutoffForTest: () => {
+      cutoff = 0;
+      trimmedIds.clear();
+    }
+  };
+};
+
 // src/services/chat/index.ts
+var normalizeDeepseaQuality = (value) => value === "fine" ? "fine" : "balanced";
+var normalizeBackgroundMode = (mode, legacyDataseaBg) => {
+  if (mode === "off" || mode === "datasea" || mode === "deep-sea") return mode;
+  return legacyDataseaBg === false ? "off" : "datasea";
+};
 var localTimeBlock = (now = /* @__PURE__ */ new Date(), gapMs = 0) => {
   const week = ["\u661F\u671F\u65E5", "\u661F\u671F\u4E00", "\u661F\u671F\u4E8C", "\u661F\u671F\u4E09", "\u661F\u671F\u56DB", "\u661F\u671F\u4E94", "\u661F\u671F\u516D"][now.getDay()];
   const hour = now.getHours();
@@ -99,6 +270,8 @@ var DEFAULT_SETTINGS = {
   bgmVolume: 0.35,
   sfxVolume: 0.5,
   dataseaBg: true,
+  backgroundMode: "datasea",
+  deepseaQuality: "balanced",
   uiFont: "system",
   timeAware: true,
   ambientEnabled: true,
@@ -115,6 +288,7 @@ var DEFAULT_SETTINGS = {
   memoryRealtimeExtract: false,
   memoryAutoTuneExamples: false,
   memoryDiagnostics: false,
+  memoryProfileInChat: false,
   smartRecall: true,
   emotionLlm: true,
   deepseekThinking: true,
@@ -137,10 +311,14 @@ var loadSettings = () => {
     if (!raw) return { ...DEFAULT_SETTINGS };
     const parsed = JSON.parse(raw);
     const merged = { ...DEFAULT_SETTINGS, ...parsed };
+    merged.backgroundMode = normalizeBackgroundMode(parsed?.backgroundMode, parsed?.dataseaBg);
+    merged.dataseaBg = merged.backgroundMode !== "off";
+    merged.deepseaQuality = normalizeDeepseaQuality(parsed?.deepseaQuality);
     merged.renderScale = normalizeRenderScale(parsed?.renderScale, DEFAULT_SETTINGS.renderScale);
     merged.floatRenderScale = normalizeRenderScale(parsed?.floatRenderScale, DEFAULT_SETTINGS.floatRenderScale);
     merged.cosyCloneVoices = normalizeCloneVoices(parsed?.cosyCloneVoices);
     merged.uiFont = normalizeUiFont(parsed?.uiFont);
+    merged.memoryProfileInChat = parsed?.memoryProfileInChat === true;
     return merged;
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -319,132 +497,80 @@ var saveSettingsRaw = (s) => {
   }
 };
 var saveSettings = (s) => saveSettingsRaw(s) === "ok";
-var PLACEHOLDER_PREFIX = "\uFF08\u66F4\u65E9\u7684\u5BF9\u8BDD\u5DF2\u538B\u7F29";
-var isPlaceholderMsg = (m) => m.role === "system" && (m.placeholder === true || m.content.startsWith(PLACEHOLDER_PREFIX));
-var filterChatMsgs = (arr) => {
-  let placeholderKept = false;
-  return arr.filter((m) => {
-    if (!m || typeof m !== "object") return false;
-    const role = m.role;
-    const content = m.content;
-    if (typeof content !== "string") return false;
-    if (m.error || content.startsWith("\u26A0 ")) return false;
-    if (role === "system") {
-      if (!isPlaceholderMsg(m)) return false;
-      if (placeholderKept) return false;
-      placeholderKept = true;
-      return true;
-    }
-    return role === "user" || role === "assistant";
-  });
-};
-var readChatFile = () => {
-  try {
-    const raw = bridge().readFile("chat.json");
-    if (!raw) return { cutoff: 0, msgs: [] };
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return { cutoff: 0, msgs: filterChatMsgs(parsed) };
-    if (!parsed || !Array.isArray(parsed.msgs)) return { cutoff: 0, msgs: [] };
-    return {
-      cutoff: typeof parsed.cutoff === "number" ? parsed.cutoff : 0,
-      msgs: filterChatMsgs(parsed.msgs)
-    };
-  } catch {
-    return { cutoff: 0, msgs: [] };
-  }
-};
-var chatCutoff = 0;
-var loadChat = () => {
-  const file = readChatFile();
-  if (file.cutoff > chatCutoff) chatCutoff = file.cutoff;
-  return file.msgs;
-};
-var chatPersistTimer = null;
-var chatPersistPending = null;
-var setChatTrimCutoff = (cutoffTs) => {
-  if (cutoffTs > chatCutoff) chatCutoff = cutoffTs;
-};
-var __resetChatCutoffForTest = () => {
-  chatCutoff = 0;
-};
-var persistChat = (messages) => {
-  chatPersistPending = messages.map((m) => {
-    const copy = { ...m };
-    delete copy.parts;
-    return copy;
-  });
-  if (chatPersistTimer) clearTimeout(chatPersistTimer);
-  chatPersistTimer = setTimeout(() => {
-    chatPersistTimer = null;
-    flushChatPersist();
-  }, 3e3);
-};
-var identityOf = (m) => `${m.ts}\0${m.role}`;
-var dedupeByIdentity = (msgs) => {
-  const map = /* @__PURE__ */ new Map();
-  for (const m of msgs) {
-    if (isPlaceholderMsg(m)) {
-      let has = false;
-      for (const [, v] of map) if (isPlaceholderMsg(v)) {
-        has = true;
-        break;
-      }
-      if (has) continue;
-    }
-    const k = identityOf(m);
-    const prev = map.get(k);
-    if (!prev || m.content.length > prev.content.length) map.set(k, m);
-  }
-  return [...map.values()].sort((a, b) => a.ts - b.ts);
-};
-var mergeChatLists = (disk, local) => {
-  const map = /* @__PURE__ */ new Map();
-  const add = (m) => {
-    if (isPlaceholderMsg(m)) {
-      for (const [, v] of map) if (isPlaceholderMsg(v)) return;
-    }
-    const k = `${m.ts}\0${m.role}`;
-    const prev = map.get(k);
-    if (!prev) {
-      map.set(k, m);
-      return;
-    }
-    if (m.content.length > prev.content.length) map.set(k, m);
-  };
-  for (const m of disk) {
-    if (m.ts < chatCutoff) continue;
-    add(m);
-  }
-  for (const m of local) add(m);
-  return [...map.values()].sort((a, b) => a.ts - b.ts);
-};
-var PERSIST_RETRY_MS = 1e3;
+var {
+  loadChat,
+  persistChat,
+  flushChatPersist,
+  acceptChatMessage,
+  discardChatMessages,
+  getChatPersistError,
+  setChatTrimCutoff,
+  __resetChatCutoffForTest
+} = createChatHistory({
+  read: () => readFileState("chat.json"),
+  compareAndWrite: (expected, content) => compareAndWriteFileDetailed("chat.json", expected, content)
+});
 var toApiMessage = (message) => ({
   role: message.role,
   content: message.parts?.length ? message.parts : message.content
 });
-var budgetChatMessages = (messages, budget) => {
+var apiTextChars = (messages) => messages.reduce((n, m) => n + 80 + (typeof m.content === "string" ? m.content.length : m.content.reduce((sum, part) => sum + (part.type === "text" ? part.text.length : 0), 0)), 0);
+var budgetChatMessages = (messages, budget, timeAware = false, prioritySystemMessage, optionalSystemMessage) => {
   const out = [...messages];
-  const chars = () => out.reduce((n, m) => n + m.content.length + 80, 0);
+  const chars = () => apiTextChars(buildApiMessages(out, { timeAware }));
   while (chars() > budget) {
     const lastUser = out.map((m, i) => m.role === "user" ? i : -1).filter((i) => i >= 0).pop() ?? -1;
-    let idx = out.findIndex((m, i) => m.role !== "system" && i < lastUser);
+    let idx = out.findIndex((m) => optionalSystemMessage?.(m));
+    if (idx < 0) idx = out.findIndex((m, i) => m.role !== "system" && i < lastUser);
+    if (idx < 0) idx = out.findIndex((m, i) => m.role === "system" && i > 0 && !prioritySystemMessage?.(m));
     if (idx < 0) idx = out.findIndex((m, i) => m.role === "system" && i > 0);
     if (idx < 0) throw new Error("\u672C\u6B21\u6D88\u606F\u8D85\u8FC7\u4E0A\u4E0B\u6587\u9884\u7B97\uFF0C\u8BF7\u5206\u6BB5\u53D1\u9001");
     out.splice(idx, 1);
   }
   return out;
 };
-var prepareChatMessages = (messages, options) => {
-  const fresh = options?.prepareMessages?.() ?? messages;
-  return options?.inputCharBudget ? budgetChatMessages(fresh, Math.max(1, options.inputCharBudget - (options.timeAware ? 2e3 : 0))) : fresh;
+var prepareChatMessages = async (messages, options) => {
+  const signal = options?.signal;
+  const fresh = await new Promise((resolve, reject) => {
+    let settled = false;
+    let timer;
+    const finish = (value, error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const abort = () => finish(void 0, new Error("\u5DF2\u505C\u6B62"));
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(
+      () => finish(void 0, new Error("\u51C6\u5907\u6D88\u606F\u8D85\u65F6\uFF0C\u8BF7\u91CD\u8BD5")),
+      window.__noriPrepareTimeoutMs ?? 3e4
+    );
+    Promise.resolve().then(() => {
+      if (settled) return messages;
+      return options?.prepareMessages?.() ?? messages;
+    }).then((value) => finish(value), (error) => finish(void 0, error instanceof Error ? error : new Error(String(error))));
+  });
+  return options?.inputCharBudget ? budgetChatMessages(
+    fresh,
+    options.inputCharBudget,
+    options.timeAware,
+    options.prioritySystemMessage,
+    options.optionalSystemMessage
+  ) : fresh;
 };
 var buildApiMessages = (messages, options) => {
   if (!options?.timeAware) return messages.map(toApiMessage);
   const result = messages.map((message) => {
     const api = toApiMessage(message);
     if (message.role === "system") return api;
-    const label = isValidTimestamp(message.ts) ? `\u3010\u6D88\u606F\u53D1\u9001\u65F6\u95F4\u3011${formatLocalTime(new Date(message.ts))}
+    const label = isValidTimestamp(message.ts) ? `\u3010\u6D88\u606F\u53D1\u9001\u65F6\u95F4\u3011${formatMessageTime(message.ts, message.utcOffsetMinutes)}
 ` : "\u3010\u6D88\u606F\u53D1\u9001\u65F6\u95F4\u672A\u8BB0\u5F55\u3011\n";
     if (typeof api.content === "string") return { ...api, content: label + api.content };
     const firstText = api.content.findIndex((part) => part.type === "text");
@@ -459,62 +585,6 @@ var buildApiMessages = (messages, options) => {
   const firstConversation = result.findIndex((m) => m.role !== "system");
   result.splice(firstConversation < 0 ? result.length : firstConversation, 0, { role: "system", content: localTimeBlock(now, gapMs) });
   return result;
-};
-var buildChatFile = () => {
-  const data = (chatPersistPending ?? []).filter((m) => !m.error);
-  const diskFile = readChatFile();
-  if (diskFile.cutoff > chatCutoff) chatCutoff = diskFile.cutoff;
-  const sys = data.filter((m) => m.role === "system");
-  const local = data.filter((m) => m.role !== "system");
-  let out = data;
-  if (local.length) {
-    const disk = filterChatMsgs(diskFile.msgs);
-    out = [...sys, ...disk.length ? mergeChatLists(disk, local) : dedupeByIdentity(local)];
-  }
-  return { v: 1, cutoff: chatCutoff, msgs: dedupePlaceholders(out) };
-};
-var dedupePlaceholders = (msgs) => {
-  let seen = false;
-  let dup = false;
-  for (const m of msgs) {
-    if (!isPlaceholderMsg(m)) continue;
-    if (seen) {
-      dup = true;
-      break;
-    }
-    seen = true;
-  }
-  if (!dup) return msgs;
-  seen = false;
-  return msgs.filter((m) => {
-    if (!isPlaceholderMsg(m)) return true;
-    if (seen) return false;
-    seen = true;
-    return true;
-  });
-};
-var flushChatPersist = () => {
-  if (chatPersistTimer) {
-    clearTimeout(chatPersistTimer);
-    chatPersistTimer = null;
-  }
-  if (!chatPersistPending) return;
-  try {
-    const file = buildChatFile();
-    if (writeFile("chat.json", JSON.stringify(file))) {
-      chatPersistPending = null;
-      return;
-    }
-    console.error("[chat] persist write failed, will retry");
-  } catch (e) {
-    console.error("[chat] persist error", e);
-  }
-  if (!chatPersistTimer) {
-    chatPersistTimer = setTimeout(() => {
-      chatPersistTimer = null;
-      flushChatPersist();
-    }, PERSIST_RETRY_MS);
-  }
 };
 var readMemory = () => {
   try {
@@ -571,6 +641,10 @@ var requestAllFilesAccess = () => {
 };
 var bridgeTimeoutMs = () => window.__noriBridgeTimeoutMs ?? 12e3;
 var fetchModels = (baseUrl, apiKey) => new Promise((resolve) => {
+  if (window.__noriModelsRes) {
+    resolve({ ok: false, message: "\u6B63\u5728\u8BFB\u53D6\u6A21\u578B\u5217\u8868\uFF0C\u8BF7\u7A0D\u540E\u91CD\u8BD5" });
+    return;
+  }
   let settled = false;
   const done = (r) => {
     if (settled) return;
@@ -684,15 +758,19 @@ var CHAT_TOTAL_TIMEOUT_MS = 9e4;
 var sendChat = (baseUrl, apiKey, model, messages, thinking = false, options) => {
   if (!apiKey.trim()) return Promise.resolve({ ok: false, message: "\u8BF7\u5148\u5728\u8BBE\u7F6E\u91CC\u586B\u5199 API Key" });
   if (!model.trim()) return Promise.resolve({ ok: false, message: "\u8BF7\u5148\u5728\u8BBE\u7F6E\u91CC\u9009\u62E9\u6A21\u578B" });
-  return enqueueChat(() => {
+  return enqueueChat(async () => {
     if (options?.signal?.aborted) return Promise.resolve({ ok: false, message: "\u5DF2\u505C\u6B62" });
     let ready;
+    let payload;
+    let memoryToken;
     try {
-      ready = prepareChatMessages(messages, options);
+      ready = await prepareChatMessages(messages, options);
+      payload = JSON.stringify(buildApiMessages(ready, options));
+      memoryToken = options?.memoryDispatchToken?.(ready);
     } catch (e) {
-      return Promise.resolve({ ok: false, message: String(e) });
+      return { ok: false, message: e instanceof Error ? e.message : String(e) };
     }
-    const payload = JSON.stringify(buildApiMessages(ready, options));
+    if (options?.signal?.aborted) return { ok: false, message: "\u5DF2\u505C\u6B62" };
     return new Promise((resolve) => {
       const nori = bridge();
       const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -707,19 +785,20 @@ var sendChat = (baseUrl, apiKey, model, messages, thinking = false, options) => 
           timeout = null;
         }
         options?.signal?.removeEventListener("abort", onAbort);
-        delete window.__noriChatRes;
+        if (window.__noriChatRes === onResult) delete window.__noriChatRes;
         resolve(result);
       };
       const onAbort = () => {
         if (cancellable) {
+          done({ ok: false, message: "\u5DF2\u505C\u6B62" });
           try {
             nori.chatRequestStop?.(requestId);
           } catch {
           }
-          done({ ok: false, message: "\u5DF2\u505C\u6B62" });
         }
       };
-      window.__noriChatRes = (json) => {
+      const onResult = (json) => {
+        if (settled) return;
         try {
           const result = JSON.parse(json);
           if (cancellable && result.requestId !== requestId) return;
@@ -728,20 +807,24 @@ var sendChat = (baseUrl, apiKey, model, messages, thinking = false, options) => 
           done({ ok: false, message: "\u54CD\u5E94\u89E3\u6790\u5931\u8D25" });
         }
       };
+      window.__noriChatRes = onResult;
       options?.signal?.addEventListener("abort", onAbort, { once: true });
       timeout = setTimeout(() => {
+        done({ ok: false, message: "\u8BF7\u6C42\u8D85\u65F6, \u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5" });
         if (cancellable) {
           try {
             nori.chatRequestStop?.(requestId);
           } catch {
           }
         }
-        done({ ok: false, message: "\u8BF7\u6C42\u8D85\u65F6, \u8BF7\u68C0\u67E5\u7F51\u7EDC\u540E\u91CD\u8BD5" });
       }, CHAT_TOTAL_TIMEOUT_MS);
       try {
-        if (cancellable) nori.chatRequest(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking));
+        if (memoryToken !== void 0) {
+          if (!nori.chatRequestWithMemory || !cancellable) throw new Error("\u8BB0\u5FC6\u53D1\u9001\u6821\u9A8C\u4E0D\u53EF\u7528");
+          nori.chatRequestWithMemory(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking), memoryToken);
+        } else if (cancellable) nori.chatRequest(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking));
         else nori.chat(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking));
-        options?.onDispatched?.(ready);
+        if (memoryToken === void 0) safeUiCallback(() => options?.onDispatched?.(ready));
       } catch {
         done({ ok: false, message: "\u8BF7\u6C42\u5931\u8D25" });
       }
@@ -767,6 +850,7 @@ var STREAM_IDLE_TIMEOUT_MS = 3e4;
 var streamIdleTimeoutMs = () => window.__noriStreamTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
 var streamQueue = Promise.resolve();
 var sendChatStream = (baseUrl, apiKey, model, messages, callbacks, thinking = false, signal, options) => {
+  signal = signal ?? options?.signal;
   if (!apiKey.trim()) {
     safeUiCallback(() => callbacks.onError("\u8BF7\u5148\u5728\u8BBE\u7F6E\u91CC\u586B\u5199 API Key"));
     return Promise.resolve({ ok: false, content: "", cancelled: false, message: "\u8BF7\u5148\u5728\u8BBE\u7F6E\u91CC\u586B\u5199 API Key" });
@@ -775,126 +859,155 @@ var sendChatStream = (baseUrl, apiKey, model, messages, callbacks, thinking = fa
     safeUiCallback(() => callbacks.onError("\u8BF7\u5148\u5728\u8BBE\u7F6E\u91CC\u9009\u62E9\u6A21\u578B"));
     return Promise.resolve({ ok: false, content: "", cancelled: false, message: "\u8BF7\u5148\u5728\u8BBE\u7F6E\u91CC\u9009\u62E9\u6A21\u578B" });
   }
-  const task = () => new Promise((resolveTask) => {
-    let idleTimer = null;
-    let settled = false;
-    const finish = (outcome) => {
-      if (settled) return;
-      settled = true;
-      if (idleTimer) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
-      resolveTask(outcome);
-    };
-    const safeCallback = safeUiCallback;
-    const nori = window.NoriChat;
-    if (signal?.aborted) {
-      safeCallback(() => callbacks.onError("\u5DF2\u505C\u6B62"));
-      finish({ ok: false, content: "", cancelled: true, message: "\u5DF2\u505C\u6B62" });
-      return;
-    }
-    if (nori && typeof nori.chatStream === "function") {
-      let payload;
-      let ready;
+  const task = async () => {
+    let ready = messages;
+    let payload = "";
+    let memoryToken;
+    if (window.NoriChat && typeof window.NoriChat.chatStream === "function") {
       try {
-        ready = prepareChatMessages(messages, options);
+        if (signal?.aborted) throw new Error("\u5DF2\u505C\u6B62");
+        ready = await prepareChatMessages(messages, { ...options, signal });
         payload = JSON.stringify(buildApiMessages(ready, options));
+        memoryToken = options?.memoryDispatchToken?.(ready);
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        safeCallback(() => callbacks.onError(msg));
-        finish({ ok: false, content: "", cancelled: false, message: msg });
+        const message = e instanceof Error ? e.message : String(e);
+        safeUiCallback(() => callbacks.onError(message));
+        return { ok: false, content: "", cancelled: !!signal?.aborted, message };
+      }
+    }
+    return new Promise((resolveTask) => {
+      let idleTimer = null;
+      let settled = false;
+      const finish = (outcome) => {
+        if (settled) return;
+        settled = true;
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        resolveTask(outcome);
+      };
+      const safeCallback = safeUiCallback;
+      const nori = window.NoriChat;
+      if (signal?.aborted) {
+        finish({ ok: false, content: "", cancelled: true, message: "\u5DF2\u505C\u6B62" });
+        safeCallback(() => callbacks.onError("\u5DF2\u505C\u6B62"));
         return;
       }
-      const cleanup = () => {
-        delete window.__noriChatDelta;
-        delete window.__noriChatDone;
-        delete window.__noriChatError;
-        signal?.removeEventListener("abort", onAbort);
-      };
-      const onAbort = () => {
-        try {
-          nori.chatStop?.();
-        } catch {
-        }
-        cleanup();
-        safeCallback(() => callbacks.onError("\u5DF2\u505C\u6B62"));
-        finish({ ok: false, content: "", cancelled: true, message: "\u5DF2\u505C\u6B62" });
-      };
-      const armIdleWatchdog = () => {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => {
-          idleTimer = null;
+      if (nori && typeof nori.chatStream === "function") {
+        const cleanup = () => {
+          if (window.__noriChatDelta === onDelta) delete window.__noriChatDelta;
+          if (window.__noriChatDone === onDone) delete window.__noriChatDone;
+          if (window.__noriChatError === onError) delete window.__noriChatError;
+          if (window.__noriChatDispatched === onDispatched) delete window.__noriChatDispatched;
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+          if (settled) return;
+          finish({ ok: false, content: "", cancelled: true, message: "\u5DF2\u505C\u6B62" });
           cleanup();
-          const msg = "\u54CD\u5E94\u8D85\u65F6\uFF08\u957F\u65F6\u95F4\u6CA1\u6709\u6570\u636E\uFF09";
-          safeCallback(() => callbacks.onError(msg));
-          finish({ ok: false, content: "", cancelled: false, message: msg });
-        }, streamIdleTimeoutMs());
-      };
-      window.__noriChatDelta = (delta) => {
+          try {
+            nori.chatStop?.();
+          } catch {
+          }
+          safeCallback(() => callbacks.onError("\u5DF2\u505C\u6B62"));
+        };
+        const armIdleWatchdog = () => {
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            idleTimer = null;
+            cleanup();
+            const msg = "\u54CD\u5E94\u8D85\u65F6\uFF08\u957F\u65F6\u95F4\u6CA1\u6709\u6570\u636E\uFF09";
+            finish({ ok: false, content: "", cancelled: false, message: msg });
+            safeCallback(() => callbacks.onError(msg));
+          }, streamIdleTimeoutMs());
+        };
+        const onDelta = (delta) => {
+          if (settled) return;
+          armIdleWatchdog();
+          safeCallback(() => callbacks.onDelta(delta));
+        };
+        const onDone = (json) => {
+          if (settled) return;
+          cleanup();
+          let content = "";
+          try {
+            const r = JSON.parse(json);
+            if (r.ok === false || typeof r.content !== "string") throw new Error("\u54CD\u5E94\u89E3\u6790\u5931\u8D25");
+            content = r.content;
+          } catch {
+            finish({ ok: false, content: "", cancelled: false, message: "\u54CD\u5E94\u89E3\u6790\u5931\u8D25" });
+            safeCallback(() => callbacks.onError("\u54CD\u5E94\u89E3\u6790\u5931\u8D25"));
+            return;
+          }
+          finish({ ok: true, content, cancelled: false });
+          safeCallback(() => callbacks.onDone(content));
+        };
+        const onError = (json) => {
+          if (settled) return;
+          cleanup();
+          let message = "\u8BF7\u6C42\u5931\u8D25";
+          try {
+            const r = JSON.parse(json);
+            message = r.message ?? "\u8BF7\u6C42\u5931\u8D25";
+          } catch {
+            message = "\u8BF7\u6C42\u5931\u8D25";
+          }
+          finish({ ok: false, content: "", cancelled: message === "\u5DF2\u505C\u6B62", message });
+          safeCallback(() => callbacks.onError(message));
+        };
+        window.__noriChatDelta = onDelta;
+        window.__noriChatDone = onDone;
+        window.__noriChatError = onError;
+        const onDispatched = () => {
+          if (settled || window.__noriChatDispatched !== onDispatched) return;
+          delete window.__noriChatDispatched;
+          safeCallback(() => options?.onDispatched?.(ready));
+        };
+        if (signal) {
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort);
+        }
         armIdleWatchdog();
-        safeCallback(() => callbacks.onDelta(delta));
-      };
-      window.__noriChatDone = (json) => {
-        cleanup();
-        let content = "";
         try {
-          const r = JSON.parse(json);
-          content = r.content ?? "";
-        } catch {
-          content = "";
+          if (memoryToken !== void 0) {
+            if (!nori.chatStreamWithMemory) throw new Error("\u8BB0\u5FC6\u53D1\u9001\u6821\u9A8C\u4E0D\u53EF\u7528");
+            window.__noriChatDispatched = onDispatched;
+            nori.chatStreamWithMemory(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking), memoryToken);
+          } else {
+            nori.chatStream(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking));
+            safeCallback(() => options?.onDispatched?.(ready));
+          }
+        } catch (e) {
+          if (settled) return;
+          cleanup();
+          const msg = `\u53D1\u8D77\u6D41\u5F0F\u8BF7\u6C42\u5931\u8D25: ${String(e)}`;
+          finish({ ok: false, content: "", cancelled: false, message: msg });
+          safeCallback(() => callbacks.onError(msg));
         }
-        safeCallback(() => callbacks.onDone(content));
-        finish({ ok: true, content, cancelled: false });
-      };
-      window.__noriChatError = (json) => {
-        cleanup();
-        let message = "\u8BF7\u6C42\u5931\u8D25";
-        try {
-          const r = JSON.parse(json);
-          message = r.message ?? "\u8BF7\u6C42\u5931\u8D25";
-        } catch {
-          message = "\u8BF7\u6C42\u5931\u8D25";
+        return;
+      }
+      void sendChat(baseUrl, apiKey, model, messages, thinking, { ...options, signal }).then((r) => {
+        if (r.ok) {
+          const content = r.content ?? "";
+          finish({ ok: true, content, cancelled: false });
+          safeCallback(() => callbacks.onDelta(content));
+          safeCallback(() => callbacks.onDone(content));
+        } else {
+          const message = r.message ?? "\u8BF7\u6C42\u5931\u8D25";
+          finish({ ok: false, content: "", cancelled: message === "\u5DF2\u505C\u6B62", message });
+          safeCallback(() => callbacks.onError(message));
         }
+      }).catch((e) => {
+        const message = e instanceof Error ? e.message : String(e);
+        finish({ ok: false, content: "", cancelled: false, message });
         safeCallback(() => callbacks.onError(message));
-        finish({ ok: false, content: "", cancelled: message === "\u5DF2\u505C\u6B62", message });
-      };
-      if (signal) {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort);
-      }
-      armIdleWatchdog();
-      try {
-        nori.chatStream(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking));
-        options?.onDispatched?.(ready);
-      } catch (e) {
-        cleanup();
-        const msg = `\u53D1\u8D77\u6D41\u5F0F\u8BF7\u6C42\u5931\u8D25: ${String(e)}`;
-        safeCallback(() => callbacks.onError(msg));
-        finish({ ok: false, content: "", cancelled: false, message: msg });
-      }
-      return;
-    }
-    void sendChat(baseUrl, apiKey, model, messages, thinking, { ...options, signal }).then((r) => {
-      if (r.ok) {
-        const content = r.content ?? "";
-        safeCallback(() => callbacks.onDelta(content));
-        safeCallback(() => callbacks.onDone(content));
-        finish({ ok: true, content, cancelled: false });
-      } else {
-        const message = r.message ?? "\u8BF7\u6C42\u5931\u8D25";
-        safeCallback(() => callbacks.onError(message));
-        finish({ ok: false, content: "", cancelled: message === "\u5DF2\u505C\u6B62", message });
-      }
-    }).catch((e) => {
-      const message = e instanceof Error ? e.message : String(e);
-      safeCallback(() => callbacks.onError(message));
-      finish({ ok: false, content: "", cancelled: false, message });
+      });
     });
-  });
+  };
   const mine = streamQueue.then(task, task);
   streamQueue = mine;
   return mine;
@@ -912,6 +1025,7 @@ export {
   PERSONA_FILE,
   PERSONA_MAX_BYTES,
   __resetChatCutoffForTest,
+  acceptChatMessage,
   appendMemory,
   budgetChatMessages,
   cancelChatStream,
@@ -921,10 +1035,13 @@ export {
   checkFishBalance,
   compareAndWriteFile,
   compareAndWriteFileDetailed,
+  createChatMessage,
+  discardChatMessages,
   downloadOfficialPersona,
   fetchModels,
   fetchVoices,
   flushChatPersist,
+  getChatPersistError,
   getStorageDir,
   hasAllFilesAccess,
   isStorageReady,
@@ -932,7 +1049,9 @@ export {
   loadCustomPersona,
   loadSettings,
   localTimeBlock,
+  normalizeBackgroundMode,
   normalizeCloneVoices,
+  normalizeDeepseaQuality,
   persistChat,
   personaPrompt,
   pickImageFile,

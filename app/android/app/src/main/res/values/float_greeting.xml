@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="float_greeting_chat">聊天</string>
+    <string-array name="float_greeting_lines">
+        <item>嗯，我在这儿。</item>
+        <item>嘿嘿，碰到你啦。</item>
+        <item>陪你待一会儿。</item>
+        <item>这边给你留了个位置。</item>
+    </string-array>
+</resources>

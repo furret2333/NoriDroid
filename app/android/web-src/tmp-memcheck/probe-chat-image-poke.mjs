@@ -148,7 +148,12 @@ try {
 	}
 	const pinch = async (uiFinger = false) => {
 		const a = {x: 100, y: 350, id: 1}, b = {x: 200, y: 350, id: 2}
-		if (uiFinger) { b.x = 40; b.y = 28 }
+		if (uiFinger) Object.assign(b, await evalJs(`(() => {
+			const button = document.querySelector('.history-toggle'), rect = button.getBoundingClientRect()
+			const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2
+			if (!button.contains(document.elementFromPoint(x, y))) throw new Error('UI finger misses history button')
+			return {x, y}
+		})()`))
 		await touch("touchStart", [a, b])
 		await touch("touchMove", [{...a, x: 80, y: 380}, {...b, x: b.x + 50, y: b.y + 30}])
 		await touch("touchEnd", [])
@@ -159,7 +164,8 @@ try {
 	check("左上角提示独立第二行且字号弱于模型名", await evalJs('(() => { const tag = document.querySelector(".tag"), hint = tag.querySelector(".tag-hint"); return hint.textContent === "长按锁定画布" && hint.getBoundingClientRect().top > tag.firstElementChild.getBoundingClientRect().top && parseFloat(getComputedStyle(hint).fontSize) < parseFloat(getComputedStyle(tag).fontSize) })()'))
 	await pressTag(50)
 	check("左上角短按仍打开模型菜单", await evalJs('!!document.querySelector(".sheet") && !document.querySelector(".tag.locked")'))
-	await pressTag(50)
+	await evalJs('document.querySelector(".sheet-head .x").click()')
+	await until(() => evalJs('!document.querySelector(".sheet")'), "关闭模型菜单")
 	const before = await view()
 	await pinch(true)
 	check("画布和 UI 混合触点不触发捏合", sameView(before, await view()))
@@ -261,6 +267,7 @@ try {
 	await until(() => evalJs('!!document.querySelector(".stage-root.portrait") && !!document.querySelector(".composer-more")'), "返回竖屏")
 	check("返回竖屏保留历史展开、草稿、图片和画布", await evalJs('!!document.querySelector(".chat-history").offsetHeight && document.querySelector(".chat-input input").value === "旋转保留草稿" && !!document.querySelector(".image-preview") && document.querySelector(".l2d-host canvas") === window.__layoutCanvas'))
 	await evalJs('document.querySelector(".image-remove").click(); document.querySelector(".history-toggle").click()')
+	await until(() => evalJs('!document.querySelector(".chat-history").offsetHeight'), "历史收起动画结束")
 	check("收起历史后只剩输入栏和最新回复气泡", await evalJs('!document.querySelector(".chat-history").offsetHeight && !!document.querySelector(".chat-input input") && !!document.querySelector(".portrait-reply")'))
 	/* v2.2.0 起气泡改成**分段渲染**（bubbleSegments: 每段一个 .portrait-reply-text），
 	   原来的"最多三行" line-clamp 随之退役 —— 改成"每段限宽 + 整块不超出视口"来防铺满屏。 */

@@ -187,6 +187,12 @@
 }
 
 
+.stage-root:has(.radio-page.broadcast) .l2d-host {
+	z-index:110;
+	transform-origin:top left;
+	transform:translate(var(--radio-x,0),var(--radio-y,0)) scale(var(--radio-fit,.25));
+	canvas { transform:none !important; transition:none !important; }
+}
 .l2d-host {
 	position: absolute;
 	inset: 0;

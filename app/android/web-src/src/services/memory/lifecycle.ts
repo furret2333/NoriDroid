@@ -1,4 +1,5 @@
-import {isActiveMemory, memoryContentKey, normalizeForCompare, type MemoryContentAction, type MemoryItem, type MemoryStoreData, type MemorySummary} from "./core"
+import {isActiveMemory, memoryActionBlocked, memoryContentKey, normalizeForCompare, withoutGenericSummaryLines,
+	type MemoryContentAction, type MemoryItem, type MemoryStoreData, type MemorySummary, type SummaryEvidence} from "./core"
 
 const sentences = (text: string): string[] => text.match(/[^。！？!?；;\n]+[。！？!?；;]?/g) ?? []
 const normalizedValue = (text: string): string => normalizeForCompare(text).replace(/猫咪/g, "猫").replace(/狗狗/g, "狗")
@@ -60,17 +61,26 @@ export const summaryFactKeys = (text: string): string[] => {
 export const setContentAction = (store: MemoryStoreData, item: MemoryItem, state: MemoryContentAction["state"]): void => {
 	const key = memoryContentKey(item.content)
 	const list = store.contentActions ?? []
-	const prev = list.find(x => x.key === key)
+	const prev = list.find(x => x.id === item.id)
 	const summaryKeys = [...new Set([...(prev?.summaryKeys ?? []), ...summaryFactKeys(item.content)])]
-	const related = list.filter(x => x.key === key || (x.summaryKeys ?? []).some(k => summaryKeys.includes(k)))
-	const at = Math.max(Date.now(), ...related.map(x => x.at + 1), (item.updatedAt ?? 0) + 1)
-	store.contentActions = [...list.filter(x => x.key !== key).map(x => state === "restored" && related.includes(x)
-		? {...x, state, at} : x), {id: item.id, key, state, at, summaryKeys}]
+	const at = Math.max(Date.now(), (prev?.at ?? 0) + 1, (item.updatedAt ?? 0) + 1)
+	const sources = new Map([...(prev?.sourceMessages ?? []), ...(item.sourceMessages ?? [])].map(source => [source.id, {...source}]))
+	store.contentActions = [...list.filter(x => x.id !== item.id),
+		{id: item.id, key, state, at, summaryKeys, sourceMessages: [...sources.values()]}]
+}
+
+export const deletedAction = (action: MemoryContentAction): boolean => action.state === "deleted" || action.state === "purged"
+
+/** 独立授权只豁免其自己的记录，不能放行旧摘要或同文旧来源。 */
+export const memoryBlocked = (store: MemoryStoreData, item: MemoryItem): boolean => {
+	const own = store.contentActions?.find(action => action.id === item.id)
+	if (own) return memoryActionBlocked(store.contentActions ?? [], item)
+	return contentBlocked(store, item.content)
 }
 
 export const contentBlocked = (store: MemoryStoreData, content: string): boolean => {
 	const keys = new Set(summaryFactKeys(content))
-	return (store.contentActions ?? []).some(x => x.state !== "restored" &&
+	return (store.contentActions ?? []).some(x => deletedAction(x) &&
 		(x.key === memoryContentKey(content) || (x.summaryKeys ?? []).some(k => keys.has(k)))) ||
 		(store.deletedBin ?? []).some(x => textMentionsMemory(content, x))
 }
@@ -85,7 +95,7 @@ export const textMentionsMemory = (text: string, item: MemoryItem): boolean => {
 export const filterSummaryText = (store: MemoryStoreData, text: string, historical = false, includeInactive = true): string => {
 	const inactive = includeInactive ? store.memories.filter(m => !isActiveMemory(m) && !(historical && m.invalidAt && !m.fadedAt)) : []
 	const blocked = [...inactive, ...(store.deletedBin ?? [])]
-	const actions = (store.contentActions ?? []).filter(x => x.state !== "restored")
+	const actions = (store.contentActions ?? []).filter(deletedAction)
 	const exact = new Set([...blocked.map(m => memoryContentKey(m.content)), ...actions.map(x => x.key)])
 	const semantic = new Set([...blocked.flatMap(m => summaryFactKeys(m.content)), ...actions.flatMap(x => x.summaryKeys ?? [])])
 	const excluded = (s: string): boolean => exact.has(memoryContentKey(s)) || summaryFactKeys(s).some(k => semantic.has(k))
@@ -103,29 +113,46 @@ export const filterSummaryText = (store: MemoryStoreData, text: string, historic
 /** 写入只清除已删除事实。收起的原文保留，新证据仍可恢复自动收起条目。 */
 export const filterDeletedText = (store: MemoryStoreData, text: string): string => filterSummaryText(store, text, false, false)
 
+const summarySentenceText = (text: string): string => sentences(text).map(sentence => sentence.trim()).filter(Boolean).join("\n")
+
+export const deletedTextUnchanged = (store: MemoryStoreData, text: string): boolean =>
+	filterDeletedText(store, text) === summarySentenceText(text)
+
+export const summaryEvidenceBlocked = (store: MemoryStoreData, evidence?: SummaryEvidence, historical = false, includeInactive = true): boolean => {
+	if (!evidence) return false
+	const ids = new Set(evidence.ids)
+	const keys = new Set(evidence.keys)
+	return (store.contentActions ?? []).some(action => deletedAction(action) &&
+		(action.sourceMessages?.some(source => ids.has(source.id)) || keys.has(action.key) || action.summaryKeys?.some(key => keys.has(key)))) ||
+		includeInactive && store.memories.some(item => !isActiveMemory(item) && !(historical && item.invalidAt && !item.fadedAt) &&
+			(item.sourceMessages?.some(source => ids.has(source.id)) || keys.has(memoryContentKey(item.content)) || summaryFactKeys(item.content).some(key => keys.has(key))))
+}
+
 export const filteredSummary = (store: MemoryStoreData, summary: MemorySummary, historical = false): MemorySummary | null => {
 	const hidden = new Set(store.suppressedSummaryIds ?? [])
-	if ([summary.id, ...(summary.sourceIds ?? [])].some(id => hidden.has(id))) return null
-	const content = filterSummaryText(store, summary.content, historical)
+	if ([summary.id, ...(summary.sourceIds ?? [])].some(id => hidden.has(id)) || summaryEvidenceBlocked(store, summary.evidence, historical)) return null
+	const content = filterSummaryText(store, withoutGenericSummaryLines(summary.content), historical)
 	return content ? {...summary, content, tokenCount: Math.max(1, Math.ceil(content.length / 4))} : null
 }
 
-export const summaryUsable = (store: MemoryStoreData, summary: Pick<MemorySummary, "id" | "content" | "sourceIds">, historical = false): boolean => {
+export const summaryUsable = (store: MemoryStoreData, summary: Pick<MemorySummary, "id" | "content" | "sourceIds" | "evidence">, historical = false): boolean => {
 	const hidden = new Set(store.suppressedSummaryIds ?? [])
-	return ![summary.id, ...(summary.sourceIds ?? [])].some(id => hidden.has(id)) &&
-		filterSummaryText(store, summary.content, historical) === sentences(summary.content).map(s => s.trim()).filter(Boolean).join("\n")
+	return ![summary.id, ...(summary.sourceIds ?? [])].some(id => hidden.has(id)) && !summaryEvidenceBlocked(store, summary.evidence, historical) &&
+		filterSummaryText(store, summary.content, historical) === summarySentenceText(summary.content)
 }
 
 /** 永久删除时清掉已知叙事副本；整条被移除才屏蔽来源 id，避免丢掉其他有效事实。 */
 export const suppressRelatedSummaries = (store: MemoryStoreData, item: MemoryItem): void => {
 	const hidden = new Set(store.suppressedSummaryIds ?? [])
 	for (const s of [...store.summaries, ...(store.meta ?? [])]) {
+		if (summaryEvidenceBlocked(store, s.evidence, false, false)) { s.content = ""; hidden.add(s.id); continue }
 		if (!textMentionsMemory(s.content, item)) continue
 		s.content = filterDeletedText(store, s.content)
 		s.tokenCount = Math.max(1, Math.ceil(s.content.length / 4))
 		if (!s.content) hidden.add(s.id)
 	}
 	for (const b of store.blocks ?? []) {
+		if (summaryEvidenceBlocked(store, b.evidence, false, false)) { b.summary = ""; b.topic = ""; hidden.add(b.id); continue }
 		if (!textMentionsMemory(`${b.topic}\n${b.summary}`, item)) continue
 		b.summary = filterDeletedText(store, b.summary)
 		if (textMentionsMemory(b.topic, item)) b.topic = ""

@@ -28,7 +28,7 @@ const mem = await import(pathToFileURL(path.join(root, "tmp-memcheck/memory-bund
 let clock = Date.now() - 10_000_000
 const summarizeCall = async (prompt) => {
 	const tss = [...prompt.matchAll(/第(\d+)句/g)].map(m => Number(m[1]))
-	return `摘要正文。\n===MEM===\n${JSON.stringify({topic: "段",
+	return `[1] 话题：第${tss[0]}句\n===MEM===\n${JSON.stringify({topic: "段",
 		items: [{content: `覆盖 ${Math.min(...tss)}-${Math.max(...tss)}`, type: "fact", importance: 0.5}]})}`
 }
 

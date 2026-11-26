@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:orientation="horizontal"
+    android:gravity="center_vertical"
+    android:paddingStart="14dp"
+    android:paddingEnd="3dp"
+    android:background="@drawable/float_greeting_background">
+    <TextView
+        android:id="@+id/greeting_line"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:accessibilityLiveRegion="polite"
+        android:textColor="#F1FAFA"
+        android:textSize="14sp" />
+    <Button
+        android:id="@+id/greeting_chat"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:minWidth="52dp"
+        android:minHeight="48dp"
+        android:background="?android:attr/selectableItemBackgroundBorderless"
+        android:text="@string/float_greeting_chat"
+        android:textColor="#A1E9E4"
+        android:textSize="14sp" />
+</LinearLayout>

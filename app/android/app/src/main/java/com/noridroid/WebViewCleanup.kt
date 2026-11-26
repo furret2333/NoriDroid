@@ -12,6 +12,7 @@ fun destroyNoriWebView(view: WebView) {
     view.stopLoading()
     (view.parent as? ViewGroup)?.removeView(view)
     view.removeJavascriptInterface("NoriChat")
+    view.removeJavascriptInterface("NoriShare")
     view.removeJavascriptInterface("NoriBridge")
     view.removeJavascriptInterface("BubbleWindow")
     view.destroy()

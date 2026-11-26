@@ -7,13 +7,19 @@ const root = resolve(import.meta.dirname, '..')
 const dir = readdirSync(join(root, 'node_modules/.pnpm')).find(d => d.startsWith('esbuild@'))
 const {build} = await import(pathToFileURL(join(root, 'node_modules/.pnpm', dir, 'node_modules/esbuild/lib/main.js')))
 const outfile = join(mkdtempSync(join(tmpdir(), 'nori-diary-test-')), 'diary.mjs')
-await build({entryPoints: [join(root, 'src/services/nori-diary.ts')], bundle: true, format: 'esm', platform: 'node', outfile, logLevel: 'silent'})
+await build({stdin: {contents: 'export * from "./src/services/nori-diary"; export {__resetMemorySessionForTest} from "./src/services/memory"', resolveDir: root}, bundle: true, format: 'esm', platform: 'node', outfile, logLevel: 'silent', plugins: [{name: 'raw', setup(b) {
+ b.onResolve({filter:/\?raw$/}, a=>({path:resolve(a.resolveDir,a.path.slice(0,-4)),namespace:'raw'}))
+ b.onLoad({filter:/./,namespace:'raw'}, a=>({loader:'text',contents:readFileSync(a.path,'utf8')}))
+}}]})
 const files = new Map()
 // Use the native production allowlist, so a memory-only bridge fails diary tests.
 const nativePolicy = readFileSync(join(root, '../app/src/main/java/com/noridroid/ConditionalFileWrite.kt'), 'utf8')
 const supportedNames = new Set([...nativePolicy.match(/supportedNames = setOf\(([^)]+)\)/)[1].matchAll(/"([^"]+)"/g)].map(m => m[1]))
 const nativeBridge = readFileSync(join(root, '../app/src/main/java/com/noridroid/ChatBridge.kt'), 'utf8')
-assert.match(nativeBridge, /fun writeFileIfUnchanged[^]*?synchronized\(FILE_LOCK\)\s*\{\s*ConditionalFileWrite\.run\(/)
+const nativeCas = nativeBridge.match(/fun writeFileIfUnchanged[^\n]*synchronized\(FILE_LOCK\)\s*\{([^]*?)\n    \}/)?.[1]
+assert.ok(nativeCas, 'generic CAS must hold the shared file lock')
+assert.match(nativeCas, /ConditionalFileWrite\.run\(name, expected, content,/)
+assert.match(nativeCas, /writeFileUnlocked\(name, it, durable = true\)/)
 let writeFailure = '', writeReason = 'err:disk-full', readFailure = '', race = null, backupRace = null, writes = 0
 const bridge = {
  readFile: name => files.get(name) ?? '',
@@ -27,13 +33,13 @@ const MAIN='nori-diary.json', BAK=MAIN+'.bak', SRC='nori-diary-src.json'
 const today=diary.diaryDay(), yesterday=diary.shiftDiaryDay(today,-1)
 const [y,m,d] = today.split('-').map(Number)
 const ts = new Date(y,m-1,d,0,0).getTime()
-const user=(content='今天面试顺利', at=ts+1000)=>({role:'user',content,ts:at})
-const assistant=(content='替你开心',at=ts+2000)=>({role:'assistant',content,ts:at})
+const user=(content='今天面试顺利', at=ts+1000)=>({id:`u-${at}`,role:'user',content,ts:at})
+const assistant=(content='替你开心',at=ts+2000)=>({id:`a-${at}`,role:'assistant',content,ts:at})
 const stored=(date=today, content='原日记')=>({date,content,mood:'平静',msgCount:1,createdAt:ts})
 const seed=(entries=[])=>files.set(MAIN,JSON.stringify({entries}))
 const chat=(items=[user(),assistant()])=>files.set('chat.json',JSON.stringify({v:1,cutoff:0,msgs:items}))
 const ok=async()=>JSON.stringify({content:'面试结束后，你终于松了一口气。我也替你开心，这一点小小的好消息，想替我们记住。',mood:'开心'})
-const reset=()=>{files.clear();writeFailure='';writeReason='err:disk-full';readFailure='';race=null;backupRace=null;writes=0;diary.__resetDiaryCacheForTest()}
+const reset=()=>{files.clear();writeFailure='';writeReason='err:disk-full';readFailure='';race=null;backupRace=null;writes=0;diary.__resetDiaryCacheForTest();diary.__resetMemorySessionForTest()}
 let passed=0
 const test=async(name,fn)=>{reset();await fn();passed++;console.log('PASS '+name)}
 await test('overwrite failure preserves old prose, primary and backup',async()=>{
