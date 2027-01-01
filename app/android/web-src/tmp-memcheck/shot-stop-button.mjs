@@ -11,12 +11,13 @@
  *
  * 运行: cd web-src && node tmp-memcheck/shot-stop-button.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join, resolve} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9422
 const profile = mkdtempSync(join(tmpdir(), "nori-stopbtn-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
@@ -84,8 +85,8 @@ try {
 		await evalJs(HOLD_STREAM)
 		/* 打开聊天并发一条, 让流挂住 */
 		await evalJs(`(() => { const fab = [...document.querySelectorAll(".fab")].find(x => /聊天|对话/.test(x.textContent)); fab && fab.click(); return !!fab })()`)
-		for (let i = 0; i < 12; i += 1) { if (await evalJs(`!!document.querySelector(".chat-input input")`)) break; await sleep(200) }
-		await evalJs(`(() => { const inp = document.querySelector(".chat-input input"); inp.value = "在吗"; inp.dispatchEvent(new Event("input", {bubbles: true})); return true })()`)
+		for (let i = 0; i < 12; i += 1) { if (await evalJs(`!!document.querySelector(".chat-input textarea")`)) break; await sleep(200) }
+		await evalJs(`(() => { const inp = document.querySelector(".chat-input textarea"); inp.value = "在吗"; inp.dispatchEvent(new Event("input", {bubbles: true})); return true })()`)
 		await sleep(300)
 		await evalJs(`(() => { const b = document.querySelector(".chat-input .send"); if (b && !b.disabled) b.click(); return !!b })()`)
 		await sleep(1200)

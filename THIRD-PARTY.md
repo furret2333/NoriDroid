@@ -8,6 +8,8 @@
 | **Vue 3** | MIT | 前端框架。保留其版权与许可声明。 |
 | **live2d-easy-control** 1.0.3 | MIT | Live2D 控制封装。⚠️ 本项目通过 `app/android/web-src/scripts/patch-live2d.mjs` 对它**打过补丁（修改版）**，MIT 允许修改，但**必须保留原版权与许可声明**，且本项目的修改部分同样按 GPL-3.0 提供。 |
 | **AndroidX / androidx.webkit** | Apache-2.0 | Android 支持库。 |
+| **[jsoup](https://jsoup.org/) 1.21.2** | MIT | 本机 HTML 正文提取。许可全文见 `app/android/web-src/src/assets/jsoup-LICENSE.txt` 和应用内「关于」。 |
+| **[OkHttp](https://square.github.io/okhttp/) 4.12.0 / [Okio](https://square.github.io/okio/) 3.6.0** | Apache-2.0 | Square 公开订阅传输库。许可全文见 `app/android/web-src/src/assets/Apache-2.0.txt` 和应用内「关于」。 |
 | **Kotlin stdlib** | Apache-2.0 | Kotlin 标准库。 |
 | **霞鹜文楷 LXGW WenKai** | SIL OFL 1.1 | 界面可选字体（设置 → 基础设置 →「界面字体」）。随包分发的是**子集**（GB2312 全量 6763 字 + 界面用字，Regular/Medium 与 Bold 两张），由 `app/android/web-src/scripts/subset-ui-fonts.py` 生成；许可全文**随仓库**（`app/android/web-src/src/assets/fonts/OFL-LXGWWenKai.txt`）**并同时以原文打进 APK**，可在应用内「关于 / 开源许可」页就地展开查看。OFL 1.1 允许自由传播、嵌入软件并随软件再分发，但**不得单独售卖字体文件**；作者的附加许可明确允许"为网页分发而子集化 / 转换格式"。上游：<https://github.com/lxgw/LxgwWenKai> |
 | **站酷快乐体 ZCOOL KuaiLe** | SIL OFL 1.1 | 界面可选字体（同上，子集 + 单字重）。许可全文随仓库 `app/android/web-src/src/assets/fonts/OFL-ZCOOLKuaiLe.txt`，并同样打进 APK、可在应用内展开查看。上游：<https://github.com/google/fonts/tree/main/ofl/zcoolkuaile> |

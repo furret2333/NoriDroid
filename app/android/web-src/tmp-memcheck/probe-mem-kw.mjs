@@ -154,7 +154,8 @@ box("③ 红线②: 别名**不参与**主门槛 (只加不抢)")
 	seed([Y])
 	const selection2 = mem.selectRecall(q)
 	const ready2 = mem.materializeRecall(selection2)
-	mem.commitRecall(selection2, "kw-probe-2", ready2.ids)
+	mem.recordRecallExposure(selection2, ready2.ids)
+	mem.reinforceRecall(selection2, "kw-probe-2", ready2.ids)
 	const block2 = ready2.text
 	const yAfter = mem.listAll().memories.find(m => m.id === "y")
 	check("③ 主路径空 → 别名兜底接住, 且 accessCount+1 (不会给没用过的记忆发免死金牌)",

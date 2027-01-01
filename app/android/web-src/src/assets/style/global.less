@@ -29,3 +29,25 @@ button {
 	font: inherit;
 	color: inherit;
 }
+
+button:focus-visible { outline: 2px solid var(--accent, #97fff0); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+	:where(button:not(:disabled)) { transition: scale .15s ease-out, filter .14s ease; }
+	button:not(:disabled):not(.seat):not(.object):active { scale: .97; filter: brightness(1.2); }
+	.press-ring { position: relative; }
+	.press-ring::after {
+		content: ""; position: absolute; right: 4px; top: 4px; width: 16px; height: 16px; pointer-events: none;
+		border-radius: 50%; background: conic-gradient(#96e4d9 var(--held), #839ca944 0);
+		-webkit-mask: radial-gradient(transparent 48%, black 52%); opacity: 0;
+		animation: hold-progress .4s linear .15s forwards;
+	}
+	.tag.press-ring::after { animation-duration: .55s; }
+}
+@property --held { syntax: "<percentage>"; inherits: false; initial-value: 0%; }
+@keyframes hold-progress { from { opacity: 1; --held: 0%; } to { opacity: 1; --held: 100%; } }
+@media (prefers-reduced-motion: reduce) {
+	.stage-root *, .stage-root *::before, .stage-root *::after, .bubble-more * {
+		animation-duration: .01ms !important; animation-iteration-count: 1 !important;
+		transition-duration: .01ms !important; scroll-behavior: auto !important;
+	}
+}

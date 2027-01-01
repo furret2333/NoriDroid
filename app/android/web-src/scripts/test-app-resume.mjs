@@ -1,6 +1,10 @@
 // Real Vue App + production native controls/visibility wiring; no external API.
 // --baseline swaps only App.vue for the snapshot frozen before stage8.
+import {requireEdgeBinary} from "./testing/edge-path.mjs"
+import {setupCompanionFixture, checkCompanionCenters} from "./testing/companion-centers.mjs"
+import {checkStudyReader} from "./testing/study-reader.mjs"
 import {checkRadioArchive} from "./testing/radio-archive.mjs"
+import {checkRadioDiscussion} from "./testing/radio-discussion.mjs"
 import assert from "node:assert/strict"
 import {spawn} from "node:child_process"
 import {mkdtempSync, readFileSync} from "node:fs"
@@ -30,8 +34,19 @@ window.__resumeState={
 };
 Object.defineProperty(document,"hidden",{configurable:true,get:()=>window.__resumeState.hidden});
 window.__files={"settings.json":${JSON.stringify(JSON.stringify(seed))}};
+if (location.search === "?radio-keyless" || location.search === "?study-empty") {
+ const cfg=JSON.parse(window.__files["settings.json"])
+ window.__files["settings.json"]=JSON.stringify({...cfg,apiKey:"",ttsEnabled:false,ttsApiKey:"",cosyApiKey:""})
+}
 window.__requests=[];
 window.NoriBridge={listInstalled:()=>JSON.stringify([{id:"ARGNori",entryBase:"ARGNori"}])};
+if (location.search === "?radio-keyless") {
+ window.NoriBridge.listInstalled = () => JSON.stringify([{id:"ARGNori",entryBase:"ARGNori"},{id:"Nori",entryBase:"Nori"}])
+}
+if (location.search === "?study-empty") {
+ localStorage.removeItem("intro_seen_v1")
+ window.NoriBridge.listInstalled = () => "[]"
+}
 window.NoriChat={
  readFile:n=>{window.__resumeState.reads++;return window.__files[n]||""},
  writeFile:(n,v)=>{window.__files[n]=v;return "ok"},
@@ -58,6 +73,7 @@ window.NoriChat={
  ttsStop:()=>window.__resumeState.ttsStops++,
  cosyTtsStop:()=>window.__resumeState.cosyStops++
 };
+(${setupCompanionFixture.toString()})();
 window.__noriHitTest=()=>({hit:true});
 window.__emit=delta=>window.__noriChatDelta?.(delta);
 window.__done=content=>window.__noriChatDone?.(JSON.stringify({ok:true,content}));
@@ -78,7 +94,7 @@ export const createLive2D=()=>{let cv;const noop=()=>{};return {
  canvas:()=>cv,destroy:async()=>cv?.remove(),getMotions:async()=>[],
  lookAt:noop,resetLook:noop,playExpression:noop,stopExpression:noop,playMotionByIndex:noop,playMotionByName:noop,
  pauseRender:paused=>{window.__resumeState.renderPaused=paused;window.__resumeState.renderCalls.push(paused)},
- applyFrameCap:noop,setRenderScale:noop
+ applyFrameCap:value=>window.__resumeState.fps=value,setRenderScale:noop
 }};`
 let server, edge, ws, seq = 0, passed = 0
 const pending = new Map(), errors = []
@@ -107,7 +123,7 @@ try {
 		transformIndexHtml() { return [{tag: "script", children: shim, injectTo: "head-prepend"}] },
 	}]})
 	await server.listen()
-	edge = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"], {stdio: "ignore", windowsHide: true})
+	edge = spawn(requireEdgeBinary(), ["--headless=new", `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"], {stdio: "ignore", windowsHide: true})
 	let debugUrl
 	await until(async () => { try { debugUrl = (await (await fetch(`http://127.0.0.1:${debugPort}/json/version`)).json()).webSocketDebuggerUrl; return !!debugUrl } catch { return false } }, "Edge")
 	ws = new WebSocket(debugUrl)
@@ -140,18 +156,64 @@ try {
 	const floatHint = text => js(`document.querySelector(".settings-basic-group-float .hint").textContent.includes(${JSON.stringify(text)})`)
 	const checked = () => js('document.querySelector(".settings-basic-group-float input[type=checkbox]").checked')
 	const saved = () => js('JSON.parse(window.__files["settings.json"])')
-	const storageText = () => js('document.querySelector(".settings-basic-group-memory").textContent')
-	const sendText = text => tick(`(() => {const input=document.querySelector(".chat-input input");input.value=${JSON.stringify(text)};input.dispatchEvent(new Event("input",{bubbles:true}));input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))})()`)
+	const permissionNotice = () => js('document.querySelector(".preference-status").textContent.includes("可授权访问所有文件")')
+	const sendText = text => tick(`(() => {const input=document.querySelector(".chat-input textarea");input.value=${JSON.stringify(text)};input.dispatchEvent(new Event("input",{bubbles:true}));input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}))})()`)
 	const count = n => until(() => js(`window.__requests.length===${n}`), `request ${n}`)
 	const chatText = () => js('document.querySelector(".chat-msgs").textContent')
 	const finish = async content => {
 		await tick(`window.__done(${JSON.stringify(content)})`)
 		await until(() => js('!window.__noriDiagChat().typing && !window.__noriDiagChat().chatStreaming && !document.querySelector(".send.stop")'), "chat idle")
 	}
+	// 独立冷启动，避免聊天后的自动日记请求污染无密钥阅读的请求计数。
+	if (!baseline) {
+		await cdp("Page.navigate", {url: `http://127.0.0.1:${webPort}/?study-empty`}, sessionId)
+		const sit = '[...document.querySelectorAll("button")].find(b=>b.textContent==="先坐一会儿")'
+		await until(() => js("!!" + sit), "first visit study entry")
+		await tick(sit + ".click()")
+		check("first visit needs neither a model nor a key", await js(`
+			!!document.querySelector(".study-room[open] img.reader")?.offsetWidth &&
+			!document.querySelector(".l2d-host canvas, .seat") && __resumeState.renderPaused && !__requests.length`))
+		await tick('document.querySelector(".study-room .leave").click()')
+		check("leaving the static room restores the stage", await js('!__resumeState.renderPaused && !document.querySelector(".study-room")'))
+		await js("window.__resumeApp.unmount()")
+		await cdp("Page.navigate", {url: `http://127.0.0.1:${webPort}/?radio-keyless`}, sessionId)
+		await until(() => js('!!window.__noriDiagChat && !!document.querySelector(".l2d-host canvas")'), "keyless app mounted")
+		await checkStudyReader({js, tick, check, pause, resume, hidden, media: async value => {
+			await cdp("Emulation.setEmulatedMedia", {features:[{name:"prefers-reduced-motion", value}]}, sessionId)
+			await sleep(150)
+		}})
+		await checkRadioDiscussion(js, check)
+		await js("window.__resumeApp.unmount()")
+		await cdp("Page.navigate", {url: `http://127.0.0.1:${webPort}/?companion`}, sessionId)
+		await until(() => js('!!window.__companion && !!window.__noriDiagChat && !!document.querySelector(".l2d-host canvas")'), "privacy fixture mounted")
+		await checkCompanionCenters({js, tick, check, until, settings})
+		await js("window.__resumeApp.unmount()")
+	}
 	await cdp("Page.navigate", {url: `http://127.0.0.1:${webPort}`}, sessionId)
-	await until(() => js('!!window.__noriDiagChat && !!document.querySelector(".l2d-host canvas") && !!document.querySelector(".chat-input input")'), "App mounted")
+	await until(() => js('!!window.__noriDiagChat && !!document.querySelector(".l2d-host canvas") && !!document.querySelector(".chat-input textarea")'), "App mounted")
 	check("mount starts no chat request and leaves the renderer active", await js("window.__requests.length===0 && window.__resumeState.renderPaused===false"))
+	if (!baseline) await checkRadioArchive(js, check)
 	await settings()
+	if (!baseline) {
+		const field = 'document.querySelector(".connection-fields .secret-field input")'
+		const edit = value => tick(`(() => {
+			const input = ${field}
+			input.value = ${JSON.stringify(value)}
+			input.dispatchEvent(new Event("input", {bubbles:true}))
+		})()`)
+		const preference = 'document.querySelector(".settings-basic-group-preferences input[type=checkbox]")'
+		const original = await js(preference + ".checked")
+		await edit("draft-only")
+		await tick('document.querySelector(".settings-basic-group-memory button").click()')
+		check("memory opens from settings", await js('!!document.querySelector(".mem-search-input")?.offsetWidth'))
+		await tick("window.__noriChatBack()")
+		check("returning to settings retains the connection draft", await js(field + '.value === "draft-only" && !!' + field + '.offsetWidth'))
+		await tick(preference + ".click()")
+		const persisted = await saved()
+		check("preference autosave excludes the connection draft", persisted.timeAware === !original && persisted.apiKey === seed.apiKey)
+		await edit(seed.apiKey)
+		await tick(preference + ".click()")
+	}
 	check("settings hydrate the disabled floating flag and denied permission", !await checked() && (await state()).floatEnabled.at(-1) === false && await floatHint("尚未获得"))
 	await floatToggle()
 	check("denied toggle restores checkbox and persists the disabled native flag", !await checked() && (await saved()).floatEnabled === false && (await state()).floatEnabled.at(-1) === false)
@@ -167,24 +229,24 @@ try {
 	check("revoked permission disables and persists the floating flag", !await checked() && (await saved()).floatEnabled === false && (await state()).floatEnabled.at(-1) === false && await floatHint("已被撤销"))
 	await tick('document.querySelector(".settings-basic-group-float button").click()')
 	check("reset action reaches the native floating window bridge", (await state()).floatResets === 1)
-	await tick('document.querySelector(".settings-basic-group-memory .row-inline button").click()')
+	await tick('document.querySelector(".preference-status button").click()')
 	check("storage permission action reaches the native bridge", (await state()).allFilesRequests === 1)
 	const beforeFocus = await state()
 	await js("window.__resumeState.allFiles=true")
 	await focus()
-	check("focus refreshes granted storage status in the open settings", (await storageText()).includes("（已授权）") && (await state()).storageChecks > beforeFocus.storageChecks)
+	check("focus refreshes granted storage status in the open settings", !await permissionNotice() && (await state()).storageChecks > beforeFocus.storageChecks)
 	check("focus does not change renderer or query floating permission", (await state()).renderCalls.length === beforeFocus.renderCalls.length && (await state()).permissionChecks === beforeFocus.permissionChecks)
 	await js("window.__resumeState.allFiles=false")
 	await focus()
-	check("focus also refreshes revoked storage access", (await storageText()).includes("（未授权）"))
-	await tick('[...document.querySelectorAll("[role=tab]")].find(b=>b.textContent==="进阶设置").click()')
+	check("focus also refreshes revoked storage access", await permissionNotice())
+	await tick('[...document.querySelectorAll("[role=tab]")].find(b=>b.textContent==="高级与实验").click()')
 	await tick('(() => {const row=[...document.querySelectorAll(".settings-row")].find(r=>r.querySelector("label")?.textContent.startsWith("悬浮窗渲染分辨率"));const input=row.querySelector("input");input.value="1.3";input.dispatchEvent(new Event("input",{bubbles:true}));input.dispatchEvent(new Event("change",{bubbles:true}))})()')
 	check("floating render scale persists and reaches native code", (await saved()).floatRenderScale === 1.3 && (await state()).floatScales.at(-1) === 1.3)
 	await js("window.__resumeState.allFiles=true")
 	await tick('[...document.querySelectorAll("#settings-storage button")].find(b=>b.textContent==="自检").click()')
 	const probeNames = ["chat.json", "memory.json", "settings.json", "nori-diary.json", "nori-diary.json.bak", "nori-diary-src.json"]
 	check("storage probe asks native code for all six public files", JSON.stringify((await state()).probes) === JSON.stringify(probeNames))
-	check("storage probe renders native file diagnostics and updates access state", await js('document.querySelector(".store-probe").textContent.includes("123 字节") && document.querySelector(".store-probe").textContent.includes("Download/ResumeFixture") && document.querySelector("#settings-storage").textContent.includes("已授权 ✓")'))
+	check("storage probe renders native file diagnostics and updates access state", await js('document.querySelector(".store-probe").textContent.includes("123 字节") && document.querySelector(".store-probe").textContent.includes("Download/ResumeFixture") && !document.querySelector(".preference-status button")'))
 	await settings()
 	await tick('document.querySelector(".history-toggle").click()')
 
@@ -215,6 +277,8 @@ try {
 	check("typed stream keeps its history record and bubble across resume", await js('window.__noriDiagChat().lastRoles.at(-1)==="assistant:Typed before and aft" && window.__resumeTypedBubble===[...document.querySelectorAll(".bubble-wrap.assistant")].at(-1) && window.__noriDiagChat().msgCount===3'))
 	await finish("unused typed fallback")
 	check("typed reply completes after resume", (await chatText()).includes("Typed before and after resume") && await js('!document.querySelector(".send.stop")'))
+	await tick('document.querySelector(".composer-more > button").click()')
+	check("chat tools start with four choices when no continuation exists", await js('document.querySelectorAll(".image-menu [role=menuitem]").length === 4'))
 	await tick('document.querySelector(".poke").click()'); await count(2)
 	await tick('window.__emit("Touch before ")')
 	await js('window.__resumeTouchBubble=[...document.querySelectorAll(".bubble-wrap.assistant")].at(-1)')
@@ -226,7 +290,6 @@ try {
 	check("touch stream keeps its history record and bubble across resume without cancellation", await js('window.__noriDiagChat().lastRoles.at(-1)==="assistant:Touch before and aft" && window.__resumeTouchBubble===[...document.querySelectorAll(".bubble-wrap.assistant")].at(-1) && window.__noriDiagChat().msgCount===5') && (await state()).chatStops === beforeTouchPause.chatStops)
 	await finish("unused touch fallback")
 	check("touch reply completes after resume", (await chatText()).includes("Touch before and after resume") && await js('!document.querySelector(".send.stop")'))
-	if (!baseline) await checkRadioArchive(js, check)
 	await js("window.__resumeApp.unmount()")
 	await until(() => js('!document.querySelector(".l2d-host canvas")'), "App unmounted")
 	await sleep(250)

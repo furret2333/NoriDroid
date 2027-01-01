@@ -14,7 +14,7 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.TextView
 
 /** A small, non-focusable overlay owned by the floating pet service. */
-internal class FloatGreeting(private val context: Context, private val openChat: () -> Unit) {
+internal class FloatGreeting(private val context: Context, private val openChat: (Boolean) -> Unit) {
     private val manager = context.getSystemService(WindowManager::class.java)
     private val lines = context.resources.getStringArray(R.array.float_greeting_lines)
     private var nextLine = lines.indices.random()
@@ -30,11 +30,12 @@ internal class FloatGreeting(private val context: Context, private val openChat:
         val existing = bubble
         val view = existing ?: LayoutInflater.from(context).inflate(R.layout.float_greeting, null).apply {
             findViewById<TextView>(R.id.greeting_line).text = lines[nextLine]
-            findViewById<View>(R.id.greeting_chat).setOnClickListener { dismiss(); openChat() }
+            findViewById<View>(R.id.greeting_chat).setOnClickListener { dismiss(); openChat(false) }
+            findViewById<View>(R.id.greeting_look).setOnClickListener { dismiss(); openChat(true) }
         }
         if (existing == null) {
             val dp = context.resources.displayMetrics.density
-            val width = (216 * dp).toInt().coerceIn(1, screen.width)
+            val width = (300 * dp).toInt().coerceIn(1, screen.width)
             view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(screen.height, View.MeasureSpec.AT_MOST))
             val frame = placeFloatGreeting(model, screen, width, view.measuredHeight, (5 * dp).toInt())

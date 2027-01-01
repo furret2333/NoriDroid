@@ -84,6 +84,10 @@ class ChatBridge(private val appContext: Context) {
     fun pomoStartPlan(options: String): String = pomoResult { PomodoroEngine.startPlan(appContext, JSONObject(options)) }
 
     @android.webkit.JavascriptInterface
+    fun pomoStudyAction(action: String, sessionId: String, revision: Long): String =
+        pomoResult { PomodoroEngine.studyAction(appContext, action, sessionId, revision) }
+
+    @android.webkit.JavascriptInterface
     fun pomoStartFree(goal: String): String = pomoResult { PomodoroEngine.startCountUp(appContext, goal) }
 
     private fun pomoResult(block: () -> String): String = runCatching { block() }
@@ -620,6 +624,33 @@ class ChatBridge(private val appContext: Context) {
 
     /** 两个 WebView 共享同一锁；校验和替换必须处在同一临界区。 */
     @android.webkit.JavascriptInterface
+    fun restoreDisplay(expected: String, patch: String): String = synchronized(FILE_LOCK) {
+        val fields = setOf("bubbleScale", "bubbleWidth", "renderScale", "l2dFps", "uiFont",
+            "backgroundMode", "deepseaQuality", "ttsVolume", "bgmVolume", "sfxVolume",
+            "floatBubbleW", "floatRenderScale", "lookSens", "lookFlipX", "lookFlipY")
+        runCatching {
+            val state = readFileStateUnlocked(SETTINGS_FILE)
+            if (state.optString("status") == "error") return@synchronized "err:read"
+            val raw = state.optString("content")
+            val current = JSONObject(raw.ifBlank { "{}" })
+            val old = JSONObject(expected)
+            val added = JSONObject(patch)
+            val changed = fields.any {
+                val a = current.opt(it)
+                val b = old.opt(it)
+                if (a is Number && b is Number) a.toDouble() != b.toDouble() else a != b
+            }
+            if (changed) return@synchronized "conflict"
+            for (field in fields) {
+                val value = added.opt(field)
+                if (value is String || value is Boolean || value is Number) current.put(field, value)
+                else current.remove(field)
+            }
+            writeFileUnlocked(SETTINGS_FILE, current.toString(), durable = true)
+        }.getOrDefault("err:settings")
+    }
+
+    @android.webkit.JavascriptInterface
     fun writeFileIfUnchanged(name: String, expected: String, content: String): String = synchronized(FILE_LOCK) {
         if (name == MemoryStoreCoordinator.PRIMARY) return@synchronized memoryCoordinator.commit(expected, content)
         ConditionalFileWrite.run(name, expected, content, read = {
@@ -777,7 +808,15 @@ class ChatBridge(private val appContext: Context) {
         }
     }
 
-    private class PendingChat {
+    private class PendingChat(private val lookLease: String?) {
+        fun bubbleVision() = lookLease != null && android.os.Build.VERSION.SDK_INT >= 34 &&
+            LookService.isBubble(lookLease)
+
+        fun requireVisible() {
+            if (lookLease != null && (android.os.Build.VERSION.SDK_INT < 34 || !LookService.valid(lookLease))) {
+                throw java.io.IOException("共享已停止，请重新授权")
+            }
+        }
         @Volatile var cancelled = false
         val connection = java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>(null)
     }
@@ -793,13 +832,21 @@ class ChatBridge(private val appContext: Context) {
         enqueueChatRequest(requestId, baseUrl, apiKey, model, messagesJson, thinkingMode, expected)
     }
 
-    private fun enqueueChatRequest(requestId: String, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?) {
-        val pending = PendingChat()
+    @android.webkit.JavascriptInterface
+    fun chatRequestForLook(requestId: String, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, lease: String) {
+        enqueueChatRequest(requestId, baseUrl, apiKey, model, messagesJson, thinkingMode, null, lease)
+    }
+
+    private fun enqueueChatRequest(requestId: String, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?, lookLease: String? = null) {
+        val tag = nextTag()
+        val pending = PendingChat(lookLease)
         pendingChats[requestId] = pending
         ioExecutor.execute {
             try {
                 if (pending.cancelled) return@execute
-                val result = chatSync(baseUrl, apiKey, model, messagesJson, thinkingMode, pending, expected)
+                val result = chatSync(baseUrl, apiKey, model, messagesJson, thinkingMode, pending, expected, tag) {
+                    if (expected != null && !pending.cancelled) postToJs("__noriChatAccepted", requestId)
+                }
                 if (!pending.cancelled) postToJs("__noriChatRes", JSONObject(result).put("requestId", requestId).toString())
             } finally {
                 pending.connection.getAndSet(null)?.disconnect()
@@ -833,12 +880,18 @@ class ChatBridge(private val appContext: Context) {
         enqueueChatStream(baseUrl, apiKey, model, messagesJson, thinkingMode, expected)
     }
 
-    private fun enqueueChatStream(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?) {
+    @android.webkit.JavascriptInterface
+    fun chatStreamWithMemoryReceipt(requestId: String, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String) {
+        enqueueChatStream(baseUrl, apiKey, model, messagesJson, thinkingMode, expected, requestId)
+    }
+
+    private fun enqueueChatStream(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?, requestId: String? = null) {
+        val tag = nextTag()
         val token = chatToken.incrementAndGet()
         latestStartedToken.set(token)
         chatConnection.getAndSet(null)?.disconnect()
         ioExecutor.execute {
-            chatStreamSync(token, baseUrl, apiKey, model, messagesJson, thinkingMode, expected)
+            chatStreamSync(token, baseUrl, apiKey, model, messagesJson, thinkingMode, expected, requestId, tag)
         }
     }
 
@@ -887,7 +940,8 @@ class ChatBridge(private val appContext: Context) {
         }
     }
 
-    private fun chatStreamSync(token: Long, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?) {
+    private fun chatStreamSync(token: Long, baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, expected: String?, requestId: String?, tag: UsageLedger.Tag) {
+        val attempt = ledger.Attempt(tag, UsageLedger.modelPlan(baseUrl, model, apiKey), site = UsageLedger.siteId(baseUrl))
         var conn: HttpURLConnection? = null
         var reader: BufferedReader? = null
         try {
@@ -899,12 +953,15 @@ class ChatBridge(private val appContext: Context) {
             // DeepSeek 思考模式: 前端已按"端点含 deepseek"算好三态 (见 web 侧 resolveThinking)。
             // 「关」也要显式传 disabled —— DeepSeek 的默认是**打开**的, 不传等于不生效。
             putThinking(req, thinkingMode)
+            if (Uri.parse(base).host in setOf("api.openai.com", "api.deepseek.com"))
+                req.put("stream_options", JSONObject().put("include_usage", true))
             val active = open(base + "/chat/completions", "POST", apiKey, "application/json", req.toString(), onConnection = { connection ->
                 conn = connection
                 requireCurrentMemorySnapshot(expected)
                 if (token != chatToken.get()) throw java.io.IOException("已停止")
                 chatConnection.set(connection)
                 if (token != chatToken.get()) throw java.io.IOException("已停止")
+                attempt.start()
             })
             conn = active
             if (token != chatToken.get()) {
@@ -912,15 +969,17 @@ class ChatBridge(private val appContext: Context) {
                 return
             }
             val code = active.responseCode
-            if (expected != null) postChat("__noriChatDispatched", "", token)
             if (code !in 200..299) {
                 val msg = runCatching { active.errorStream?.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrElse { "" }
                 postChat("__noriChatError", JSONObject().put("message", "HTTP $code ${msg.orEmpty().take(300)}").toString(), token)
                 return
             }
+            if (requestId != null) postChat("__noriChatStreamAccepted", requestId, token)
+            else if (expected != null) postChat("__noriChatDispatched", "", token)
             reader = BufferedReader(InputStreamReader(active.inputStream, Charsets.UTF_8))
             var sse = false
             var first = true
+            var replyComplete = false
             val full = StringBuilder()
             while (token == chatToken.get()) {
                 val line = reader.readLine() ?: break
@@ -937,12 +996,16 @@ class ChatBridge(private val appContext: Context) {
                 }
                 if (!t.startsWith("data:")) continue
                 val payload = t.removePrefix("data:").trim()
-                if (payload == "[DONE]") break
+                if (payload == "[DONE]") {
+                    replyComplete = true
+                    break
+                }
                 try {
                     val json = JSONObject(payload)
-                    val deltaObj = json.optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("delta")
+                    attempt.collect(json)
+                    val choice = json.optJSONArray("choices")?.optJSONObject(0)
+                    if ((choice?.opt("finish_reason") as? String)?.isNotBlank() == true) replyComplete = true
+                    val deltaObj = choice?.optJSONObject("delta")
                     // 只接受真正的字符串增量; content 为 null 或缺省 (角色声明/空增量) 直接跳过,
                     // 避免 org.json 把显式 null 变成字符串 "null" 打进正文
                     val content = deltaObj?.opt("content")
@@ -962,6 +1025,7 @@ class ChatBridge(private val appContext: Context) {
             if (!sse) {
                 // 非 SSE 响应 (兼容某些代理): 整段 JSON 解析
                 val json = JSONObject(full.toString())
+                attempt.collect(json)
                 if (json.has("error")) {
                     val err = json.optJSONObject("error")?.optString("message") ?: json.optString("error")
                     postChat("__noriChatError", JSONObject().put("message", err.ifBlank { "接口返回错误" }).toString(), token)
@@ -977,12 +1041,15 @@ class ChatBridge(private val appContext: Context) {
                     postChat("__noriChatDelta", content, token)
                 }
             }
-            postChat("__noriChatDone", JSONObject().put("ok", true).put("content", resultText).toString(), token)
+            attempt.completed = !sse || replyComplete
+            postChat("__noriChatDone", JSONObject().put("ok", true).put("content", resultText)
+                .put("replyComplete", !sse || replyComplete).toString(), token)
         } catch (e: Exception) {
             if (token == chatToken.get()) {
                 postChat("__noriChatError", JSONObject().put("message", e.message ?: "流式请求失败").toString(), token)
             }
         } finally {
+            attempt.finish(token != chatToken.get())
             runCatching { reader?.close() }
             conn?.let {
                 chatConnection.compareAndSet(it, null)
@@ -1078,6 +1145,14 @@ class ChatBridge(private val appContext: Context) {
 
     
     private val ttsToken = AtomicLong(0)
+    private val voiceTask = java.util.concurrent.atomic.AtomicReference<String?>()
+
+    @android.webkit.JavascriptInterface
+    fun labelVoiceTask(task: String) {
+        voiceTask.set(UsageLedger.tag("radio", task).task)
+    }
+
+    private fun nextVoice() = UsageLedger.Tag("speech", voiceTask.getAndSet(null) ?: java.util.UUID.randomUUID().toString())
 
     
     @android.webkit.JavascriptInterface
@@ -1091,9 +1166,10 @@ class ChatBridge(private val appContext: Context) {
         latency: String,
         text: String
     ) {
+        val task = nextVoice()
         val token = ttsToken.incrementAndGet()
         ioExecutor.execute {
-            ttsStreamSync(token, baseUrl, apiKey, model, referenceId, format, chunkLength, latency, text)
+            ttsStreamSync(task, token, baseUrl, apiKey, model, referenceId, format, chunkLength, latency, text)
         }
     }
 
@@ -1124,7 +1200,7 @@ class ChatBridge(private val appContext: Context) {
     
     private fun listVoicesSync(apiKey: String, baseUrl: String): String {
         return runCatching {
-            val base = normalizeBase(baseUrl).removeSuffix("/v1")
+            val base = ServiceEndpoint.normalizeVoice(baseUrl).removeSuffix("/v1")
             
             val conn = open("$base/model?self=true&page_size=50&sort_by=score", "GET", apiKey, null, null)
             val body = conn.readBody()
@@ -1148,6 +1224,7 @@ class ChatBridge(private val appContext: Context) {
 
     
     private fun ttsStreamSync(
+        task: UsageLedger.Tag,
         token: Long,
         baseUrl: String,
         apiKey: String,
@@ -1162,8 +1239,9 @@ class ChatBridge(private val appContext: Context) {
             postTts("__noriTtsError", JSONObject().put("message", "TTS 文本为空").toString(), token)
             return
         }
+        val attempt = ledger.Attempt(task, UsageLedger.plan("Fish Audio", model, apiKey), text.codePointCount(0, text.length), UsageLedger.siteId(baseUrl))
         try {
-            val base = normalizeBase(baseUrl)
+            val base = ServiceEndpoint.normalizeVoice(baseUrl)
             val req = JSONObject()
                 .put("text", text)
                 .put("format", if (format.isBlank()) "mp3" else format)
@@ -1172,7 +1250,7 @@ class ChatBridge(private val appContext: Context) {
                 .put("latency", if (latency.isBlank()) "normal" else latency)
             if (referenceId.isNotBlank()) req.put("reference_id", referenceId)
             val headers = if (model.isNotBlank()) mapOf("model" to model) else null
-            val conn = open(base + "/v1/tts", "POST", apiKey, "application/json", req.toString(), headers)
+            val conn = open(base + "/v1/tts", "POST", apiKey, "application/json", req.toString(), headers) { attempt.start() }
             val code = conn.responseCode
             if (code !in 200..299) {
                 val msg = runCatching { conn.errorStream?.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrElse { "" }
@@ -1196,13 +1274,14 @@ class ChatBridge(private val appContext: Context) {
             if (token != ttsToken.get()) {
                 postTts("__noriTtsError", JSONObject().put("message", "已停止").toString(), token)
             } else {
+                attempt.completed = true
                 postTts("__noriTtsDone", JSONObject().put("ok", true).toString(), token)
             }
         } catch (e: Exception) {
             if (token == ttsToken.get()) {
                 postTts("__noriTtsError", JSONObject().put("message", e.message ?: "TTS 网络请求失败").toString(), token)
             }
-        }
+        } finally { attempt.finish(token != ttsToken.get()) }
     }
 
     /* ---------------- 千问 CosyVoice (SSE 流式) ---------------- */
@@ -1221,9 +1300,10 @@ class ChatBridge(private val appContext: Context) {
         rate: Double,
         text: String
     ) {
+        val task = nextVoice()
         val token = cosyToken.incrementAndGet()
         ioExecutor.execute {
-            cosyTtsStreamSync(token, baseUrl, apiKey, model, voice, format, sampleRate, rate, text)
+            cosyTtsStreamSync(task, token, baseUrl, apiKey, model, voice, format, sampleRate, rate, text)
         }
     }
 
@@ -1245,6 +1325,7 @@ class ChatBridge(private val appContext: Context) {
 
     
     private fun cosyTtsStreamSync(
+        task: UsageLedger.Tag,
         token: Long,
         baseUrl: String,
         apiKey: String,
@@ -1259,7 +1340,7 @@ class ChatBridge(private val appContext: Context) {
             postCosy("__noriTtsError", JSONObject().put("message", "TTS 文本为空").toString(), token)
             return
         }
-        // 不使用系统音色: 音色留空必须明确报错, 不能兜底成某个系统音色名。
+        // 音色留空必须明确报错, 不能兜底成某个系统音色名。
         // 音色名是分模型的 (v3-flash 的"龙小淳"是 longxiaochun_v3, v2 是 longxiaochun_v2,
         // qwen-audio 系是 longanhuan_v3.1 这种写法), 裸 longxiaochun 对任何模型都无效,
         // 发出去只会换回一句 Engine error [411], 不点明原因。
@@ -1269,11 +1350,12 @@ class ChatBridge(private val appContext: Context) {
         // 跨语言没法共用常量, 改一边时另一边要一起改, 否则两处说法会漂移。
         // "音色与模型不匹配"不在这里判: 那是 voiceId→model 的绑定关系, 只有 Web 侧有。
         if (voice.isBlank()) {
-            postCosy("__noriTtsError", JSONObject().put("message", "未设置音色：本项目不使用系统音色，请先在下方「声音克隆」创建专属音色，或填入已有的克隆音色 id").toString(), token)
+            postCosy("__noriTtsError", JSONObject().put("message", "请选择当前模型的音色，或填入对应的复刻音色 ID").toString(), token)
             return
         }
+        val attempt = ledger.Attempt(task, UsageLedger.plan("CosyVoice", model, apiKey), text.codePointCount(0, text.length), UsageLedger.siteId(baseUrl))
         try {
-            val base = normalizeBase(baseUrl).removeSuffix("/v1")
+            val base = ServiceEndpoint.normalizeVoice(baseUrl).removeSuffix("/v1")
             val fmt = if (format.isBlank()) "mp3" else format
             val sr = if (sampleRate in 8000..48000) sampleRate else 24000
             val rt = if (rate in 0.5..2.0) rate else 1.0
@@ -1290,8 +1372,9 @@ class ChatBridge(private val appContext: Context) {
                     .put("format", fmt)
                     .put("sample_rate", sr)
                     .put("rate", rt))
+            if (model == "qwen-audio-4-tts") req.remove("parameters")
             val headers = mapOf("X-DashScope-SSE" to "enable")
-            val conn = open(base + "/api/v1/services/audio/tts/SpeechSynthesizer", "POST", apiKey, "application/json", req.toString(), headers)
+            val conn = open(base + "/api/v1/services/audio/tts/SpeechSynthesizer", "POST", apiKey, "application/json", req.toString(), headers) { attempt.start() }
             val code = conn.responseCode
             if (code !in 200..299) {
                 val msg = runCatching { conn.errorStream?.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrElse { "" }
@@ -1309,6 +1392,7 @@ class ChatBridge(private val appContext: Context) {
             // 解析一条事件里的音频: 兼容 output.audio 为 字符串(base64) 或 对象 {data,url}
             fun consumeEvent(payload: String): Boolean {
                 val json = JSONObject(payload)
+                attempt.collect(json)
                 val output = json.optJSONObject("output")
                     ?: json.optJSONObject("payload")?.optJSONObject("output")
                     ?: return false
@@ -1319,7 +1403,7 @@ class ChatBridge(private val appContext: Context) {
                 }
                 val audio = output.opt("audio")
                 val b64 = when (audio) {
-                    is JSONObject -> audio.optString("data", "")
+                    is JSONObject -> audio.opt("data") as? String ?: ""
                     is String -> audio
                     else -> ""
                 }
@@ -1327,7 +1411,7 @@ class ChatBridge(private val appContext: Context) {
                     audioLen += b64.length
                     postCosy("__noriTtsChunk", b64, token)
                 } else if (audio is JSONObject) {
-                    val u = audio.optString("url", "")
+                    val u = audio.opt("url") as? String ?: ""
                     if (u.isNotBlank()) audioUrl = u
                 }
                 return output.optString("finish_reason", "") == "stop"
@@ -1375,13 +1459,14 @@ class ChatBridge(private val appContext: Context) {
             } else {
                 // 连接成功且流程正常结束: 即使音频为空 (如极短文本/纯标点) 也按成功结束处理,
                 // 避免聊天逐句朗读时因个别空音频句误报"失败"。是否真的拿到音频由前端测试逻辑判断。
+                attempt.completed = true
                 postCosy("__noriTtsDone", JSONObject().put("ok", true).put("bytes", audioLen).toString(), token)
             }
         } catch (e: Exception) {
             if (token == cosyToken.get()) {
                 postCosy("__noriTtsError", JSONObject().put("message", e.message ?: "CosyVoice 网络请求失败").toString(), token)
             }
-        }
+        } finally { attempt.finish(token != cosyToken.get()) }
     }
 
     
@@ -1464,6 +1549,16 @@ class ChatBridge(private val appContext: Context) {
     }
 
     /** 悬浮窗聊天气泡: 关闭 (finish FloatBubbleActivity) */
+    @android.webkit.JavascriptInterface
+    fun openMainPanel(target: String) {
+        if (target !in setOf("look", "radio")) return
+        mainHandler.post {
+            appContext.startActivity(Intent(appContext, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra("nori_open_look", target == "look"))
+        }
+    }
+
     @android.webkit.JavascriptInterface
     fun closeFloatBubble() {
         mainHandler.post {
@@ -1565,7 +1660,7 @@ class ChatBridge(private val appContext: Context) {
     private fun checkFishBalanceSync(apiKey: String, baseUrl: String): String {
         return runCatching {
             
-            val base = normalizeBase(baseUrl).removeSuffix("/v1")
+            val base = ServiceEndpoint.normalizeVoice(baseUrl).removeSuffix("/v1")
             val conn = open("$base/wallet/self/api-credit", "GET", apiKey, null, null)
             val body = conn.readBody()
             val json = JSONObject(body)
@@ -1626,7 +1721,8 @@ class ChatBridge(private val appContext: Context) {
     }
 
     private fun checkCosyBalanceSync(apiKey: String, baseUrl: String): String {
-        val base = normalizeBase(baseUrl).removeSuffix("/v1")
+        val base = runCatching { ServiceEndpoint.normalizeVoice(baseUrl).removeSuffix("/v1") }
+            .getOrElse { return JSONObject().put("ok", false).put("message", "请检查千问语音服务地址").toString() }
         // 依次尝试常见端点
         val endpoints = listOf(
             "$base/api/v1/accounts/balance",
@@ -1701,24 +1797,33 @@ class ChatBridge(private val appContext: Context) {
         }
     }
 
-    private fun chatSync(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, pending: PendingChat? = null, expected: String? = null): String {
-        return runCatching {
+    private fun chatSync(baseUrl: String, apiKey: String, model: String, messagesJson: String, thinkingMode: String, pending: PendingChat? = null, expected: String? = null, tag: UsageLedger.Tag = UsageLedger.Tag(), onAccepted: (() -> Unit)? = null): String {
+        val attempt = ledger.Attempt(tag, UsageLedger.modelPlan(baseUrl, model, apiKey), site = UsageLedger.siteId(baseUrl))
+        return try { runCatching {
             val base = normalizeBase(baseUrl)
             val req = JSONObject()
                 .put("model", model)
                 .put("messages", JSONArray(messagesJson))
                 .put("stream", false)
+            if (pending?.bubbleVision() == true) req.put("max_tokens", 384)
             putThinking(req, thinkingMode)
             val conn = open(base + "/chat/completions", "POST", apiKey, "application/json", req.toString(), onConnection = { connection ->
                 pending?.connection?.set(connection)
+                pending?.requireVisible()
                 requireCurrentMemorySnapshot(expected)
                 if (pending?.cancelled == true) {
                     connection.disconnect()
                     throw java.io.IOException("已停止")
                 }
+            }, beforeWrite = {
+                pending?.requireVisible()
+                if (pending?.cancelled == true) throw java.io.IOException("已停止")
+                attempt.start()
             })
-            val body = conn.readBody()
+            val body = conn.readBody(onAccepted)
+            pending?.requireVisible()
             val json = JSONObject(body)
+            attempt.collect(json)
             if (json.has("error")) {
                 val err = json.optJSONObject("error")?.optString("message") ?: json.optString("error")
                 return JSONObject().put("ok", false).put("message", err.ifBlank { "接口返回错误" }).toString()
@@ -1728,10 +1833,11 @@ class ChatBridge(private val appContext: Context) {
                 ?.optJSONObject("message")
                 ?.optString("content")
                 .orEmpty()
+            attempt.completed = true
             JSONObject().put("ok", true).put("content", content).toString()
         }.getOrElse { e ->
             JSONObject().put("ok", false).put("message", e.message ?: "请求失败").toString()
-        }
+        } } finally { attempt.finish(pending?.cancelled == true) }
     }
 
     /**
@@ -1748,25 +1854,30 @@ class ChatBridge(private val appContext: Context) {
         }
     }
 
-    private fun normalizeBase(base: String): String {
-        var b = base.trim()
-        if (b.isEmpty()) b = "https://api.openai.com/v1"
-        b = b.trimEnd('/')
-        if (b.endsWith("/chat/completions")) b = b.removeSuffix("/chat/completions")
-        if (!b.startsWith("http")) b = "https://$b"
-        val uri = Uri.parse(b)
-        val scheme = uri.scheme?.lowercase()
-        val host = uri.host?.lowercase()
-        if (scheme != "https") throw IllegalArgumentException("接口地址必须使用 HTTPS")
-        if (host.isNullOrBlank()) throw IllegalArgumentException("接口地址无效")
-        return b
-    }
+    private fun normalizeBase(base: String): String = ServiceEndpoint.normalize(base)
 
-    private fun open(url: String, method: String, apiKey: String, contentType: String?, body: String?, extraHeaders: Map<String, String>? = null, onConnection: ((HttpURLConnection) -> Unit)? = null): HttpURLConnection {
+    private val ledger by lazy { UsageLedger.get(appContext) }
+    private val usageTag = java.util.concurrent.atomic.AtomicReference<UsageLedger.Tag?>()
+    @android.webkit.JavascriptInterface
+    fun labelRequest(kind: String, task: String) { usageTag.set(UsageLedger.tag(kind, task)) }
+
+    @android.webkit.JavascriptInterface
+    fun monthCount(since: Long): Int = ledger.count(since)
+
+    @android.webkit.JavascriptInterface
+    fun readUsage(since: Long, beforeId: Long): String = ledger.report(since, beforeId)
+
+    @android.webkit.JavascriptInterface
+    fun readTaskUsage(task: String, beforeId: Long): String = ledger.report(0L, beforeId, task)
+
+    private fun nextTag() = usageTag.getAndSet(null) ?: UsageLedger.Tag()
+
+    private fun open(url: String, method: String, apiKey: String, contentType: String?, body: String?, extraHeaders: Map<String, String>? = null, beforeWrite: (() -> Unit)? = null, onConnection: ((HttpURLConnection) -> Unit)? = null): HttpURLConnection {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15_000
             readTimeout = 60_000
             requestMethod = method
+            instanceFollowRedirects = false
             if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")
             if (contentType != null) setRequestProperty("Content-Type", contentType)
             
@@ -1777,14 +1888,22 @@ class ChatBridge(private val appContext: Context) {
         onConnection?.invoke(conn)
         if (body != null) {
             conn.doOutput = true
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            beforeWrite?.invoke()
+            conn.outputStream.use {
+                beforeWrite?.invoke()
+                it.write(bytes)
+            }
         }
         return conn
     }
 
-    private fun HttpURLConnection.readBody(): String {
+    private fun HttpURLConnection.readBody(onAccepted: (() -> Unit)? = null): String {
         return try {
-            if (responseCode in 200..299) inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            if (responseCode in 200..299) {
+                onAccepted?.invoke()
+                inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
+            }
             else {
                 val msg = runCatching { errorStream.use { it.readBytes().toString(Charsets.UTF_8) } }.getOrElse { "" }
                 throw RuntimeException("HTTP ${responseCode} $msg".trim())
@@ -1898,7 +2017,7 @@ class ChatBridge(private val appContext: Context) {
     }
 
     /** 采样解码、校正 EXIF 方向再缩图；仅返回压缩后的 JPEG，不保留原图。 */
-    private fun compressImageForChat(uri: Uri): JSONObject {
+    internal fun compressImageForChat(uri: Uri): JSONObject {
         var bitmap: Bitmap? = null
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -2208,7 +2327,11 @@ class ChatBridge(private val appContext: Context) {
     }
 
     /** 取参考音频：优先本地缓存，没有就下载。**下载并校验通过后才落盘**（避免半截文件被当成缓存）。 */
-    private fun ensurePresetVoice(): ByteArray {
+    internal fun cachePresetVoice() {
+        ensurePresetVoice(requireCache = true)
+    }
+
+    private fun ensurePresetVoice(requireCache: Boolean = false): ByteArray = synchronized(ModelBridge.lockFor("preset-voice.wav")) {
         val f = java.io.File(appContext.filesDir, "preset-voice.wav")
         if (f.isFile && f.length() > 100 * 1024) {
             val cached = runCatching { f.readBytes() }.getOrNull()
@@ -2221,18 +2344,26 @@ class ChatBridge(private val appContext: Context) {
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", "NoriDroid")
         }
-        val code = conn.responseCode
-        if (code !in 200..299) { conn.disconnect(); throw IllegalStateException("HTTP $code") }
-        val data = conn.inputStream.use { it.readBytes() }
-        conn.disconnect()
-        if (data.size < 1024) throw IllegalStateException("文件太小（${data.size} 字节）")
+        val data = try {
+            val code = conn.responseCode
+            check(code in 200..299) { "HTTP $code" }
+            conn.inputStream.use { readVoiceBytes(it) }
+        } finally { conn.disconnect() }
+        if (data.size <= 100 * 1024) throw IllegalStateException("文件太小（${data.size} 字节）")
         if (!isWav(data)) throw IllegalStateException("拿到的不是 WAV（服务端可能返回了网页）")
-        runCatching { f.writeBytes(data) }        // 缓存失败不影响本次使用
+        val cached = runCatching {
+            val part = java.io.File(f.parentFile, f.name + ".part")
+            try {
+                part.writeBytes(data)
+                check(part.renameTo(f)) { "参考音频缓存失败" }
+            } finally { part.delete() }
+        }
+        if (requireCache) cached.getOrThrow()
         return normalizeWav16(data)
     }
 
     private fun isWav(b: ByteArray): Boolean =
-        b.size > 44 && b[0] == 0x52.toByte() && b[1] == 0x49.toByte() && b[2] == 0x46.toByte() && b[3] == 0x46.toByte()
+        b.size > 44 && String(b, 8, 4, Charsets.US_ASCII) == "WAVE" && b[0] == 0x52.toByte() && b[1] == 0x49.toByte() && b[2] == 0x46.toByte() && b[3] == 0x46.toByte()
 
     /**
      * 把 WAV 规范成官方要求的 16-bit PCM（声音复刻文档：Format = WAV (16-bit)）。
@@ -2313,6 +2444,55 @@ class ChatBridge(private val appContext: Context) {
                 val intent = Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 appContext.startActivity(intent)
             }
+        }
+    }
+
+    private fun readVoiceBytes(input: java.io.InputStream): ByteArray {
+        val buffer = ByteArray(8192)
+        val output = java.io.ByteArrayOutputStream()
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) break
+            require(output.size() + n <= 10 * 1024 * 1024) { "音频文件超过 10MB 限制" }
+            output.write(buffer, 0, n)
+        }
+        require(output.size() > 0) { "音频文件为空" }
+        return output.toByteArray()
+    }
+
+    // 千问 4 的复刻和审核使用同一北京工作空间，参考音频直接作为 Data URI 提交。
+    @android.webkit.JavascriptInterface
+    fun createQwen4Voice(baseUrl: String, apiKey: String, prefix: String, preset: Boolean) {
+        val uri = pickedVoiceUri
+        ioExecutor.execute {
+            val result = runCatching {
+                val endpoint = ServiceEndpoint.qwenEnrollment(baseUrl)
+                require(prefix.matches(Regex("[a-zA-Z0-9]{1,10}"))) { "音色前缀限 1 到 10 位字母或数字" }
+                val bytes = if (preset) ensurePresetVoice() else {
+                    requireNotNull(uri) { "请先选择音频文件" }
+                    cr.openInputStream(uri)?.use { readVoiceBytes(it) } ?: error("无法读取音频文件")
+                }
+                val encoded = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                val input = JSONObject().put("action", "create_voice").put("target_model", "qwen-audio-4-tts")
+                    .put("prefix", prefix).put("audio", "data:${mimeOf(bytes)};base64,$encoded")
+                val body = JSONObject().put("model", "voice-enrollment").put("input", input).toString()
+                val conn = open(endpoint, "POST", apiKey, "application/json", body)
+                val id = try {
+                    check(conn.responseCode in 200..299) { "千问 4 复刻失败 HTTP ${conn.responseCode}，请检查北京工作空间、权限和音频格式" }
+                    JSONObject(conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) })
+                        .optJSONObject("output")?.opt("voice_id") as? String
+                } finally { conn.disconnect() }
+                check(!id.isNullOrBlank()) { "创建响应缺少音色 ID" }
+                JSONObject().put("ok", true).put("voice_id", id).toString()
+            }.getOrElse { JSONObject().put("ok", false).put("message", it.message ?: "音色创建失败").toString() }
+            postToJs(if (preset) "__noriClonePresetRes" else "__noriCloneCreateRes", result)
+        }
+    }
+
+    @android.webkit.JavascriptInterface
+    fun queryQwen4Voice(baseUrl: String, apiKey: String, voiceId: String) {
+        ioExecutor.execute {
+            postToJs("__noriCloneQueryRes", queryCloneVoiceSync(apiKey, voiceId, baseUrl))
         }
     }
 
@@ -2415,12 +2595,12 @@ class ChatBridge(private val appContext: Context) {
         }
     }
 
-    private fun queryCloneVoiceSync(apiKey: String, voiceId: String): String {
+    private fun queryCloneVoiceSync(apiKey: String, voiceId: String, baseUrl: String = "https://dashscope.aliyuncs.com"): String {
         return runCatching {
             val req = JSONObject()
                 .put("model", "voice-enrollment")
                 .put("input", JSONObject().put("action", "query_voice").put("voice_id", voiceId))
-            val conn = open("https://dashscope.aliyuncs.com/api/v1/services/audio/tts/customization", "POST", apiKey, "application/json", req.toString())
+            val conn = open(ServiceEndpoint.qwenEnrollment(baseUrl), "POST", apiKey, "application/json", req.toString())
             val code = conn.responseCode
             val body = runCatching {
                 if (code in 200..299) conn.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
@@ -2442,6 +2622,7 @@ class ChatBridge(private val appContext: Context) {
     private fun mimeOf(bytes: ByteArray): String = when {
         bytes.size >= 4 && bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte() && bytes[3] == 0x46.toByte() -> "audio/wav"
         bytes.size >= 4 && bytes[0] == 0x4f.toByte() && bytes[1] == 0x67.toByte() && bytes[2] == 0x67.toByte() && bytes[3] == 0x53.toByte() -> "audio/ogg"
+        bytes.size >= 8 && String(bytes, 4, 4, Charsets.US_ASCII) == "ftyp" -> "audio/mp4"
         bytes.size >= 4 && bytes[0] == 0x66.toByte() && bytes[1] == 0x74.toByte() && bytes[2] == 0x79.toByte() && bytes[3] == 0x70.toByte() -> "audio/mp4"
         bytes.size >= 3 && bytes[0] == 0x49.toByte() && bytes[1] == 0x44.toByte() && bytes[2] == 0x33.toByte() -> "audio/mpeg"
         bytes.size >= 2 && bytes[0] == 0xff.toByte() && (bytes[1].toInt() and 0xe0) == 0xe0 -> "audio/mpeg"
@@ -2749,9 +2930,9 @@ class ChatBridge(private val appContext: Context) {
         /** 音效下载源: 5 个原版 m4a 就在根目录 (文件名写错也回 200, 见上面校验) */
         private const val SFX_BASE = "https://59f06f75.pinme.dev"
         /** 音效下载互斥锁: static = 跨 ChatBridge 实例生效 (与 BGM_DOWNLOADING 同理) */
-        private val SFX_DOWNLOADING = AtomicBoolean(false)
+        internal val SFX_DOWNLOADING = AtomicBoolean(false)
         /** 下载互斥锁: static = 跨 ChatBridge 实例生效 (Activity 重建后旧下载线程仍在跑,
          *  防止新旧两个线程同时写同一个临时文件) */
-        private val BGM_DOWNLOADING = AtomicBoolean(false)
+        internal val BGM_DOWNLOADING = AtomicBoolean(false)
     }
 }

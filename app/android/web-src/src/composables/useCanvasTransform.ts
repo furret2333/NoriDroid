@@ -24,6 +24,7 @@ export const useCanvasTransform = (options: CanvasTransformOptions) => {
 	const canvasLocked = ref((() => {
 		try { return localStorage.getItem(CANVAS_LOCK_KEY) === "1" } catch { return false }
 	})())
+	let pressedTag: HTMLElement | undefined
 	let modelTagTimer: ReturnType<typeof setTimeout> | null = null
 	let modelTagPointer: {id: number; x: number; y: number} | null = null
 	let modelTagClickSuppressed = false
@@ -37,6 +38,8 @@ export const useCanvasTransform = (options: CanvasTransformOptions) => {
 	}
 
 	const cancelModelTagPress = (suppressClick = false): void => {
+		pressedTag?.classList.remove("press-ring")
+		pressedTag = undefined
 		if (suppressClick && modelTagPointer) modelTagClickSuppressed = true
 		if (modelTagTimer) clearTimeout(modelTagTimer)
 		modelTagTimer = null
@@ -49,7 +52,10 @@ export const useCanvasTransform = (options: CanvasTransformOptions) => {
 		modelTagClickSuppressed = false
 		modelTagPointer = {id: event.pointerId, x: event.clientX, y: event.clientY}
 		;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
+		pressedTag = event.currentTarget as HTMLElement
+		pressedTag.classList.add("press-ring")
 		modelTagTimer = setTimeout(() => {
+			pressedTag?.classList.remove("press-ring")
 			modelTagTimer = null
 			modelTagClickSuppressed = true
 			toggleCanvasLock()

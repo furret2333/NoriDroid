@@ -48,7 +48,22 @@ pnpm verify:apk -ApkPath 'D:\path\NoriDroid-2.5.3-release.apk'
 
 最后一条也可直接调用 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-apk.ps1 -ApkPath <绝对路径>`。APK 路径按调用时目录解析，推荐绝对路径；SDK 可通过 `-SdkPath` 指定。
 
-`build:apk` 先完成 `pnpm build`，再用项目配置版本的已缓存 Gradle 离线执行 `assembleRelease`，随后核验确定的版本文件名。Gradle 分发包及依赖必须预先安装；脚本不会为本次操作下载它们或改写签名配置。缺少 SDK、构建失败或校验失败都会返回非零，不会报告旧 APK 为成功的新包。
+`build:apk` 先完成 `pnpm build`，再用项目配置版本的已缓存 Gradle 离线执行 `assembleRelease`，随后核验确定的版本文件名。首次构建可用 `pnpm build:apk --online` 让 Gradle wrapper 下载分发包及构建依赖。缺少 SDK、构建失败或校验失败都会返回非零。
+
+在 macOS 上，APK 命令通过 PowerShell 7（`pwsh`）运行同一套校验。将 `pwsh` 和 JDK 放入 `PATH`，安装项目所需的 Android SDK Platform 34 和 Build Tools。在本机放置发布签名配置后再出正式包。
+
+```sh
+cd app/android/web-src
+pnpm test:apk-verification
+pnpm build:apk --online
+pnpm verify:apk -ApkPath "/path/to/NoriDroid-2.5.3-release.apk"
+```
+
+浏览器回归支持 macOS 上的 Microsoft Edge。若 Edge 放在其他目录，把 `EDGE_BIN` 指向应用包内的可执行文件。日常快速回归可以直接运行 `pnpm test:fast`。
+
+```sh
+EDGE_BIN="/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge" pnpm test:ui
+```
 
 `verify:apk` 检查如下事实并输出 JSON：
 

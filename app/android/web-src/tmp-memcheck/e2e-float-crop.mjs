@@ -1,4 +1,5 @@
 /** Real models/rendering with a fake Android bridge. Does not emulate WindowManager/One UI. */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import assert from 'node:assert/strict'
 import {spawn} from 'node:child_process'
 import {mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
@@ -10,7 +11,7 @@ const model = JSON.parse(readFileSync(`D:/norios/models/${modelName}/${modelName
 const motions = Object.values(model.FileReferences.Motions).flat().map(item => item.File.replace(/^.*\//, '').replace(/\.motion3\.json$/, ''))
 const expressions = model.FileReferences.Expressions.map(item => item.Name).filter(name => !/^(00_default|05_dark\.?|chibi|tailoff|longhairoff|shojo|finale_)/i.test(name))
 const profile = mkdtempSync(join(tmpdir(), 'nori-float-crop-'))
-const edge = spawn('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', [
+const edge = spawn(requireEdgeBinary(), [
   '--headless=new', '--remote-debugging-port=9417', `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank',
 ], {stdio: 'ignore', windowsHide: true})

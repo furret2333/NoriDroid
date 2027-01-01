@@ -31,4 +31,4 @@ export const fetchLive2dList = async (): Promise<{list: Live2dSummary[]}> => ({l
 
 /** 模型封面图地址 (`<id>-cover.webp`) */
 export const coverUrl = (id: string): string =>
-	`${MODEL_BASE}/${encodeURIComponent(id)}-cover.webp`
+	MODELS.some(model => model.id === id) ? `${MODEL_BASE}/${encodeURIComponent(id)}-cover.webp` : "./icons/dock-study.svg"

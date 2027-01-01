@@ -2,23 +2,26 @@
 	<transition name="chat">
 	<div v-if="portraitLayout || chatOpen" v-show="!portraitLayout || !panelOpen" class="chat-panel" :class="{'history-open': chatOpen, 'portrait-chat': portraitLayout, 'keyboard-open': keyboardOpen}">
 		<transition name="ai">
-			<button v-if="portraitLayout && !chatOpen && portraitReply" class="portrait-reply" type="button" title="点击展开聊天记录" @click="emit('openHistory')">
-				<span v-for="(seg, i) in bubbleSegments(visiblePreview)" :key="i" class="portrait-reply-text">{{ bubbleText(seg) }}</span>
-			</button>
+			<ReplyPreview v-if="portraitLayout && !chatOpen && (waiting || visiblePreview)" class="portrait-reply"
+				:text="waiting ? '· · ·' : bubbleText(visiblePreview)" :source="waiting ? undefined : portraitReplySource"
+				@click="portraitReplySource && !waiting ? emit('jump', portraitReplySource) : emit('openHistory')" />
 		</transition>
-		<button v-if="portraitLayout" class="history-toggle" type="button" :aria-expanded="chatOpen" aria-controls="chat-history" :aria-label="chatOpen ? '收起聊天记录' : '展开聊天记录'" @click="emit('toggleHistory')">
+		<button v-if="portraitLayout" class="history-toggle" type="button" :aria-expanded="chatOpen" aria-controls="chat-history" :aria-label="chatOpen ? '收起聊天记录' : '展开聊天记录'" @pointerdown="height.begin" @pointerup="height.finish" @pointercancel="height.cancel" @click="height.click">
 			<svg viewBox="0 0 24 24" aria-hidden="true" :class="{expanded: chatOpen}"><path d="m6 15 6-6 6 6" /></svg>
 		</button>
-		<transition name="history"><div id="chat-history" class="chat-history" v-show="chatOpen">
+		<transition name="history"><div id="chat-history" class="chat-history" :data-height="level" v-show="chatOpen">
 		<div class="chat-head">
-			<span class="chat-title">对话 · {{ modelName }}</span>
+			<span v-if="!portraitLayout" class="chat-title">对话 · {{ modelName }}</span>
+			<button v-else class="x latest" aria-label="切换聊天记录高度" @click="level = (level + 1) % 3">{{ height.labels[level] }} ↕</button>
+			<button v-if="(draft.trim() || messages.length) && !typing && !touchStreaming && !speaking" class="x latest" @click="emit('focusSession')">一起专注</button>
 			<button v-if="!followingChat" type="button" class="x latest" @click="emit('latest')">回到底部</button>
-			<button v-if="chatStreaming || touchStreaming" class="x stop" @click="emit('stopGenerate')">■ 停止生成</button>
-			<button v-if="speaking" class="x stop" @click="emit('stopSpeech')">■ 停止</button>
+			<button v-if="radioReturn" class="x latest" @click="emit('returnRadio')">回电台</button>
+			<button v-if="typing || chatStreaming || touchStreaming" class="x stop" @click="emit('stopGenerate')">■ 停止生成</button>
+			<button v-if="speaking" class="x stop" @click="emit('stopSpeech')">■ 停止朗读</button>
 			<button class="x" aria-label="收起聊天记录" @click="chatOpen = false">✕</button>
 		</div>
 		<div ref="scrollElement" class="chat-msgs" :style="{ fontSize: chatFontPX, '--bubble-w': bubbleWidthNum + '%' }" @click="imageMenu = false" @scroll.passive="emit('scrollHistory', $event)">
-			<div v-if="!messages.length" class="chat-empty">和我说点什么吧</div>
+			<div v-if="!messages.length && !waiting" class="chat-empty">和我说点什么吧</div>
 			<div
 				v-for="m in messages"
 				:key="msgKey(m)"
@@ -26,6 +29,7 @@
 				:class="m.role"
 				:data-message-ts="m.ts"
 				:data-message-id="m.id" tabindex="-1"
+				:data-goal-reply-id="m.role === 'assistant' ? m.id : undefined"
 			>
 				<div v-if="m.role === 'user' && messageImageUrl(m)" class="message-image-wrap">
 					<img class="message-image" :src="messageImageUrl(m) ?? ''" alt="已发送图片" />
@@ -40,17 +44,35 @@
 					@pointerdown="beginHold($event, m, j, seg)" @pointermove="moveHold"
 					@pointerup="cancelHold" @pointercancel="cancelHold" @pointerleave="cancelHold"
 				>{{ bubbleText(seg) }}</div>
+				<button v-if="m.role === 'user' && m.content.startsWith('[图片] ') && m.id" class="chat-tool"
+					@click.stop="tools.error = saveArtworkNote(m).feedback">留到下次 · 图片说明</button>
 				<small v-if="m.replyStatus" class="chat-tool-hint">{{ m.replyStatus === 'stopped' ? '已停止' : '连接中断' }}</small>
+				<details v-if="m.alternatives?.length" class="reply-alternatives" open>
+					<summary>换个说法 · {{ m.alternatives.length }} 个版本</summary>
+					<p v-for="(answer, i) in m.alternatives" :key="i">{{ answer }}</p>
+				</details>
 			</div>
-			<div v-if="(typing && !chatStreaming) || (touchStreaming && messages[messages.length - 1]?.role === 'user')" class="bubble-wrap assistant"><div class="bubble typing sea-dots"><span></span><span></span><span></span></div></div>
+			<div v-if="waiting" class="bubble-wrap assistant"><div class="bubble typing sea-dots"><span></span><span></span><span></span></div></div>
 		</div>
 		</div></transition>
 		<details v-if="pending.length" class="queue-hint">
-			<summary>已排队 {{ pending.length }} 条</summary>
-			<div v-for="item in pending" :key="item.message.id">
-				<span>{{ item.message.content.slice(0, 32) }}</span>
-				<button class="chat-tool" type="button" @click="emit('cancelQueued', item.message.id!)">取消待发</button>
+			<summary>已排队 {{ pending.length }} 条{{ pending[0]?.blocked ? ' · 已暂停' : '' }}</summary>
+			<div v-for="(item, i) in pending" :key="item.message.id">
+				<span>第 {{ i + 1 }} 条 · {{ styleNames[item.turn.style.mode] }} · {{ item.message.content.slice(0, 32) }}</span>
+				<small v-if="item.blocked" role="alert">{{ item.blocked }}</small>
+				<button class="chat-tool" type="button" @click="emit('cancelQueued', item.message.id!)">{{ item.blocked ? '重试撤回' : '撤回排队项' }}</button>
+				<button v-if="item.blocked" class="chat-tool" type="button" @click="emit('retryQueued', item.message.id!)">继续排队</button>
 			</div>
+		</details>
+		<div v-if="historyFailure" class="queue-hint" role="alert">
+			<span>回复尚未保存 · {{ historyFailure }}</span>
+			<button class="chat-tool" type="button" @click="emit('retrySave')">重试保存</button>
+			<button class="chat-tool" type="button" @click="tools.copy(lastAnswer)">复制回复</button>
+		</div>
+		<details v-if="discussion" class="queue-hint">
+			<summary>本次选材 · {{ discussion.split("\n")[0].slice(0, 24) }}</summary>
+			<p class="material-preview">{{ discussion }}</p>
+			<button class="chat-tool" type="button" @click="emit('removeMaterial')">移除材料</button>
 		</details>
 		<div v-if="diaryReference" class="queue-hint">
 			<span>引用 {{ diaryReference }} 的日记</span>
@@ -60,40 +82,52 @@
 			<img class="image-preview" :src="pendingImage.dataUrl" alt="待发送图片" />
 			<div class="image-preview-meta"><span>已选图片 · 仅随本条发送</span><button class="image-remove" title="移除图片" aria-label="移除图片" @click="pendingImage = null">✕</button></div>
 		</div>
+		<ChatControls :tools="tools" :draft="draft" :busy="typing" @retry="emit('send')" />
+		<button v-if="!modelReady" class="setup-link" @click="emit('configure')">连接聊天服务 · 保留当前草稿</button>
+		<button v-if="!chatOpen && speaking" class="setup-link" @click="emit('stopSpeech')">停止朗读</button>
 		<div class="chat-input">
-			<input
+			<textarea ref="inputEl" rows="1" aria-label="消息，按 Shift 和回车换行"
 				v-model="draft"
-				:placeholder="modelReady ? '输入消息…' : '请先在设置里配置 API Key 和模型'"
+				:placeholder="modelReady ? '输入消息…' : '可以先写下想说的话…'"
 				@focus="emit('composerFocus')"
 				@blur="emit('composerBlur')"
 				@keydown.enter="emit('inputEnter', $event)"
-			/>
-			<div v-if="portraitLayout" class="image-entry composer-more">
-				<button class="chat-tool" type="button" title="聊天工具" aria-label="聊天工具" aria-haspopup="menu" :aria-expanded="imageMenu" @click="imageMenu = !imageMenu">＋</button>
-				<div v-show="imageMenu" class="image-menu" role="menu" @keydown.esc="imageMenu = false">
-					<button role="menuitem" :disabled="imagePicking" @click="emit('chooseImage', 'album')">{{ imagePicking ? '选图中…' : '从相册选图' }}</button>
-					<button role="menuitem" :disabled="imagePicking" @click="emit('chooseImage', 'camera')">直接拍摄</button>
-					<button class="poke" role="menuitem" :disabled="!modelReady || typing || chatStreaming || touchStreaming" @click="imageMenu = false; emit('poke')">戳戳 Nori</button>
-					<button role="menuitem" :disabled="!!diaryReference || !!pendingImage" @click="imageMenu = false; emit('recallContinuation')">接着上次</button>
-					<button role="menuitem" @click="imageMenu = false; emit('focusSession')">一起专注</button>
-					<button role="menuitem" @click="imageMenu = false; emit('bookmarks', null)">收藏的回复</button>
-				</div>
+			></textarea>
+			<div class="image-entry composer-more">
+				<button class="chat-tool" type="button" aria-label="聊天工具" aria-haspopup="menu" :aria-expanded="imageMenu" @click="imageMenu = !imageMenu">
+					<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+				</button>
+				<Transition name="tools">
+					<div v-if="imageMenu" class="image-menu" role="menu" @keydown.esc="imageMenu = false">
+						<template v-if="pictures">
+							<button role="menuitem" :disabled="imagePicking" @click="emit('chooseImage', 'album')">从相册选图</button>
+							<button role="menuitem" :disabled="imagePicking" @click="emit('chooseImage', 'camera')">直接拍摄</button>
+							<button class="wide" role="menuitem" @click="pictures = false">返回工具 · 识图需模型支持</button>
+						</template>
+						<template v-else>
+							<button role="menuitem" @click="pictures = true">
+								<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9" r="1.5"/><path d="m4 17 5-4 3 2 4-5 5 6"/></svg>图片
+							</button>
+							<button role="menuitem" @click="imageMenu = false; emit('lookHere')">
+								<svg viewBox="0 0 24 24"><path d="M2 12Q12 -2 22 12Q12 26 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>看这里
+							</button>
+							<button class="poke" role="menuitem" :disabled="!modelReady || typing || chatStreaming || touchStreaming" @click="imageMenu = false; emit('poke')">
+								<svg viewBox="0 0 24 24"><path d="M10 21 4 13q0-3 3-1l2 2V5q2-3 4 0v6q7-1 7 4l-2 6M4 7H2m4-4L4 1m12 3 2-2"/></svg>戳戳 Nori
+							</button>
+							<button role="menuitem" @click="imageMenu = false; tools.menu = 'style'">
+								<svg viewBox="0 0 24 24"><path d="M5 4h14q2 0 2 2v9q0 2-2 2h-9l-6 4v-4H3V6q0-2 2-2ZM7 9h10M7 13h6"/></svg>回应方式
+							</button>
+							<button v-if="hasNote" class="wide" role="menuitem" :disabled="!!diaryReference || !!pendingImage || !!discussion" @click="imageMenu = false; emit('recallContinuation')">接着上次</button>
+						</template>
+					</div>
+				</Transition>
 			</div>
-			<button class="send" :class="{stop: portraitLayout && (chatStreaming || touchStreaming)}" @click="portraitLayout && (chatStreaming || touchStreaming) ? emit('stopGenerate') : emit('send')" :disabled="!(portraitLayout && (chatStreaming || touchStreaming)) && !draft.trim() && !pendingImage">{{ portraitLayout && (chatStreaming || touchStreaming) ? '停止' : '发送' }}</button>
-		</div>
-		<div v-if="!portraitLayout" class="chat-tools">
-			<div class="image-entry">
-				<button class="chat-tool" title="聊天工具" aria-haspopup="menu" :aria-expanded="imageMenu" :disabled="imagePicking" @click="imageMenu = !imageMenu">{{ imagePicking ? '选图中…' : '更多' }}</button>
-				<div v-if="imageMenu" class="image-menu" role="menu" @keydown.esc="imageMenu = false">
-					<button role="menuitem" @click="emit('chooseImage', 'album')">从相册选图</button>
-					<button role="menuitem" @click="emit('chooseImage', 'camera')">直接拍摄</button>
-					<button role="menuitem" :disabled="!!diaryReference || !!pendingImage" @click="imageMenu = false; emit('recallContinuation')">接着上次</button>
-					<button role="menuitem" @click="imageMenu = false; emit('focusSession')">一起专注</button>
-					<button role="menuitem" @click="imageMenu = false; emit('bookmarks', null)">收藏的回复</button>
-				</div>
-			</div>
-			<button class="chat-tool poke" title="戳戳 Nori，聊一句" @click="emit('poke')" :disabled="!modelReady || typing || chatStreaming || touchStreaming">戳戳</button>
-			<span class="chat-tool-hint">识图需模型支持</span>
+			<button v-if="portraitBusy && !chatOpen" class="send stop" @click="emit('stopGenerate')">停止生成</button>
+			<button v-if="!portraitBusy || chatOpen || draft.trim() || pendingImage || discussion" class="send"
+				:aria-label="typing || touchStreaming ? '排队发送' : '发送消息'" @click="emit('send')" :disabled="!draft.trim() && !pendingImage && !discussion">
+				<template v-if="typing || touchStreaming">排队</template>
+				<svg v-else viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 18-7-7 18-3-8-8-3Zm8 3L21 3"/></svg>
+			</button>
 		</div>
 	</div>
 </transition>
@@ -101,7 +135,15 @@
 
 <script setup lang="ts">
 import {computed, onBeforeUnmount, ref, watch} from "vue"
+import ReplyPreview from "./ReplyPreview.vue"
+import {useHistoryHeight} from "../composables/useHistoryHeight"
 import {useReplyReveal} from "../composables/useReplyReveal"
+import ChatControls from "./ChatControls.vue"
+import {useComposerHeight} from "../composables/useComposerHeight"
+import type {ChatControls as ChatControlModel, TurnControls} from "../composables/useChatControls"
+import {styleNames} from "../services/chat/replyStyle"
+import {saveArtworkNote, canResumeContinuation} from "../services/chat/continuation"
+import {replyCandidate} from "../services/chat/replySource"
 import type {ChatBookmark} from "../services/chat/bookmarks"
 import type {ChatMsg, ImagePickedResult} from "../services/chat"
 import {bubbleSegments,bubbleText} from "../services/chat/bubbles"
@@ -112,6 +154,7 @@ const props = defineProps<{
 	keyboardOpen: boolean
 	panelOpen: boolean
 	portraitReply: string
+	portraitReplySource?: string
 	modelName: string
 	chatStreaming: boolean
 	touchStreaming: boolean
@@ -120,27 +163,42 @@ const props = defineProps<{
 	messages: ChatMsg[]
 	chatFontPX: string
 	bubbleWidthNum: number
-	pending: readonly {message: ChatMsg}[]
+	pending: readonly {message: ChatMsg; turn: TurnControls; blocked?: string}[]
+	tools: ChatControlModel
+	historyFailure: string
+	radioReturn: boolean
 	diaryReference: string
+	discussion?: string
 	followingChat: boolean
 	modelReady: boolean
 	imagePicking: boolean
 	imagePreviews: ReadonlyMap<number, string>
 }>()
 const draft = defineModel<string>("draft", {required: true})
+const inputEl = ref<HTMLTextAreaElement | null>(null)
+useComposerHeight(inputEl, draft)
+const lastAnswer = computed(() => [...props.messages].reverse().find(m => m.role === "assistant" && !m.error)?.content ?? "")
+const portraitBusy = computed(() => props.portraitLayout && (props.typing || props.chatStreaming || props.touchStreaming))
 const chatOpen = defineModel<boolean>("chatOpen", {required: true})
 const imageMenu = defineModel<boolean>("imageMenu", {required: true})
 const pendingImage = defineModel<PendingImage | null>("pendingImage", {required: true})
 const emit = defineEmits<{
 	openHistory: []
+	jump: [id: string]
+	configure: []
 	toggleHistory: []
 	stopGenerate: []
 	stopSpeech: []
 	latest: []
 	scrollHistory: [event: Event]
 	cancelQueued: [id: string]
+	retryQueued: [id: string]
+	retrySave: []
+	lookHere: []
+	returnRadio: []
 	recallContinuation: []
 	removeDiary: []
+	removeMaterial: []
 	composerFocus: []
 	composerBlur: []
 	inputEnter: [event: KeyboardEvent]
@@ -150,6 +208,18 @@ const emit = defineEmits<{
 	bookmarks: [candidate: ChatBookmark | null]
 	send: []
 }>()
+const pictures = ref(false)
+const hasNote = ref(false)
+const height = useHistoryHeight(chatOpen, () => emit("toggleHistory"))
+const {level} = height
+watch(imageMenu, (open, _, cleanup) => {
+	pictures.value = false
+	hasNote.value = false
+	if (!open) return
+	let valid = true
+	cleanup(() => { valid = false })
+	void canResumeContinuation().then(found => { if (valid) hasNote.value = found })
+})
 const scrollElement = ref<HTMLElement | null>(null)
 const latestMessage = computed(() => props.messages[props.messages.length - 1])
 const streaming = () => props.chatStreaming || props.touchStreaming
@@ -159,31 +229,55 @@ const visibleReply = useReplyReveal(
 	() => latestMessage.value,
 )
 const visiblePreview = useReplyReveal(() => props.portraitReply, () => !chatOpen.value && streaming())
+const initialReply = ref<string>()
+watch(() => props.typing || streaming(), busy => {
+	initialReply.value = busy ? latestMessage.value?.id : undefined
+}, {flush: "sync"})
+const waiting = computed(() => (props.typing || streaming()) && (
+	latestMessage.value?.role !== "assistant" || latestMessage.value.id === initialReply.value ||
+	!bubbleText(chatOpen.value ? visibleReply.value : visiblePreview.value).trim()))
 watch(visibleReply, () => {
 	const el = scrollElement.value
 	if (el && chatOpen.value && props.followingChat) el.scrollTop = el.scrollHeight
 }, {flush: "post"})
-const locateMessage = (id: string) => {
+const locateMessage = (id: string, segment?: number) => {
 	const el = Array.from(scrollElement.value?.querySelectorAll<HTMLElement>("[data-message-id]") ?? []).find(el => el.dataset.messageId === id)
 	el?.focus({preventScroll: true})
-	el?.scrollIntoView({block: "center"})
+	const target = segment === undefined ? el : el?.querySelectorAll<HTMLElement>(".bubble")[segment] ?? el
+	target?.scrollIntoView({block: "center"})
+	if (target && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+		target.animate?.([{backgroundColor: "#ffc96155", transform: "translateY(5px)"}, {backgroundColor: "transparent", transform: "none"}], {duration: 720})
+	}
 }
-defineExpose({scrollElement, locateMessage})
+function backMenu() {
+	if (!imageMenu.value || !pictures.value) return false
+	pictures.value = false
+	return true
+}
+defineExpose({scrollElement, locateMessage, backMenu, focusComposer: () => inputEl.value?.focus()})
 const canBookmark = (m: ChatMsg) => m.role === "assistant" && !!m.id && !m.error &&
 	!((props.chatStreaming || props.touchStreaming) && props.messages[props.messages.length - 1] === m)
 const bookmark = (m: ChatMsg, segment: number, text: string) => {
 	if (props.panelOpen || !canBookmark(m) || !m.id) return
-	emit("bookmarks", {messageId: m.id, segment, text: bubbleText(text), ts: m.ts})
+	emit("bookmarks", {...replyCandidate(m, segment), text: bubbleText(text)})
 }
 let holdTimer: ReturnType<typeof setTimeout> | undefined
 let holdX = 0, holdY = 0
-const cancelHold = () => { clearTimeout(holdTimer); holdTimer = undefined }
+let held: HTMLElement | undefined
+const cancelHold = () => {
+	clearTimeout(holdTimer)
+	holdTimer = undefined
+	held?.classList.remove("press-ring")
+	held = undefined
+}
 const beginHold = (event: PointerEvent, m: ChatMsg, segment: number, text: string) => {
 	cancelHold()
 	if (!canBookmark(m) || !event.isPrimary || event.button !== 0) return
 	holdX = event.clientX
 	holdY = event.clientY
-	holdTimer = setTimeout(() => bookmark(m, segment, text), 550)
+	held = event.currentTarget as HTMLElement
+	held.classList.add("press-ring")
+	holdTimer = setTimeout(() => { cancelHold(); bookmark(m, segment, text) }, 550)
 }
 const moveHold = (event: PointerEvent) => {
 	if (holdTimer && Math.hypot(event.clientX - holdX, event.clientY - holdY) > 8) cancelHold()
@@ -285,6 +379,11 @@ const msgKey = (m: ChatMsg): number => {
 	font-size: 12px;
 }
 .bubble-wrap.assistant .bubble.typing { color: var(--fg-3); }
+.reply-alternatives { font-size: .9em; color: var(--fg); padding: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.reply-alternatives summary { color: var(--accent); cursor: pointer; }
+.chat-head { flex-wrap: wrap; }
+.chat-input textarea { resize: none; max-height: min(25vh, 132px); line-height: 1.45; font-family: inherit; }
+.keyboard-open .chat-tool-hint, .keyboard-open .chat-tools > .poke { display: none; }
 .chat-tools {
 	display: flex;
 	align-items: center;
@@ -440,7 +539,7 @@ const msgKey = (m: ChatMsg): number => {
 		backdrop-filter: blur(var(--ui-blur-chip));
 		box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
 	}
-	.chat-input input {
+	.chat-input textarea {
 		min-height: 42px;
 		padding: 8px 10px;
 		box-sizing: border-box;
@@ -479,7 +578,7 @@ const msgKey = (m: ChatMsg): number => {
 		overflow-wrap: break-word;
 		line-break: strict;
 	}
-	.portrait-reply-text { display: block; max-width: min(80vw, 520px); }
+
 	.portrait-reply.ai-enter-from, .portrait-reply.ai-leave-to { transform: translateX(-50%) translateY(8px); }
 }
 
@@ -488,7 +587,45 @@ const msgKey = (m: ChatMsg): number => {
 	.chat-history { height: min(28vh, 120px); }
 	.portrait-reply { bottom: calc(100% + 8px); }
 }
+.material-preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20vh; overflow-y: auto; }
 @media (prefers-reduced-motion: reduce) {
 	.chat-panel, .chat-panel *, .chat-panel *::after { animation-duration: 0s !important; transition-duration: 0s !important; }
 }
+.chat-panel { overflow: visible; }
+.chat-panel.portrait-chat {
+	max-height: calc(100vh - var(--chat-keyboard-inset, 0px) - 40px - env(safe-area-inset-top, 0px));
+	.history-toggle { touch-action: none; width: 88px; height: 44px; }
+	.chat-history { transition: height .23s ease; background: rgba(12,27,43,.54); }
+	.chat-history[data-height="1"] { height: 49vh; }
+	.chat-history[data-height="2"] { height: 88vh; background: rgba(12,27,43,.9); }
+	&.keyboard-open .chat-history { max-height: calc(100vh - var(--chat-keyboard-inset, 0px) - 154px); }
+	.chat-head .x, .queue-hint { font-size: 13px; }
+	.chat-head .x { min-height: 38px; }
+	.chat-head { max-height: 94px; overflow-y: auto; touch-action: pan-y; }
+	.portrait-reply { background-color: rgba(17,35,51,.72); }
+}
+.chat-panel .chat-input {
+	position: relative; border: 0; box-shadow: inset 0 0 0 1px #dff7ff2b; align-items: center;
+	background-color: rgba(19,37,53,.76); border-radius: var(--ui-radius-ctl); padding: 7px; gap: 4px; flex-shrink: 0;
+	&:focus-within { box-shadow: inset 0 0 0 1px #89dfd990, 0 5px 18px #04132045; }
+	textarea { border: 0; background: transparent; box-shadow: none; padding-inline: 7px; }
+	svg { display: block; width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+	.send, .composer-more > button { display: grid; place-items: center; min-width: 44px; min-height: 44px; padding: 0 9px; }
+	.send:not(.stop) { background: #82ded0; color: #0a3240; }
+	.send.stop { background: #433440; color: #ffd8d3; }
+	.composer-more { position: static; }
+	.chat-tool svg { transition: transform .22s; }
+	.chat-tool[aria-expanded=true] svg { transform: rotate(45deg); }
+	.composer-more .image-menu {
+		display: grid; grid-template-columns: 1fr 1fr; gap: 4px; width: min(100%, 320px); box-sizing: border-box;
+		left: auto; right: 0; padding: 8px; transform-origin: calc(100% - 76px) bottom;
+		max-height: min(230px, calc(100vh - var(--chat-keyboard-inset, 0px) - 115px));
+		button { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 5px; min-height: 50px; background: #b9eaff0d; }
+		svg { color: #90ddd7; width: 19px; }
+		.wide { grid-column: span 2; color: var(--accent); }
+	}
+}
+.setup-link { align-self: center; min-height: 37px; padding: 5px 12px; color: #a2e5e5; background: #102236de; font-size: 13px; }
+.tools-enter-active, .tools-leave-active { transition: transform .22s, opacity .15s; }
+.tools-enter-from, .tools-leave-to { transform: scale(.86); opacity: 0; }
 </style>

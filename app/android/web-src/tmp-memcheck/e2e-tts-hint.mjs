@@ -1,7 +1,7 @@
 /* E2E: 验证千问 CosyVoice "音色"相关的配置保护在真实浏览器 + 真实调用路径下的行为。
 
    规格 (2026-09-22 第四次修订):
-     本项目一律使用用户自己克隆的专属音色, 不用任何系统音色。
+     千问 4 可用系统音色，旧版继续支持克隆音色。
        - empty: 音色留空                    → **确定**失败, 本地就拦下 (不发请求)
        - model: 音色是为**别的模型**克隆的   → 只是**提示**(设置页红字), **不拦**(fail-open)
          理由: 归属是从 settings 记录 / 音色名前缀推出来的, 属于推断 —— 推错就会把本来能用的
@@ -14,7 +14,7 @@
      A5-A7   切到别的模型 → 提示不匹配 + 下拉标「当前模型不可用」
      A8-A9b  fail-open: 不匹配时仍发请求, 请求里是当前模型; 报的是桥的回应而非本地提示
      A10     切模型后 settings.json 立即落盘 (不再依赖「保存设置」按钮)
-     A11-A13 切回则不提示 / 清空则提示「不使用系统音色」/ 空音色时 8 个模型逐个都提示
+     A11-A13 切回则不提示 / 清空则提示「请选择当前模型的音色」/ 空音色时 所有模型逐个都提示
      A14-A15 对照: 空音色仍然本地拦下, 桥未被调用
      B1-B3   旧数据 (string[]) 靠音色 id 前缀回填归属, 也拿到跨模型提示
      C1-C6   认不出归属的旧数据: 不误报, 且确实走到发请求 (能核对 model)
@@ -22,31 +22,30 @@
 
    预置设置: harness 的 ?seed=<base64url(JSON)>。
    运行: node tmp-memcheck/e2e-tts-hint.mjs  (需 harness 在 8123) */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
+import {createCdpReplies} from "../scripts/testing/cdp-replies.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9377
 const profile = mkdtempSync(join(tmpdir(), "nori-tts-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
 	"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 
-const ALL_MODELS = ["cosyvoice-v3.5-plus", "cosyvoice-v3.5-flash", "cosyvoice-v3-plus", "cosyvoice-v3-flash",
+const ALL_MODELS = ["qwen-audio-4-tts", "qwen-audio-3.1-tts-plus", "cosyvoice-v3.5-plus", "cosyvoice-v3.5-flash", "cosyvoice-v3-plus", "cosyvoice-v3-flash",
 	"cosyvoice-v2", "qwen-audio-3.1-tts-flash", "qwen-audio-3.0-tts-plus", "qwen-audio-3.0-tts-flash"]
 
 let id = 0
-const pending = new Map()
+const replies = createCdpReplies(25000)
 let ws
 const send = (method, params = {}, sessionId) => {
 	const m = ++id
 	ws.send(JSON.stringify({id: m, method, params, ...(sessionId ? {sessionId} : {})}))
-	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
-	})
+	return replies.wait(m, method)
 }
 const results = []
 const check = (name, cond, detail = "") => {
@@ -77,7 +76,7 @@ const fieldIn = (secTitle, label) => `(() => {
 	}
 	return null;
 })()`
-const SEC = "千问 CosyVoice 配置"
+const SEC = "千问语音 / CosyVoice 配置"
 const OPSEC = "操作"
 
 try {
@@ -85,7 +84,7 @@ try {
 	await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
 	ws.onmessage = (ev) => {
 		const m = JSON.parse(ev.data)
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+		replies.receive(m)
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
 	const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true})
@@ -149,7 +148,7 @@ try {
 	const opMsg = `(() => {
 		const t = [...document.querySelectorAll(".tts-sec-title")].find(x => x.textContent.trim() === ${JSON.stringify(OPSEC)});
 		if (!t) return "NO_SEC";
-		const h = t.parentElement.querySelector(".hint");
+		const h = t.parentElement.querySelector(".hint.bad, .hint.ok");
 		return h ? h.textContent.trim() : "";
 	})()`
 	/* 读回假桥里落盘的 settings.json —— 用来验证"改动是否真的持久化" */
@@ -224,23 +223,36 @@ try {
 	await sleep(400)
 	check("A11 把模型切回原模型 → 提示消失", (await evalJs(hintText)) === "", JSON.stringify(await evalJs(hintText)))
 
+	await evalJs(setModel("qwen-audio-4-tts"))
+	await sleep(800)
+	check("千问 4 加载系统音色并自动保存", await evalJs(persisted("cosyVoice")) === "longanlingxin_v4" &&
+		await evalJs(`document.querySelectorAll('select[aria-label="千问音色"] optgroup option').length`) === 33)
+	await evalJs(clearBridgeMark)
+	await evalJs(clickTest)
+	await sleep(500)
+	check("千问 4 试听传入对应模型和音色", await evalJs('window.__noriCosyLast?.model === "qwen-audio-4-tts" && window.__noriCosyLast.voice === "longanlingxin_v4"'))
+	await evalJs(setModel("cosyvoice-v3-flash"))
+	await sleep(700)
+	check("切回旧型号恢复上次的音色", await evalJs(persisted("cosyVoice")) === "typed_only_voice")
+
 	/* 清空音色 → 换成"未设置音色"那一类 */
 	await evalJs(setVoice(""))
 	await sleep(400)
 	const hA3 = await evalJs(hintText)
-	check("A12 清空音色 → 提示变为「不使用系统音色」",
-		typeof hA3 === "string" && hA3.includes("不使用系统音色"), JSON.stringify(hA3))
+	check("A12 清空音色 → 提示变为「请选择当前模型的音色」",
+		typeof hA3 === "string" && hA3.includes("请选择当前模型的音色"), JSON.stringify(hA3))
 
 	/* 空音色 + 逐个模型: 都该提示 */
 	let allHint = true
 	const missed = []
 	for (const m of ALL_MODELS) {
 		await evalJs(setModel(m))
+		await evalJs(setVoice(""))
 		await sleep(180)
 		const t = await evalJs(hintText)
-		if (!(typeof t === "string" && t.includes("不使用系统音色"))) { allHint = false; missed.push(`${m}=${JSON.stringify(t)}`) }
+		if (!(typeof t === "string" && t.includes("请选择当前模型的音色"))) { allHint = false; missed.push(`${m}=${JSON.stringify(t)}`) }
 	}
-	check("A13 音色为空时, 8 个模型逐个都要提示", allHint, missed.join(", "))
+	check("A13 音色为空时, 所有模型逐个都要提示", allHint, missed.join(", "))
 
 	/* 与 fail-open 形成对照: 音色留空是**确定**的失败, 所以仍然本地拦下 (不发请求) */
 	await evalJs(clearBridgeMark)
@@ -249,8 +261,8 @@ try {
 	const msgA4 = await evalJs(opMsg)
 	check("A14 音色留空时点「测试并试听」→ 本地就拦下 (桥未被调用)",
 		(await evalJs(bridgeReached)) === false, JSON.stringify(await evalJs(bridgeReached)))
-	check("A15 且报的是「不使用系统音色」",
-		typeof msgA4 === "string" && msgA4.includes("不使用系统音色"), JSON.stringify(msgA4))
+	check("A15 且报的是「请选择当前模型的音色」",
+		typeof msgA4 === "string" && msgA4.includes("请选择当前模型的音色"), JSON.stringify(msgA4))
 
 	/* ============ 场景 B: 旧数据 string[] + id 带模型前缀 (前缀回填) ============ */
 	const LEGACY = "cosyvoice-v3-flash-myvoice-legacy"
@@ -310,6 +322,7 @@ try {
 	const passed = results.filter(r => r.cond).length
 	console.log(`\n${passed}/${results.length} passed`)
 	if (passed !== results.length) process.exitCode = 1
+	replies.clear()
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
 	await sleep(300)

@@ -36,7 +36,7 @@ export interface DiaryResult {code: DiaryCode; message: string; draft?: DiaryDra
 export interface DiaryDraft {entry: DiaryEntry; expected: string; sourceItems?: readonly SourceEntry[]}
 export interface DiaryMaterial {system: string; material: string}
 export type DiaryLlm = (system: string, material?: string, prepare?: () => DiaryMaterial) => Promise<string>
-interface SourceEntry {id?: string; ts: number; content: string; role: "user" | "assistant"}
+interface SourceEntry {id?: string; revision?: number; ts: number; content: string; role: "user" | "assistant"}
 class DiarySourceError extends Error {
 	constructor(readonly code: "no_source" | "read_blocked", message: string) { super(message) }
 }
@@ -77,7 +77,7 @@ const validDate = (v: unknown): v is string => {
 }
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0
 const moodValid = (v: unknown): v is DiaryMood => DIARY_MOODS.includes(v as DiaryMood)
-const parseStore = (raw: string): DiaryStore => {
+export const parseStore = (raw: string): DiaryStore => {
 	const p = JSON.parse(raw.replace(/^\uFEFF/, ""))
 	if (!p || !Array.isArray(p.entries)) throw new Error("日记文件格式损坏，已暂停写入")
 	if (p.schemaVersion !== undefined && p.schemaVersion !== 1 && p.schemaVersion !== 0) throw new Error("日记来自较新版本，请先更新应用")
@@ -189,6 +189,7 @@ const normalizeSource = (v: unknown): SourceEntry | null => {
 	const m = v as ChatMsg
 	if (!m || !finite(m.ts) || m.ts <= 0 || !validDate(diaryDay(m.ts)) || !["user", "assistant"].includes(m.role ?? "user") || typeof m.content !== "string" || !m.content.trim() || m.error || m.placeholder || /^⚠/.test(m.content)) return null
 	return {id: typeof m.id === "string" && m.id ? m.id : undefined,
+		revision: typeof m.revision === "number" && Number.isSafeInteger(m.revision) && m.revision > 0 ? m.revision : undefined,
 		ts: m.ts, content: m.content, role: m.role === "assistant" ? "assistant" : "user"}
 }
 const mergeSources = (items: unknown[]): SourceEntry[] => {
@@ -197,7 +198,12 @@ const mergeSources = (items: unknown[]): SourceEntry[] => {
 		const m = normalizeSource(v)
 		if (!m) continue
 		const key = m.id ? `id:${m.id}` : `legacy:${m.ts}|${m.role}|${m.content}`
-		if (!map.has(key) || map.get(key)!.content.length < m.content.length) map.set(key, m)
+		const previous = map.get(key)
+		// A retry may follow an edit. Only streaming replies grow within one revision.
+		const version = m.revision ?? 0
+		const previousVersion = previous?.revision ?? 0
+		if (!previous || version > previousVersion || (version === previousVersion &&
+			m.role === "assistant" && previous.content.length < m.content.length)) map.set(key, m)
 	}
 	return [...map.values()].sort((a, b) => a.ts - b.ts || a.role.localeCompare(b.role))
 }

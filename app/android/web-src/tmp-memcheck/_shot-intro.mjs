@@ -2,12 +2,13 @@
  * 运行: node tmp-memcheck/_shot-intro.mjs   (需 harness 在 8123)
  * 产物: tmp-memcheck/_shot-intro-1..4.png
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join, resolve} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9452
 const profile = mkdtempSync(join(tmpdir(), "nori-intro-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,

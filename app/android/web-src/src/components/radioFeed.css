@@ -1,0 +1,100 @@
+.newsroom { color: var(--px-text); text-align: left; }
+.channels, form, footer, .card-top, .source-row, .source-state {
+	display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.newsroom :deep(button), .newsroom input {
+	font: inherit; color: inherit; background: var(--px-panel); font-size: 13px;
+	border: 1px solid var(--ui-line-c); border-radius: var(--ui-radius-ctl);
+	min-height: 38px; box-sizing: border-box; padding: 7px 12px; cursor: pointer;
+}
+.newsroom :deep(button:active:not(:disabled)) { transform: translateY(1px); }
+.newsroom :deep(button:disabled) { opacity: 0.55; cursor: default; }
+.newsroom :deep(button:focus-visible), input:focus-visible, summary:focus-visible {
+	outline: 2px solid var(--px-hilite); outline-offset: 2px;
+}
+.newsroom :deep(button[aria-pressed="true"]), .newsroom :deep(.compare:not(:disabled)), .newsroom .read {
+	color: var(--px-bg); background: var(--px-cyan); border-color: var(--px-cyan); font-weight: 600;
+}
+.channels button {
+	min-height: 36px; border-radius: var(--ui-radius-pill); background: transparent;
+	border-color: transparent; padding: 5px 11px; color: var(--fg-2); font-size: 14px;
+}
+.channels .sync { margin-left: auto; color: var(--px-cyan); padding-inline: 4px; font-size: 13px; }
+form { margin: 10px 0 0; }
+.newsroom input { min-width: 124px; flex: 1; cursor: text; font-size: 14px; min-height: 42px; }
+.source-row { justify-content: space-between; align-items: flex-start; margin: 2px 0 6px; }
+.sources { flex: 1; min-width: 0; color: var(--px-grey); font-size: 12px; }
+.sources summary { padding: 10px 0; cursor: pointer; }
+.sources[open] { flex-basis: 100%; }
+.sources[open] + .order { margin-left: auto; }
+.source-state {
+	justify-content: space-between; padding: 8px 0;
+	border-top: 1px solid var(--ui-line-c-soft);
+}
+.source-state b { margin-right: 8px; color: var(--px-text); }
+.source-state small { display: block; font-size: 12px; margin-top: 4px; }
+.source-state button { min-height: 34px; padding-block: 5px; }
+.newsroom .order { padding: 4px 0; font-size: 12px; color: var(--fg-2); background: none; border: none; }
+.meta span { display: block; font-size: 12px; color: var(--fg-2); margin: 0 0 10px; }
+.meta .warn, .warn { color: var(--px-hilite); }
+.empty, .end {
+	padding: 20px; text-align: center; color: var(--px-grey); font-size: 14px;
+}
+.empty { background: var(--px-panel); border: 1px dashed var(--ui-line-c); border-radius: var(--ui-radius-card); }
+.feed-list { display: flex; flex-direction: column; gap: 12px; }
+.feed-card {
+	padding: 12px 16px 14px; background: var(--px-panel);
+	border: 1px solid var(--ui-line-c); border-radius: var(--ui-radius-card);
+	box-shadow: var(--ui-shadow); overflow-wrap: anywhere;
+}
+.card-top { justify-content: space-between; margin-bottom: 5px; }
+.card-top small { flex: 1 1 45%; font-size: 12px; color: var(--px-cyan); }
+.card-top .follow {
+	font-size: 12px; color: var(--fg-2); background: var(--px-bg);
+	border: 1px solid var(--ui-line-c-soft); border-radius: var(--ui-radius-pill);
+	padding: 4px 9px; min-height: 32px; overflow-wrap: anywhere;
+}
+h3 { margin: 6px 0; font-size: 17px; line-height: 1.45; }
+.newsroom .headline {
+	text-align: left; display: block; width: 100%; font: inherit; padding: 0;
+	min-height: 0; background: transparent; border: none; overflow-wrap: anywhere;
+}
+.feed-card p {
+	font-size: 14px; color: var(--fg-2); line-height: 1.65; margin: 0;
+	display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+footer { margin-top: 14px; }
+footer button { min-height: 36px; padding: 5px 10px; }
+footer .save { margin-left: auto; }
+.newsroom .make { color: var(--px-cyan); border-color: var(--px-cyan); }
+.newsroom .updates, .newsroom .more {
+	width: 100%; color: var(--px-cyan); background: var(--px-panel); padding: 10px; margin-bottom: 12px;
+}
+.newsroom .more { margin-top: 16px; }
+@media (max-width: 380px) {
+	.channels { gap: 3px; }
+	.channels button { padding: 5px 7px; }
+	.feed-card { padding-inline: 12px; }
+	footer button { padding-inline: 9px; }
+}
+.choices, .bookmark { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; padding-top: 7px; }
+.newsroom .choices button, .newsroom .bookmark button, .newsroom .meta button {
+	padding: 4px 0; font-size: 12px; min-height: 31px; border: 0; background: transparent; color: var(--fg-2);
+}
+.newsroom .choices button[aria-pressed=true], .newsroom .meta button { color: var(--px-cyan); background: transparent; }
+.choices details { font-size: 12px; color: var(--fg-2); cursor: pointer; margin-left: auto; }
+.choices details[open] { width: 100%; }
+.choices details button { margin-right: 12px; }
+.bookmark { margin-bottom: 10px; padding-top: 0; border-bottom: 1px solid var(--ui-line-c-soft); }
+.newsroom .bookmark button:first-child { color: var(--px-cyan); text-align: left; }
+.newsroom .bookmark button + button { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; min-width: 90px; flex: 1; text-align: left; }
+.bookmark small { color: var(--fg-2); font-size: 12px; }
+.feed-card summary { font-size: 12px; color: var(--fg-2); cursor: pointer; }
+.daily {
+	margin: 0 0 10px; padding: 10px 12px; border-radius: var(--ui-radius-card);
+	background: var(--px-panel); border: 1px solid var(--ui-line-c-soft); font-size: 13px;
+}
+.daily summary { cursor: pointer; color: var(--px-cyan); font-weight: 600; }
+.daily p { overflow-wrap: anywhere; line-height: 1.5; }
+.daily small { display: block; color: var(--fg-2); margin-top: 6px; }
+.article-link small { color: var(--px-cyan); font-size: 12px; white-space: nowrap; }

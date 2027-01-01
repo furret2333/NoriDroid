@@ -8,8 +8,21 @@ const database = () => connection ??= new Promise<IDBDatabase>((resolve, reject)
 		request.result.createObjectStore("episodes", {keyPath: "id"})
 		request.result.createObjectStore("audio")
 	}
-	request.onsuccess = () => resolve(request.result)
-	request.onerror = () => { connection = undefined; reject(Error("无法打开本机电台档案")) }
+	let failed = false
+	request.onsuccess = () => {
+		const db = request.result
+		if (failed) { db.close(); return }
+		db.onversionchange = () => { db.close(); connection = undefined }
+		resolve(db)
+	}
+	const fail = () => {
+		if (failed) return
+		failed = true
+		connection = undefined
+		reject(Error("无法打开本机电台档案，请检查空间并关闭其他窗口"))
+	}
+	request.onerror = fail
+	request.onblocked = fail
 })
 const transaction = async <Result>(stores: string[], mode: IDBTransactionMode, run: (tx: IDBTransaction) => IDBRequest<Result>) => {
 	const tx = (await database()).transaction(stores, mode)
@@ -29,3 +42,5 @@ export const deleteEpisode = (id: string) => transaction(["episodes", "audio"], 
 	tx.objectStore("audio").delete(IDBKeyRange.bound([id, 0], [id, Infinity]))
 	return tx.objectStore("episodes").delete(id)
 })
+
+export {database as radioDatabase}

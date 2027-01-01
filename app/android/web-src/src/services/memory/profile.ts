@@ -1,19 +1,21 @@
 import {isActiveMemory, normalizeForCompare, selfFact, type MemoryItem} from "./core"
-import {factualClauses, type EvidenceMessage} from "./evidence"
+import {experienceProof, factualClauses, matchesFactSource, type EvidenceMessage, type FactSource} from "./evidence"
+import {quotedPreference, quotedPreferenceKey} from "./factText"
 import {textMentionsMemory} from "./lifecycle"
 import {selfQueryFactKey} from "./subjects"
+import {sharedExperience, temporaryPeriod} from "./events"
 
 export type ProfileScope = "address" | "background" | "communication" | "preference" | "goal" | "experience"
 
+type ArchivedExperience = {id: string; ts: number; role: "user"; content: string; archived: true}
 type ProfileEntry<Message extends EvidenceMessage> = {
 	memory: MemoryItem
-	source: Message | null
+	source: Message | ArchivedExperience | null
 	scope: ProfileScope
 }
 
 const preferenceStatement = /^(我)?(不喜欢|喜欢|讨厌|反感|最喜欢|最爱)\s*(\S.*)$/
 const communicationStyle = /^(?:我)?喜欢(?:你)?(?:简洁|简短|直接|详细|委婉|口语化|分点)(?:地)?(?:的)?(?:回答|回复|说明|解释)$/
-const sharedExperience = /^(?:去年|上次|昨天|之前|曾经|那次)?(?:我和(?:你|Nori|诺里)|我们一起|咱俩)(?:一起)?(?:完成了|做完了|解决了|参加了|试过|去过|聊过|看过|做了|玩过|排查了).+/iu
 const factStatement = (text: string, historical = false): string | null => {
 	const statement = text.trim().replace(/[。！!]+$/, "")
 	if (/[，,。！？!?；;\n“”「」『』"'‘’：:]/.test(statement)) return null
@@ -36,6 +38,15 @@ const personalFact = (text: string) => {
 
 const classify = (memory: MemoryItem): {scope: ProfileScope; key: string; fromSource: (text: string) => boolean} | null => {
 	if (memory.type === "preference") {
+		const fact = personalFact(memory.content)
+		if (fact?.key === "self:favorite-film") return {scope: "preference", key: fact.key, fromSource: text =>
+			factualClauses(text).some(clause => {
+				const source = personalFact(clause)
+				return /^(?:(?:请)?记住[：:\s]*)?我/.test(clause) && source?.key === fact.key && source.value === fact.value
+			})}
+		const title = quotedPreferenceKey(memory.content)
+		if (title) return {scope: "preference", key: title, fromSource: text => factualClauses(text)
+			.some(clause => quotedPreference(clause)?.self && quotedPreferenceKey(clause) === title)}
 		const key = preferenceKey(memory.content, false)
 		if (key) return {scope: communicationStyle.test(factStatement(memory.content)!) ? "communication" : "preference",
 			key, fromSource: text => preferenceKey(text, true) === key}
@@ -49,21 +60,29 @@ const classify = (memory: MemoryItem): {scope: ProfileScope; key: string; fromSo
 	}
 	if (memory.type === "event") {
 		const statement = factStatement(memory.content, true)
-		if (statement && sharedExperience.test(statement)) {
+		if (statement && sharedExperience(statement, memory.sourceKind === "manual")) {
 			const key = normalizeForCompare(statement)
 			return {scope: "experience", key, fromSource: text => {
-				const source = factStatement(text, true)
-				return !!source && /我和(?:你|Nori|诺里)|咱俩/iu.test(source) && normalizeForCompare(source) === key
+				return factualClauses(text, true).some(source => sharedExperience(source) && normalizeForCompare(source) === key)
 			}}
 		}
 	}
 	return null
 }
 
+export const archivedExperience = (source: FactSource, content: string, proofs: ReadonlySet<string>): ArchivedExperience | undefined => {
+	if (!source.ts || !source.textVersion || source.textVersion === "conflict" || !sharedExperience(content)) return
+	if (source.ranges?.some(range => proofs.has(experienceProof(source, range, content)))) {
+		return {id: source.id, ts: source.ts, role: "user", content, archived: true}
+	}
+}
+
 export const deriveProfile = <Message extends EvidenceMessage>(
 	memories: readonly MemoryItem[], messages: readonly Message[],
+	archive?: (source: FactSource, content: string) => ArchivedExperience | undefined,
 ): ProfileEntry<Message>[] => {
-	const active = memories.filter(memory => isActiveMemory(memory) && !memory.deletedAt && !memory.goalOutcome)
+	const active = memories.filter(memory => isActiveMemory(memory) && !memory.deletedAt && !memory.goalOutcome &&
+		!temporaryPeriod(memory.content))
 	const users = new Map(messages.filter(message => message.id && message.role === "user" && message.origin !== "touch")
 		.map(message => [message.id, message]))
 	const singleValues = new Map<string, string>()
@@ -84,16 +103,24 @@ export const deriveProfile = <Message extends EvidenceMessage>(
 		}
 		const fact = classify(memory)
 		if (!fact || conflicts.has(fact.key) || shown.has(fact.key)) continue
-		const record = (source: Message | null): void => {
+		const record = (source: Message | ArchivedExperience | null): void => {
 			entries.push({memory, source, scope: fact.scope})
 			shown.add(fact.key)
 		}
 		if (memory.sourceKind === "manual") record(null)
-		else if (memory.sourceKind === "rule" || memory.sourceKind === "llm") for (const evidence of memory.sourceMessages ?? []) {
-			const source = users.get(evidence.id)
-			if (!source || (evidence.ts !== undefined && evidence.ts !== source.ts) || !fact.fromSource(source.content)) continue
-			record(source)
-			break
+		else if (memory.sourceKind === "rule" || memory.sourceKind === "llm") {
+			const sources = memory.sourceMessages ?? []
+			const live = sources.find(source => {
+				const message = users.get(source.id)
+				return message && matchesFactSource(source, message) && fact.fromSource(message.content)
+			})
+			if (live) record(users.get(live.id)!)
+			else if (archive && fact.scope === "experience") for (const source of sources) {
+				const fragment = archive(source, memory.content)
+				if (!fragment) continue
+				record(fragment)
+				break
+			}
 		}
 	}
 	return entries

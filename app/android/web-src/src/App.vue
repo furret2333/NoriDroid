@@ -1,7 +1,8 @@
 <template>
 	<div
+		ref="stageRoot"
 		class="stage-root"
-		:class="[uiSoft ? 'ui-soft' : 'ui-tide', {portrait: portraitLayout, 'keyboard-open': keyboardOpen}]"
+		:class="[uiSoft ? 'ui-soft' : 'ui-tide', stageTodClass, {portrait: portraitLayout, 'keyboard-open': keyboardOpen}]"
 		:style="{'--chat-keyboard-inset': keyboardInset + 'px'}"
 		@pointerdown="closeChatMenusOutside"
 		@touchstart.passive="onTouchStart"
@@ -25,12 +26,12 @@
 
 		<!-- 番茄钟悬浮窗 (拖拽移动 / 右下角缩放 / 可折叠; 组件根截断 pointer 事件, 不惊动摸头与双指手势) -->
 		<PomodoroWidget
-			v-if="pomoWidgetOn && pomo.phase !== 'idle' && panel !== 'pomo' && panel !== 'pomoStats'"
+			v-if="!studyOpen && pomoWidgetOn && pomo.phase !== 'idle' && panel !== 'pomo' && panel !== 'pomoStats'"
 			:model="pomodoroModel" />
 
 
 
-		<div ref="l2dHost" class="l2d-host"></div>
+		<div ref="l2dHost" class="l2d-host" :class="{changing: loading}"></div>
 
 
 		<transition name="fade">
@@ -39,9 +40,9 @@
 
 
 		<transition name="ai">
-			<div v-if="!portraitLayout && aiBubble" class="ai-bubble">
+			<div v-if="!portraitLayout && !panel && !chatOpen && (portraitReply || aiBubble)" class="ai-bubble">
 				<div class="ai-bubble-head"><span class="ai-bubble-dot"></span>Nori</div>
-				<div class="ai-bubble-txt">{{ aiBubble }}</div>
+				<ReplyPreview class="ai-bubble-txt" :text="portraitReply || aiBubble" :source="landscapeSource" @click="landscapeSource ? jumpToBookmark(landscapeSource) : openPortraitHistory()" />
 			</div>
 		</transition>
 
@@ -50,7 +51,7 @@
 				type="button"
 				class="tag"
 				:class="{locked: canvasLocked}"
-				:title="canvasLocked ? '点击选择模型；长按或按空格解锁画布' : '点击选择模型；长按或按空格锁定画布'"
+				:title="canvasLocked ? '点击选择形象；长按或按空格解锁画布' : '点击选择形象；长按或按空格锁定画布'"
 				@pointerdown="onModelTagDown"
 				@pointermove="onModelTagMove"
 				@pointerup="cancelModelTagPress()"
@@ -61,62 +62,66 @@
 				@keyup.space.prevent
 				@click="onModelTagClick"
 			>
-				<span>{{ currentModel?.name ?? "—" }}</span>
-				<span class="tag-hint">{{ canvasLocked ? '已锁定 · 长按解锁' : '长按锁定画布' }}</span>
+				<span>{{ ready ? (currentModel?.name || currentModelId || "选择形象") : "选择形象" }}</span>
+				<span class="tag-hint">{{ canvasLocked ? '已锁定 · 长按解锁' : '长按锁定' }}</span>
 			</button>
+			<button v-if="!panel && (bgmPlaying || musicNeedsResume)" class="stage-music" :aria-label="bgmQuickActionLabel" @click="onBgmQuickToggle">{{ musicNeedsResume ? '▶' : 'Ⅱ' }} 音乐</button>
 			<div v-if="error" class="err" @click="error = ''">{{ error }} ✕</div>
 			<div v-else-if="loading" class="loading">{{ loadingMsg }}</div>
+			<StageLivePill v-else
+				:radio-active="radio.active" :radio-buffering="radio.state === 'buffering'"
+				:radio-job="radio.job" :radio-format="radio.selected?.format ?? radio.format"
+				:radio-title="radio.selected?.title ?? radio.title"
+				:pomo-phase="pomoWidgetOn ? 'idle' : pomo.phase" :pomo-paused="pomo.paused" :pomo-time="pomoFmt"
+				:mem-organizing="memoryPanel.memOrganizing"
+				@open="openPanel($event)" @pause-radio="radio.pause()" />
 		</div>
 
 
-		<RadioPage v-if="panel === 'radio' || radio.job" v-show="panel === 'radio'" :radio="radio" @source="openExternalUrl" @feedback="!quietActive() && !pomoQuietHeld && playSfx()" @close="panel = ''" />
+		<AudioRouteNotice v-if="audioInterrupted && !chatTools.silent && !studyOpen && (!panel || panel === 'tts')" @resume="resumeAudio" />
+		<RadioPage @discuss="previewDiscussion" v-if="panel === 'radio' || radio.job" v-show="panel === 'radio'" :radio="radio"
+			:audio-interrupted="audioInterrupted" :silent="chatTools.silent" @resume-audio="resumeAudio"
+			:focus-quiet="pomoQuietHeld" :quiet-mode="cfg.quietMode" @unsilence="chatTools.setSilent(false)"
+			@release-focus="pomoAction('quietRestore')" @disable-quiet="cfg.quietMode = 'off'; onQuietModeChange()"
+			:source-chat="sourceChat" @return-chat="jumpFromRadio"
+			@source="openExternalUrl" @feedback="!quietActive() && !pomoQuietHeld && playSfx()" @close="requestBack" />
 		<ChatPanel ref="chatPanelRef"
 			v-model:draft="draft" v-model:chat-open="chatOpen"
 			v-model:image-menu="imageMenu" v-model:pending-image="pendingImage"
 			:portrait-layout="portraitLayout" :keyboard-open="keyboardOpen"
-			:panel-open="!!panel" :portrait-reply="portraitReply"
+			:panel-open="!!panel" :portrait-reply="portraitReply" :portrait-reply-source="portraitReplySource"
 			:model-name="curModelName" :chat-streaming="chatStreaming"
 			:touch-streaming="touchStreaming" :speaking="speaking" :typing="typing"
 			:messages="messages" :chat-font-p-x="chatFontPX"
-			:bubble-width-num="bubbleWidthNum" :pending="pendingQueue" :following-chat="followingChat" :diary-reference="diaryReference"
+			:tools="chatTools" :history-failure="historyFailure" :radio-return="returning"
+			@retry-save="saveReplies" @retry-queued="retryQueued" @return-radio="openPanel('radio')"
+			:bubble-width-num="bubbleWidthNum" :pending="pendingQueue" :following-chat="followingChat" :diary-reference="diaryReference" :discussion="discussion" @remove-material="discussion = ''"
 			:model-ready="modelReady" :image-picking="imagePicking" :image-previews="imagePreviews"
-			@open-history="openPortraitHistory" @toggle-history="toggleChat"
+			@open-history="openPortraitHistory" @jump="jumpToBookmark" @configure="configureChat" @toggle-history="toggleChat"
 			@stop-generate="stopGenerate" @stop-speech="stopTTS"
 			@latest="scrollChatBottom" @scroll-history="onChatScroll" @cancel-queued="cancelQueued"
 			@recall-continuation="recallContinuation" @remove-diary="diaryReference = ''"
-			@composer-focus="onComposerFocus" @composer-blur="onComposerBlur"
+			@composer-focus="onComposerFocus(); stageCue('input')" @composer-blur="onComposerBlur"
 			@input-enter="onInputEnter" @choose-image="chooseImage"
-			@poke="pokeNori" @send="send" @focus-session="openFocusFromChat(draft, messages)" @bookmarks="openBookmarks" />
+			@look-here="lookPanel?.open()" @poke="pokeNori" @send="send" @focus-session="openFocusFromChat(draft, messages)" @bookmarks="openBookmarks" />
 
 		<div v-if="portraitLayout && !panel" v-show="sideRailOpen" class="side-rail-mask" @pointerdown.stop="sideRailOpen = false"></div>
 		<nav v-if="portraitLayout && !panel" class="side-rail" :class="{open: sideRailOpen}" aria-label="功能菜单" @pointerdown="onDockPress" @keydown.esc="sideRailOpen = false">
 			<button class="side-rail-handle" type="button" :aria-expanded="sideRailOpen" aria-controls="side-rail-items" :aria-label="sideRailOpen ? '收起功能菜单' : '展开功能菜单'" @click="sideRailOpen = !sideRailOpen; imageMenu = false">
 				<svg viewBox="0 0 24 24" aria-hidden="true" :class="{expanded: sideRailOpen}"><path d="m14 6-6 6 6 6" /></svg>
 			</button>
-			<div id="side-rail-items" v-show="sideRailOpen" class="side-rail-items">
-				<button v-for="item in portraitActions" :key="item.panel" class="side-action ripple" @click="item.panel === 'diary' ? openDiary() : openPanel(item.panel)">
-					<img :src="item.icon" alt="" draggable="false" /><span>{{ item.label }}</span>
-				</button>
-			</div>
+			<Transition name="rail">
+				<div id="side-rail-items" v-show="sideRailOpen" class="side-rail-items">
+					<button v-for="item in stageActions" :key="item.panel" class="side-action ripple" :class="{'study-entry': item.panel === 'study'}" @click="openPanel(item.panel)">
+						<img :src="item.icon" alt="" draggable="false" /><span>{{ item.label }}</span>
+					</button>
+				</div>
+			</Transition>
 		</nav>
 
 		<div class="dock" v-show="!portraitLayout && panel !== 'touch' && panel !== 'tts' && panel !== 'radio'" @pointerdown="onDockPress">
-			<button class="fab ripple" @click="openPanel('radio')"><img class="fab-ico" :src="DOCK_ICONS.radio" alt=""/><span class="fab-label">电台</span></button>
-			<button class="fab ripple" @click="openDiary">
-				<img class="fab-ico" :src="DOCK_ICONS.diary" alt="" draggable="false" />
-				<span class="fab-label">日记</span>
-			</button>
-			<button class="fab ripple" @click="openPanel('model')">
-				<img class="fab-ico" :src="DOCK_ICONS.model" alt="" draggable="false" />
-				<span class="fab-label">模型</span>
-			</button>
-			<button class="fab ripple" @click="openPanel('pomo')">
-				<img class="fab-ico" :src="DOCK_ICONS.pomo" alt="" draggable="false" />
-				<span class="fab-label">番茄</span>
-			</button>
-			<button class="fab ripple" @click="openPanel('settings')">
-				<img class="fab-ico" :src="DOCK_ICONS.settings" alt="" draggable="false" />
-				<span class="fab-label">设置</span>
+			<button v-for="item in stageActions" :key="item.panel" class="fab ripple" :class="{'study-entry': item.panel === 'study'}" @click="openPanel(item.panel)">
+				<img class="fab-ico" :src="item.icon" alt="" /><span class="fab-label">{{ item.label }}</span>
 			</button>
 			<button class="fab ripple" @click="toggleChat">
 				<img class="fab-ico" :src="DOCK_ICONS.chat" alt="" draggable="false" />
@@ -134,7 +139,7 @@
 			:touch-cooldown-text="touchCooldownText" :touch-editing-id="touchEditingId"
 			:can-undo="!!deletedTouch" :busy="touchReplyBusy()" :touch-bubble="touchBubble"
 			:touch-reply-preview="touchReplyPreview" :touch-streaming="touchStreaming" :box-style="boxStyle"
-			@close="closeTouchSettings" @pet-touch-setting="onPetTouchSetting" @custom-toggle="onTouchCustomToggle"
+			@close="leaveTouch" @pet-touch-setting="onPetTouchSetting" @custom-toggle="onTouchCustomToggle"
 			@toggle-draw="toggleTouchDraw" @toggle-adjust="toggleTouchAdjust" @toggle-testing="toggleTouchTesting"
 			@set-enabled="setTouchEnabled" @add="onTouchAdd" @update="onTouchUpdate" @edit="beginTouchEdit"
 			@preview="previewTouchEdit" @cancel-edit="cancelTouchEdit" @undo="undoTouchRemove"
@@ -143,14 +148,14 @@
 
 		<Transition name="fade">
 		<TtsSettingsPage v-if="panel === 'tts'" :cfg="cfg" :model="voiceSettings" :speaking="speaking"
-			:guided="editingIntroVoice" :guide-error="voiceGuideError" @close="closeVoicePage" @volume-change="applyTtsVolume" @persist="persistSettings"
-			@open-clone-gate="openCloneGate" @save="saveVoicePage" @stop="stopTTS" />
+			:save-failed="saveFailed" @close="requestBack" @volume-change="applyTtsVolume" @persist="persistSettings"
+			@stop="stopTTS" />
 		</Transition>
 
 		<transition name="sheet">
-			<div v-if="panel && panel !== 'touch' && panel !== 'tts' && panel !== 'radio'" class="sheet-mask" @click.self="panel = ''">
+			<div v-if="settingsMounted || sheetVisible" v-show="sheetVisible" class="sheet-mask" @click.self="requestBack">
 				<div class="sheet" :class="{'diary-sheet': panel === 'diary', 'focus-sheet': panel === 'pomo' || panel === 'pomoStats'}">
-					<div class="sheet-head" :class="{'settings-sheet-head': panel === 'settings'}">
+					<div class="sheet-head">
 						<span class="sheet-title">{{ panelTitle(panel) }}</span>
 						<div v-if="panel === 'settings'" class="settings-bgm-player" :class="{ 'is-playing': bgmCanSkip }">
 							<span class="settings-bgm-copy">
@@ -158,26 +163,37 @@
 								<small>{{ bgmQuickStatus }}</small>
 							</span>
 							<span class="settings-bgm-icon" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>
-							<button class="settings-bgm-control" type="button" :aria-label="bgmQuickActionLabel" :title="bgmQuickActionLabel" @click="onBgmQuickToggle"><span aria-hidden="true">{{ bgmState === 'missing' && cfg.bgmEnabled ? '↻' : cfg.bgmEnabled ? 'Ⅱ' : '▶' }}</span></button>
+							<button class="settings-bgm-control" type="button" :aria-label="bgmQuickActionLabel" :title="bgmQuickActionLabel" @click="onBgmQuickToggle"><span aria-hidden="true">{{ bgmState === 'missing' && cfg.bgmEnabled ? '↻' : cfg.bgmEnabled && !musicNeedsResume ? 'Ⅱ' : '▶' }}</span></button>
 							<button class="settings-bgm-control settings-bgm-next" type="button" aria-label="换一首" title="换一首" :disabled="!bgmCanSkip" @click="onBgmNext">⏭</button>
 						</div>
-						<button class="x" :aria-label="'关闭'" @click="panel = ''">✕</button>
+						<button class="x" :aria-label="depth ? '返回' : '关闭'" @click="requestBack">{{ depth ? '‹' : '✕' }}</button>
 					</div>
 					<div ref="sheetBody" class="sheet-body">
 
-						<ModelPanels v-if="panel === 'model' || panel === 'motion' || panel === 'expression'"
+						<CompanionMenu v-if="panel === 'study' || panel === 'recall'" :study="panel === 'study'" :busy="pomoBusy"
+							:active="pomo.phase === 'idle' ? '' : (pomo.paused ? '已暂停' : pomoPhaseText) + ' · ' + pomoFmt"
+							@open="openPanel" @bookmarks="openBookmarks(null)" @room="joinRoom" :mute="pomoCfg.quietFocus" @free="openPanel('pomo'); pomoAction('free')" @quick="openPanel('pomo'); pomoAction('quick25')"
+							@stats="pomoAction('stats')" @goal="openFocusFromChat(draft, messages)" />
+						<ModelPanels v-else-if="panel === 'model' || panel === 'motion' || panel === 'expression'"
 							:panel="panel" :model-list="modelList" :current-model-id="currentModelId"
 							:list-error="listError" :motions="motions" :expressions="expressions"
 							@pick="pick" @motion="doMotion" @expression="l2d.playExpression($event)"
 							@clear-expression="l2d.stopExpression()" />
 
-						<DiaryPanel v-else-if="panel === 'diary'" :config="cfg" :chat-busy="chatStreaming || touchStreaming" @notify="triggerBubble($event)" @discuss="discussDiary" />
+						<DiaryPanel v-else-if="panel === 'diary'" :config="cfg" :chat-busy="chatStreaming || touchStreaming" @notify="triggerBubble($event)" @discuss="discussDiary" @radio="sendToRadio($event, '深夜电台')" />
 
 
 						<!-- 记忆库 (二级菜单: 目标 / 长期记忆 / 历史总结 三份内容都收在这里) -->
-						<MemoryPanel v-else-if="panel === 'memories'" :model="memoryPanel" />
+						<MemoryPanel v-else-if="panel === 'memories'" :model="memoryPanel" @radio="sendToRadio($event, '深夜电台')" />
 
-						<ChatBookmarksPanel v-else-if="panel === 'bookmarks'" :candidate="bookmarkCandidate" :messages="messages" @jump="jumpToBookmark" />
+						<ChatBookmarksPanel v-else-if="panel === 'bookmarks'" @saved="favoriteCue" :candidate="bookmarkCandidate" :messages="messages" :busy="typing || touchStreaming"
+							@quote="chatTools.quote = $event; jumpToBookmark($event.messageId, $event.segment)"
+							@rewrite="jumpToBookmark($event.messageId); rephrase($event)"
+							@jump="jumpToBookmark" @radio="sendToRadio($event, '深夜电台')">
+							<template #recall="{ messageId }">
+								<ReplyRecall :key="messageId" :message-id="messageId" :read="readReplyRecall" :model="memoryPanel" />
+							</template>
+						</ChatBookmarksPanel>
 						<template v-else-if="panel === 'pomo'">
                             <PomodoroPanel :config="pomoCfg" :phase="pomo.phase" :paused="pomo.paused" :time="pomoFmt" :percent="pomoPct" :phase-text="pomoPhaseText"
                                 :end-text="pomoEndText" :goal="pomo.goal || ''" :session-id="pomo.sessionId || ''" :rounds="pomo.rounds || 0" :long-every="pomo.longEvery || pomoCfg.longEvery" :cycle-enabled="pomo.phase === 'idle' ? pomoCfg.cycleEnabled : !!pomo.cycleEnabled"
@@ -185,19 +201,20 @@
                                 :error="pomoError || pomoConfigError" :message="pomoMessage" :sync-text="pomoSyncText" :reminder-text="pomoReminderText" :reminder-action="pomoReminderAction"
                                 :quiet-held="pomoQuietHeld" :reboot-pending="!!pomo.rebootPending" :bars="pomoWeekBars" :restore-preview="pomoRestorePreview" :confirm-stop="pomoConfirmEnd"
                                 :chat-goals="chatGoalChoices" @action="pomoAction" @reminder="pomoReminderSettings" @export="pomoExport" />
+                            <button v-if="pomo.goal" class="mini" @click="previewDiscussion('专注目标 · ' + pomo.goal)">聊这里</button>
                         </template>
-						<PomodoroStatsPanel v-else-if="panel === 'pomoStats'" :model="pomodoroModel" @back="panel = 'pomo'" />
-						<SettingsPage v-else-if="panel === 'settings'"
+						<PomodoroStatsPanel v-else-if="panel === 'pomoStats'" :model="pomodoroModel" @back="requestBack" />
+						<SettingsPage v-if="settingsMounted" v-show="panel === 'settings'" ref="settingsPage"
+                            :save-connection="saveIntroConnection" @refresh-resources="refreshResources"
 							v-model:settings-tab="settingsTab" v-model:hit-debug="hitDebug"
 							:cfg="cfg" :version="APP_VERSION"
 							:model-ready="modelReady" :model-options="modelOptions"
-							:model-load-msg="modelLoadMsg" :render-scale-num="renderScaleNum"
+							:render-scale-num="renderScaleNum"
 							:native-dpr="nativeDpr" :bubble-scale-num="bubbleScaleNum"
 							:bubble-width-num="bubbleWidthNum" :l2d-fps-num="l2dFpsNum"
 							:bgm-state="bgmState" :bgm-pct="bgmPct"
-							:bgm-can-skip="bgmCanSkip" :bgm-now-name="bgmNowName"
 							:float-permission-hint="floatPermissionHint" :ui-font-now="uiFontNow"
-							:ui-font-hint="uiFontHint" :persona-custom="personaCustom"
+							:ui-font-hint="uiFontHint" :persona-custom="personaCustom" :persona-official="personaOfficial"
 							:persona-state-text="personaStateText" :persona-msg="personaMsg"
 							:persona-msg-ok="personaMsgOk" :persona-dl-busy="personaDlBusy"
 							:persona-dl-msg="personaDlMsg" :persona-dl-ok="personaDlOk"
@@ -208,10 +225,9 @@
 							:sfx-busy="sfxBusy" :sfx-btn-text="sfxBtnText"
 							:sfx-msg="sfxMsg" :sfx-msg-ok="sfxMsgOk"
 							:sfx-msg-bad="sfxMsgBad" :ui-soft="uiSoft"
-							:presence-ready="presenceReady" :presence-tone-class="presenceToneClass"
-							:presence-count="presenceCount" :presence-today="presenceToday"
-							:presence-status="presenceStatus" :presence-can-retry="!!presenceState && !presenceState.ok"
-							@apply-render-scale="applyRenderScale" @clear-memory="doClearMemory"
+							:save-failed="saveFailed" :storage-ready="storageReady" @request-storage="grantStorage"
+							:focus-quiet="pomoQuietHeld" :quiet="quietActive()"
+							@apply-render-scale="applyRenderScale(); persistSettings()" @clear-memory="doClearMemory"
 							@download-sfx="doDownloadSfx" @export-all="doExportAll"
 							@import-persona="doImportPersona" @prune-memories="doPruneMemories"
 							@request-all-files="doRequestAllFiles" @reset-persona="doResetPersona"
@@ -220,60 +236,55 @@
 							@background-mode-change="onBackgroundModeChange" @bgm-download="onBgmDownload"
 							@bgm-next="onBgmNext" @bgm-redownload="onBgmRedownload"
 							@bgm-volume="onBgmVolume" @deepsea-quality-change="onDeepseaQualityChange"
-							@float-render-scale="onFloatRenderScale" @mem-entry-tap="onMemEntryTap"
-							@presence-retry="onPresenceRetry" @presence-toggle="onPresenceToggle"
+							@float-render-scale="onFloatRenderScale" @mem-entry-tap="openPanel('memories')"
 							@quiet-mode-change="onQuietModeChange" @quiet-toggle="onQuietToggle"
 							@sfx-volume="onSfxVolume" @open-about-page="openAboutPage"
-							@open-persona-gate="openPersonaGate" @persist-settings="persistSettings"
-							@refresh-models="refreshModels" @reset-float-window="resetFloatWindow"
-							@retry-background="retryBackground" @save-settings-now="saveSettingsNow"
-							@toggle-ui-style="toggleUiStyle" @bgm-toggle="onBgmToggle"
+							@download-persona="doDownloadOfficialPersona" @persist-settings="persistSettings"
+							@reset-float-window="resetFloatWindow"
+							@retry-background="retryBackground"
+							@toggle-ui-style="toggleUiStyle"
 							@bgm-track-change="onBgmTrackChange" @float-toggle="onFloatToggle"
 							@open-panel="openPanel" @set-ui-font="setUiFont"
 							@set-l2d-fps="setL2dFps" />
 						<!-- 关于 / 隐私 / 开源许可（2026-10-02 用户要求）: 复用现有 sheet 面板（入口在设置面板里），
 						     四块内容缺一不可 —— 版本+上游声明 / 隐私说明 / 开源许可 / 反馈渠道。
 						     许可细节与义务说明以仓库根 THIRD-PARTY.md 为准，这里只放要点 + 指向它。 -->
-						<AboutPanel v-else-if="panel === 'about'" :version="APP_VERSION" :presence-ready="presenceReady" @open-url="openExternalUrl" />
+						<AboutPanel v-if="panel === 'about'" :version="APP_VERSION" :presence-ready="presenceReady" @open-url="openExternalUrl">
+							<div v-if="presenceReady" class="presence">
+								<label><input type="checkbox" v-model="cfg.presenceEnabled" @change="onPresenceToggle" /> 显示在线人数（匿名心跳）</label>
+								<p>每 10 分钟发送随机安装 ID 与应用版本，用于统计人数。关闭后停止发送。</p>
+								<template v-if="cfg.presenceEnabled">
+									<p :class="presenceToneClass">此刻在线 {{ presenceCount }} {{ presenceToday }} · {{ presenceStatus }}</p>
+									<button v-if="presenceState && !presenceState.ok" class="mini" @click="onPresenceRetry">重新获取</button>
+								</template>
+							</div>
+						</AboutPanel>
 					</div>
 				</div>
 			</div>
 		</transition>
 
-		<SharedTextPreview :has-draft="!!draft.trim()" :blocked="introOn || gateOn" @accept="acceptSharedText" />
+		<StudyRoom v-if="studyOpen" ref="studyRoom" :model="pomodoroModel" :model-id="currentModelId"
+			:reader-canvas="['ARGNori', 'Nori'].includes(currentModelId) && ready && !loading ? l2d.canvas() : null"
+			@reading="onStudyReading"
+			@leave="leaveStudy" @panel="openStudyTimer" />
+		<LookPanel ref="lookPanel" :settings="cfg" :busy="chatStreaming || touchStreaming || typing || !!radio.job || chatTools.silent"
+			@glance="glanceAtPreview" />
+		<SharedTextPreview @external="openExternalUrl" @radio="shareToRadio" :radio-busy="!!radio.job" :has-draft="!!draft.trim()" :blocked="studyOpen || introOn || settingsMounted" @accept="acceptSharedText" />
 		<!-- 首次引导与设置页共用保存路径，第一条消息进入普通聊天。 -->
 		<transition name="sheet">
-			<IntroDialog v-if="introOn && !editingIntroVoice" v-model:step="introStep" v-model:draft="draft" :connection="cfg" :save-connection="saveIntroConnection"
-				:storage-ready="storageReady" :all-files-access="allFilesAccess" :has-attachment="!!pendingImage || !!diaryReference"
-				@close="introClose" @step-change="playSfx()" @open-url="openExternalUrl"
+			<IntroDialog ref="introDialog" v-if="introOn" v-model:step="introStep" :connection="cfg" :save-connection="saveIntroConnection"
+				:storage-ready="storageReady" :all-files-access="allFilesAccess"
+				@study="enterStudy" @close="introClose" @step-change="playSfx()" @open-url="openExternalUrl"
 				@request-storage="grantStorage" @request-all-files="doRequestAllFiles"
-				@chat="startIntroChat" @voice="openIntroVoice" @customize="target => { introClose(); openPanel(target) }" />
+				@chat="startIntroChat" @customize="target => { introClose(); openPanel(target) }" />
 		</transition>
 
-		<!-- 模型授权验证（答题门，2026-10-01 为一键克隆引入；2026-10-02 起**同一道门**也守「下载模型」，
-		     2026-10-14 起再守「下载官方人设」）
-		     —— 照用户给的参考图做的结构：标题/说明/问题/输入框/取消·验证/底部提示。
-		     只有一份弹窗与一份状态（gateOn/gateKind/...），动作靠 openGate(kind, onPass) 分岔：
-		     clone = 建音色（原样，.clone-gate 这套类名/文案一字未改，probe-clone-gate 盯着）；
-		     model = 放行后走原来的"切模型→下载"流程（进度还在 topbar 的 loadingMsg 上）；
-		     persona = 放行后从静态托管拉官方人设文案（.persona-gate，标题/说明按动作分岔）。 -->
-		<transition name="sheet">
-			<AuthorizationGate
-				v-if="gateOn"
-				v-model:input="gateInput"
-				:kind="gateKind"
-				:message="gateMsg"
-				:ok="gateOk"
-				:busy="gateBusy"
-				@close="closeGate"
-				@submit="doGate"
-			/>
-		</transition>
 	</div>
 </template>
 
 <script setup lang="ts">
-import {computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch} from "vue"
+import {computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch} from "vue"
 import {
 	createLive2D,
 	normalizeRenderScale,
@@ -281,9 +292,13 @@ import {
 import {applyCanvasLayout} from "./services/live2d/stage"
 import {useModelControls} from "./composables/useModelControls"
 import {useChatSession} from "./composables/useChatSession"
+import {useGoalCareDisplay} from "./composables/useGoalCareDisplay"
+import {allowAmbientFromChat, ambientGoalFromChat} from "./services/memory/context"
 import ChatBookmarksPanel from "./components/ChatBookmarksPanel.vue"
+import ReplyRecall from "./components/ReplyRecall.vue"
 import SharedTextPreview from "./components/SharedTextPreview.vue"
 import type {ChatBookmark} from "./services/chat/bookmarks"
+import {useChatNavigation} from "./composables/useChatNavigation"
 import {useReplyReactions} from "./composables/useReplyReactions"
 import {useDiaryScheduler} from "./composables/useDiaryScheduler"
 import {useStageInteraction} from "./composables/useStageInteraction"
@@ -301,18 +316,13 @@ import {
 	loadChat,
 	persistChat,
 	flushChatPersist,
-	fetchModels,
-	sendChat,
 	cancelChatStream,
 	type ChatMsg,
 } from "./services/chat"
 import {
-	addMemoriesFromText,
-	extractMemoriesSmart,
-	pruneDoneGoals,
 	flushMemoryPersist,
 	setDiagEnabled,
-	goalCarePrompt,
+	commitGoalCare,
 } from "./services/memory"
 import {
 	stop as stopTTS,
@@ -325,19 +335,29 @@ import {startPresence} from "./services/presence"
 import {usePresence} from "./composables/usePresence"
 // 界面可选字体（2026-10-15）: system / 霞鹜文楷 / 站酷快乐体；纯逻辑在 services/ui-font.ts
 import {UI_FONT_OPTIONS, applyUiFont, normalizeUiFont, type UiFontChoice} from "./services/ui-font"
+import {serviceEndpoint} from "./services/serviceEndpoint"
+import LookPanel from "./components/LookPanel.vue"
 import RadioPage from "./components/RadioPage.vue"
+import StageLivePill from "./components/StageLivePill.vue"
+import {bindFloatRadio} from "./composables/useRadioPlayer"
 import {useRadio} from "./composables/useRadio"
+import type {Format as RadioFormat} from "./services/radio/program"
 import DiaryPanel from "./components/DiaryPanel.vue"
 import SettingsPage from "./components/SettingsPage.vue"
 import AboutPanel from "./components/AboutPanel.vue"
+import StudyRoom from "./components/StudyRoom.vue"
+import {usePanelNavigation} from "./composables/usePanelNavigation"
+import ReplyPreview from "./components/ReplyPreview.vue"
+import CompanionMenu from "./components/CompanionMenu.vue"
 import IntroDialog from "./components/IntroDialog.vue"
-import AuthorizationGate from "./components/AuthorizationGate.vue"
-import {useAuthorizationGate} from "./composables/useAuthorizationGate"
 import ModelPanels from "./components/ModelPanels.vue"
 import {usePersonaSettings} from "./composables/usePersonaSettings"
 import {useAppSettings} from "./composables/useAppSettings"
 import ChatPanel from "./components/ChatPanel.vue"
+import {downloadsKey, useResourceDownloads} from "./composables/useResourceDownloads"
 import {useAudioControls} from "./composables/useAudioControls"
+import {useAudioRoute} from "./composables/useAudioRoute"
+import AudioRouteNotice from "./components/AudioRouteNotice.vue"
 import {useTouchEditor} from "./composables/useTouchEditor"
 import {useChatLayout} from "./composables/useChatLayout"
 import {useSpeechFeedback} from "./composables/useSpeechFeedback"
@@ -347,8 +367,8 @@ import {useVoiceSettings} from "./composables/useVoiceSettings"
 import MemoryPanel from "./components/MemoryPanel.vue"
 import TtsSettingsPage from "./components/TtsSettingsPage.vue"
 import {pauseBgm} from "./services/bgm"
-import {setSfxVolume, playSfx} from "./services/sfx"
-import {setAmbientEnabled, startAmbient, stopAmbient} from "./services/ambient"
+import {setSfxVolume, playSfx, setSfxHeld} from "./services/sfx"
+import {setAmbientEnabled, startAmbient, stopAmbient, ambientTouch} from "./services/ambient"
 import {habitRecord} from "./services/habit"
 import {scheduleReturnToNeutral, cancelReturnToNeutral} from "./services/live2d/motionReturn"
 import {clearPetFx} from "./services/live2d/petEffect"
@@ -357,30 +377,47 @@ import {disposePetAudio} from "./services/live2d/petAudio"
 import {installBlink} from "./services/live2d/blink"
 import {installLipSync} from "./services/live2d/lipSync"
 
-type P = "model" | "motion" | "expression" | "touch" | "settings" | "tts" | "diary" | "memories" | "pomo" | "pomoStats" | "about" | "bookmarks" | "radio" | ""
+type P = "study" | "recall" | "model" | "motion" | "expression" | "touch" | "settings" | "tts" | "diary" | "memories" | "pomo" | "pomoStats" | "about" | "bookmarks" | "radio" | ""
 
 const l2dHost = ref<HTMLElement | null>(null)
 
 const l2d = createLive2D()
 const {
 	loading, error, ready, currentModelId, motions, expressions,
-	loadingMsg, modelList, listError, currentModel, pick, initializeModels,
+	loadingMsg, modelList, listError, currentModel, pick, initializeModels, refreshModelList,
 } = useModelControls({
 	l2d, host: () => l2dHost.value, settings: () => cfg,
 	persistSettings: () => persistSettings(),
-	closePanel: () => { panel.value = "" },
-	openModelGate: onPass => openGate("model", onPass),
+	closePanel: () => backPanel(),
 	restoreTransform: id => restoreTransform(id), relayout: () => relayout(),
 	resetHeadLook: () => resetHeadLook(),
 	loadTouchForModel: id => loadTouchForModel(id),
 })
 const panel = ref<P>("")
+const {sheetBody, depth, settingsMounted, backPanel} = usePanelNavigation(panel, "")
+const settingsPage = ref<InstanceType<typeof SettingsPage>>()
+const introDialog = ref<InstanceType<typeof IntroDialog>>()
+function requestBack() {
+	if (panel.value === "memories" && sheetBody.value?.querySelector('[data-memory-unsaved="true"]') &&
+		!window.confirm("放弃还没保存的记忆纠正？")) return
+	if (panel.value === "touch") { leaveTouch(); return }
+	if (panel.value === "tts" && !voiceSettings.canLeave()) return
+	if (panel.value === "settings" && settingsPage.value?.interceptBack()) return
+	const quote = panel.value === "bookmarks" && bookmarkCandidate.value
+	backPanel()
+	if (quote && chatOpen.value) void nextTick(() => chatPanelRef.value?.locateMessage(quote.messageId, quote.segment))
+}
+function leaveTouch() {
+	if ((draftReady.value || touchEditingId.value) && !window.confirm("退出互动设置并放弃当前编辑？")) return
+	closeTouchSettings()
+}
+const sheetVisible = computed(() => !!panel.value && !["touch", "tts", "radio"].includes(panel.value))
 const settingsTab = ref<"basic" | "advanced">("basic")
 
 const {
-	touchBubble, aiBubble, portraitReply, speaking,
+	touchBubble, aiBubble, aiBubbleSource, portraitReply, portraitReplySource, speaking,
 	triggerBubble, showAiBubble, showPortraitReply, clearPortraitReplyTimer,
-	schedulePortraitReplyClear, maybeSpeakPetLine, clearPetLineBubble, speakSideLine,
+	schedulePortraitReplyClear, maybeSpeakPetLine, clearPetLineBubble,
 	registerSpeakingHandler, bindReplyWatcher, clearReplyTimers, clearTouchBubbleTimer,
 } = useSpeechFeedback({
 	settings: () => cfg, typing: () => typing.value,
@@ -388,6 +425,7 @@ const {
 	chatOpen: () => chatOpen.value, panel: () => panel.value,
 	updateTouchReplyPreview: text => { touchReplyPreview.value = text },
 })
+const landscapeSource = computed(() => portraitReply.value ? portraitReplySource.value : aiBubbleSource.value)
 const {
 	scale, offsetX, offsetY, canvasLocked, restoreTransform, clearTransformTouches,
 	onModelTagDown, onModelTagMove, onModelTagSpace, onModelTagClick, cancelModelTagPress,
@@ -410,6 +448,7 @@ const layoutVer = ref(0)
  * WebView 走 WebViewAssetLoader（`/assets/web/index.html`）⇒ 正好命中 `assets/web/icons/`。
  */
 const DOCK_ICONS = {
+	study: "./icons/dock-study.svg",
 	radio: "./icons/dock-radio.svg",
 	diary: "./icons/dock-diary.svg",
 	model: "./icons/dock-model.svg",
@@ -419,48 +458,29 @@ const DOCK_ICONS = {
 	chat: "./icons/dock-chat.svg",
 } as const
 
-const panelTitle = (p: P) => ({model: "选择模型", motion: "动作列表", expression: "表情列表", touch: "互动设置", settings: "设置", tts: "语音合成", diary: "Nori 的心情日记", memories: "记忆库", pomo: "番茄钟", pomoStats: "专注统计", about: "关于 / 隐私 / 开源许可", bookmarks: "收藏的回复"} as Record<string, string>)[p] ?? ""
+const panelTitle = (p: P) => ({study: "陪学", recall: "回忆", model: "角色形象", motion: "动作列表", expression: "表情列表", touch: "互动设置", settings: "设置", tts: "语音服务", diary: "Nori 的心情日记", memories: "记忆库", pomo: "番茄钟", pomoStats: "专注统计", about: "关于 / 隐私 / 开源许可", bookmarks: "珍藏语录"} as Record<string, string>)[p] ?? ""
 
 /* 首次引导和设置页共用入口；沿用已读标记。 */
+const studyOpen = ref(false)
+const studyRoom = ref<InstanceType<typeof StudyRoom> | null>(null)
 const introOn = ref(false)
-const introStep = ref(0)
-const editingIntroVoice = ref(false)
-const voiceGuideError = ref("")
-let voiceReturnPanel: P = ""
-const openIntroVoice = () => {
-	voiceReturnPanel = panel.value
-	editingIntroVoice.value = true
-	voiceGuideError.value = ""
-	panel.value = "tts"
-}
-const closeVoicePage = () => {
-	panel.value = editingIntroVoice.value ? voiceReturnPanel : ""
-	editingIntroVoice.value = false
-	voiceGuideError.value = ""
-}
-const saveVoicePage = () => {
-	if (!editingIntroVoice.value) { saveSettingsNow(); return }
-	const cosy = cfg.ttsProvider === "cosyvoice"
-	if (!cfg.ttsEnabled || !(cosy ? cfg.cosyApiKey : cfg.ttsApiKey).trim() || (cosy && (!cfg.cosyVoice.trim() || voiceSettings.cosyVoiceHint))) {
-		voiceGuideError.value = "请启用朗读、填写服务商密钥，并为千问选择匹配的音色。"
-		return
-	}
-	if (persistSettings() !== "ok") { voiceGuideError.value = "语音设置保存失败，请检查存储权限后重试。"; return }
-	introStep.value = 3
-	closeVoicePage()
-}
+const introStep = ref(-1)
 const INTRO_SEEN_KEY = "intro_seen_v1"
-const introOpen = (): void => { introStep.value = 0; introOn.value = true }
-const introClose = (): void => {
+const introOpen = (): void => { introStep.value = -1; introOn.value = true }
+const introClose = (silent = false): void => {
 	introOn.value = false
 	try { localStorage.setItem(INTRO_SEEN_KEY, "1") } catch { /* 忽略 */ }
-	playSfx()
+	if (!silent) playSfx()
 }
-const startIntroChat = (sendDraft: boolean): void => {
+function configureChat() {
+	introStep.value = storageReady.value && allFilesAccess.value ? 1 : 0
+	introOn.value = true
+}
+const startIntroChat = (): void => {
 	introClose()
 	panel.value = ""
 	openPortraitHistory()
-	if (sendDraft) void send()
+	void nextTick(() => chatPanelRef.value?.focusComposer())
 }
 
 /** External links use the native browser when available, preserving WebView state. */
@@ -477,7 +497,7 @@ const openExternalUrl = (url: string): void => {
  * 版本号：与 app/android/app/build.gradle 的 versionName 保持一致（前端随 APK 一起发版）。
  * ⚠ 别拿 web-src/package.json 的 version（脚手架留下的 0.1.0）当版本号 —— 那不是用户看到的版本。
  * 上游声明与许可清单同步自仓库根的 THIRD-PARTY.md（App 里只放要点 + 指向它）。 */
-const APP_VERSION = "2.5.3"
+const APP_VERSION = "3.0.0"
 const openAboutPage = (): void => openPanel("about")
 
 
@@ -512,13 +532,13 @@ const {
 	modelReady: () => modelReady.value,
 	onTrigger: (area, type) => handleTouchTrigger(area, type),
 	cancelStageInteraction: () => cancelStageInteraction(),
-	closePanel: () => { panel.value = "" },
+	closePanel: () => backPanel(),
 })
 
 const {
 	touchDotHost, hitDebug, hitZoneText, petDebugText,
 	onPetTouchSetting, onStagePointerDown, onStagePointerMove, onStagePointerUp,
-	cancelStageInteraction, resetHeadLook, canvasView, registerStageDiagnostics,
+	cancelStageInteraction, resetHeadLook, canvasView, registerStageDiagnostics, glanceAtPreview, stageCue,
 } = useStageInteraction({
 	l2d, settings: () => cfg, ready, expressions, panel, scale, offsetX, offsetY,
 	touchEditor: () => ({
@@ -527,7 +547,7 @@ const {
 	}),
 	background: () => background,
 	persistSettings: () => persistSettings(), notify: triggerBubble,
-	replyBusy: touchReplyBusy, maybeSpeakPetLine, clearTransformTouches,
+	replyBusy: touchReplyBusy, maybeSpeakPetLine: () => { if (chatTools.current !== "quiet" && !audioBlocked() && !radio.active) maybeSpeakPetLine() }, clearTransformTouches,
 })
 
 
@@ -539,47 +559,20 @@ const doMotion = (group: string, i: number) => {
 	scheduleReturnToNeutral(returnToNeutral)
 }
 
-const playRand = () => {
-	if (panel.value === "motion") { panel.value = ""; return }
-	panel.value = "motion"
-}
-
-const playExpr = () => {
-	if (panel.value === "expression") { panel.value = ""; return }
-	if (!expressions.value.length) {
-		l2d.playMotionByIndex("Idle", 0)
-	} else {
-		panel.value = "expression"
-	}
-}
-
-const sheetBody = ref<HTMLElement | null>(null)
 const openPanel = (p: P) => {
 	sideRailOpen.value = false
 	imageMenu.value = false
 	if (p === "settings" && panel.value !== p) settingsTab.value = "basic"
-	// 打开/关闭任何面板都重置"记忆库入口"的连击计数 —— 否则计数会跨场景累积
-	// (用户点两下入口、去别的面板逛一圈、回来点一下就直接进去了)
-	resetMemEntryGate()
+	if (panel.value === p) { requestBack(); return }
+	if (p === "study") pomodoro.studyAction("refresh")
 	// 打开设置/记忆库时: 先刷新(重读磁盘)再显示, 否则看到的是启动时的旧快照
 	if (p === "settings" || p === "memories") {
 		refreshMemFromDisk()
 		if (p === "memories") { memSearch.value = ""; memFilter.value = "" }
 	}
 	if (p === "diary") scheduleDiary()
-	panel.value = panel.value === p ? "" : p
-	// 设置和二级面板共用滚动容器，切入时先露出各自的页首。
-	if (panel.value === p && (p === "memories" || p === "about")) {
-		void nextTick(() => {
-			if (panel.value === p && sheetBody.value) sheetBody.value.scrollTop = 0
-		})
-	}
+	panel.value = p
 }
-
-
-
-
-
 
 const rippleHost = ref<HTMLElement | null>(null)
 
@@ -605,23 +598,27 @@ const {
 	toggleChat, openPortraitHistory, scrollChatBottom, followChatBottom, followingChat, onChatScroll, syncChatLayout,
 	onComposerFocus, onComposerBlur, closeChatMenusOutside, bindChatViewport, unbindChatViewport,
 } = useChatLayout({panel, scrollElement: () => chatPanelRef.value?.scrollElement})
-const portraitActions: {panel: P; label: string; icon: string}[] = [
+const stageActions: {panel: P; label: string; icon: string}[] = [
+	{panel: "study", label: "陪学", icon: DOCK_ICONS.study},
 	{panel: "radio", label: "电台", icon: DOCK_ICONS.radio},
-	{panel: "diary", label: "日记", icon: DOCK_ICONS.diary},
-	{panel: "model", label: "模型", icon: DOCK_ICONS.model},
-	{panel: "pomo", label: "番茄", icon: DOCK_ICONS.pomo},
+	{panel: "recall", label: "回忆", icon: DOCK_ICONS.diary},
 	{panel: "settings", label: "设置", icon: DOCK_ICONS.settings},
 ]
+const stageRoot = ref<HTMLElement | null>(null)
+const goalCareDisplay = useGoalCareDisplay(stageRoot, () => studyOpen.value || !!panel.value)
+watch([panel, chatOpen, portraitLayout, studyOpen], goalCareDisplay.check)
 const {
 	draft, typing, chatStreaming, touchStreaming, messages,
 	imagePicking, pendingImage, imagePreviews, pendingQueue,
 	chooseImage, onInputEnter, send, stopGenerate, handleTouchTrigger, pokeNori, bindQueueWatcher,
-	cancelQueued, recallContinuation, diaryReference,
+	cancelQueued, recallContinuation, diaryReference, discussion, attachDiscussion, resumeMemoryJobs, readReplyRecall,
+	chatTools, rephrase, retryQueued, historyFailure, saveReplies,
 } = useChatSession({
-	allowReplySpeech: () => !radio.active,
+	allowReplySpeech: () => !radio.active && !audioBlocked(),
+	goalCareDisplay,
 	settings: () => cfg, modelReady: () => modelReady.value,
 	panel, chatOpen, imageMenu, speaking, portraitReply, touchReplyPreview,
-	openSettings: () => { panel.value = "settings" },
+	openSettings: configureChat,
 	triggerBubble, showPortraitReply, showAiBubble, scrollChatBottom, followChatBottom,
 	pomoPhase: () => pomo.value.phase, pomoPhaseText: () => pomoPhaseText.value,
 	pomoSummary: () => pomoSummary.value, celebrated: () => pomoStats.celebrated,
@@ -629,10 +626,21 @@ const {
 	markCelebrated: key => markCelebrated(key),
 	playMarkerEmotion: text => playMarkerEmotion(text), playMarkerMotion: text => playMarkerMotion(text),
 	triggerEmotion: text => triggerEmotion(text), pickMotionByKeyword: text => pickMotionByKeyword(text),
-	analyzeAfterReply: (text, reply, source, recent) => analyzeAfterReply(text, reply, source, recent),
+	memoryFeedback: (purpose, results) => {
+		const text = (purpose === "goal" ? "已记下目标的结果：" : "记住了：") + results.join("、")
+		triggerBubble(text.length > 40 ? text.slice(0, 40) + "…" : text, 3500)
+	},
 	maybeAutoTuneExamples: () => maybeAutoTuneExamples(), refreshMemView: () => refreshMemView(),
 })
 
+watch(typing, busy => { if (busy && !studyOpen.value && !panel.value) stageCue("send") })
+watch(panel, page => { if (page === "diary" && !studyOpen.value) stageCue("diary") })
+function favoriteCue() {
+	if (!studyOpen.value && !typing.value && !touchStreaming.value && Math.random() < .55 && stageCue("favorite")) {
+		playMarkerEmotion("开心")
+		scheduleReturnToNeutral(returnToNeutral)
+	}
+}
 registerStageDiagnostics()
 // 眨眼: 装上"库 update() 之前"的钩子 (由 beforeUpdate 调度器统一分发)
 installBlink()
@@ -646,7 +654,7 @@ const {
 	dataseaCanvas, deepseaCanvas, visibleBackground, backgroundError, footlight,
 	background, renderScaleNum, nativeDpr, l2dFpsNum,
 	bindFootlightSampling, applyRenderScale, applyL2dFps, setL2dFps,
-	onBackgroundModeChange, onDeepseaQualityChange, retryBackground, setStageRenderPaused,
+	onBackgroundModeChange, onDeepseaQualityChange, retryBackground, setStageRenderPaused, setStageDisplay,
 } = useStageRendering({
 	l2d, ready, loading, layoutVersion: layoutVer,
 	canvasView: () => canvasView(), settings: () => cfg,
@@ -654,26 +662,44 @@ const {
 })
 bindFootlightSampling()
 const chatPanelRef = ref<InstanceType<typeof ChatPanel> | null>(null)
+const lookPanel = ref<InstanceType<typeof LookPanel>>()
+const usageNotice = () => {
+	const now = new Date()
+	const month = now.getFullYear() + "-" + now.getMonth()
+	if (sessionStorage.getItem("nori.usage.notice") === month) return
+	triggerBubble("本月已达到用量提醒次数，可在设置中查看", 4000)
+	sessionStorage.setItem("nori.usage.notice", month)
+}
+onMounted(() => window.addEventListener("nori-usage-limit", usageNotice))
+onBeforeUnmount(() => window.removeEventListener("nori-usage-limit", usageNotice))
 const acceptSharedText = (text: string) => {
 	draft.value = draft.value.trim() ? draft.value + "\n\n" + text : text
 	panel.value = ""
 	openPortraitHistory()
+}
+const previewDiscussion = (text: string) => {
+	if (!attachDiscussion(text)) return
+	if (panel.value === "radio") returning.value = true
+	panel.value = ""
+	openPortraitHistory()
+}
+const shareToRadio = (text: string) => {
+	sendToRadio({title: "聊这一条", summary: "用户分享的文字（链接未读取）\n" + text.slice(0, 1800)}, "深夜电台")
 }
 const bookmarkCandidate = ref<ChatBookmark | null>(null)
 const openBookmarks = (candidate: ChatBookmark | null) => {
 	bookmarkCandidate.value = candidate
 	openPanel("bookmarks")
 }
-const jumpToBookmark = async (id: string) => {
+const jumpToBookmark = async (id: string, segment?: number) => {
 	panel.value = ""
 	openPortraitHistory()
 	await nextTick()
-	chatPanelRef.value?.locateMessage(id)
+	chatPanelRef.value?.locateMessage(id, segment)
 }
 const modelOptions = ref<string[]>([])
-const modelLoadMsg = ref("")
 
-const {cfg, hydrateSettings, persistSettings, saveChatConnection} = useAppSettings({
+const {cfg, saveFailed, hydrateSettings, persistSettings, saveChatConnection, saveVoiceConnection} = useAppSettings({
 	nativeDpr: () => nativeDpr.value,
 	pomo: () => pomoCfg,
 })
@@ -692,7 +718,7 @@ const bubbleScaleNum = computed(() => Number(cfg.bubbleScale) || 1)
 const bubbleWidthNum = computed(() => Number(cfg.bubbleWidth) || 82)
 
 
-const curModelName = computed(() => cfg.model || "未配置模型")
+const curModelName = computed(() => cfg.model || "未连接聊天服务")
 
 const {
 	storageReady, storagePath, storageProbeMsg, allFilesAccess,
@@ -743,33 +769,19 @@ const setUiFont = (v: UiFontChoice): void => {
  * 这里只管**设置面板顶部那行的显示与两个按钮**; 真正取用哪份人设是 chat 里的 personaPrompt()。
  * ⚠ `personaName` 只在内存里（文件名不落盘）—— 重开 App 后只知道「有自定义」, 不知道原来叫什么。 */
 const {
-	personaName, personaCustom, personaChars, personaMsg, personaMsgOk, personaOfficial, personaDlMsg, personaDlOk, personaDlBusy, personaStateText, refreshPersonaState, doImportPersona, doResetPersona, openPersonaGate
-} = usePersonaSettings({notify: triggerBubble, openGate: (onPass) => openGate("persona", onPass)})
+	downloadMissingPersona, personaName, personaCustom, personaChars, personaMsg, personaMsgOk, personaOfficial, personaDlMsg, personaDlOk, personaDlBusy, personaStateText, refreshPersonaState, doImportPersona, doResetPersona, doDownloadOfficialPersona
+} = usePersonaSettings({notify: triggerBubble})
 
 const modelReady = computed(() => !!cfg.apiKey.trim() && !!cfg.model)
 const saveIntroConnection = (connection: Pick<typeof cfg, "baseUrl" | "apiKey" | "model">, models: string[]): string => {
+	if (!serviceEndpoint(connection.baseUrl)) return "请填写有效的 HTTPS 地址"
 	const changedProvider = connection.baseUrl !== cfg.baseUrl || connection.apiKey !== cfg.apiKey
 	const result = saveChatConnection(connection)
 	if (result === "ok") {
 		if (changedProvider || models.length) modelOptions.value = models
-		modelLoadMsg.value = ""
 	}
 	return result
 }
-const refreshModels = async (selectFallback = true) => {
-	modelLoadMsg.value = "加载中…"
-	const {baseUrl, apiKey, model} = cfg
-	const r = await fetchModels(baseUrl, apiKey)
-	if (cfg.baseUrl !== baseUrl || cfg.apiKey !== apiKey || cfg.model !== model) {
-		modelLoadMsg.value = ""
-		return
-	}
-	if (!r.ok) { modelLoadMsg.value = r.message ?? "加载失败"; return }
-	modelOptions.value = r.models ?? []
-	if (modelOptions.value.length && !modelOptions.value.includes(cfg.model) && (selectFallback || !cfg.model)) cfg.model = modelOptions.value[0]
-	modelLoadMsg.value = `找到 ${modelOptions.value.length} 个模型`
-}
-
 bindQueueWatcher()
 
 
@@ -789,15 +801,35 @@ const {
 } = memory
 
 /* ---------------- 日记：空闲时最多补一篇，聊天开始即停止 ---------------- */
-const openDiary = () => openPanel("diary")
 const discussDiary = (date: string): void => {
 	if (diaryReference.value !== date && (draft.value.trim() || pendingImage.value) &&
 		!window.confirm("把这篇日记附到当前草稿？现有输入会保留。")) return
 	diaryReference.value = date
-	openPanel("diary")
+	panel.value = ""
 	openPortraitHistory()
 }
-const radio = reactive(useRadio(() => cfg, () => chatStreaming.value || touchStreaming.value || speaking.value))
+const radio = reactive(useRadio(
+	() => cfg, () => chatStreaming.value || touchStreaming.value || speaking.value,
+	() => quietActive() || pomoQuietHeld.value || audioBlocked(),
+	() => chatTools.silent,
+))
+bindFloatRadio(radio, () => cfg.floatEnabled)
+const stageTodClass = computed(() => {
+	const h = new Date().getHours()
+	return h >= 5 && h < 11 ? "tod-morning" : h >= 11 && h < 18 ? "tod-afternoon" : h >= 18 && h < 22 ? "tod-twilight" : "tod-night"
+})
+const sendToRadio = (payload: {title: string; summary: string; messageId?: string}, preferredFormat?: RadioFormat) => {
+	if (!radio.job) sourceChat.value = payload.messageId ?? ""
+	radio.seedEpisode(payload.title, payload.summary, preferredFormat)
+	if (panel.value !== "radio") openPanel("radio")
+}
+const {sourceChat, returning, jumpFromRadio} = useChatNavigation({
+	tools: chatTools, imageMenu, sideRail: sideRailOpen, chatOpen, panel,
+	closePanel: requestBack, jump: jumpToBookmark,
+	seedRadio: source => sendToRadio(source, "深夜电台"), openRadio: () => openPanel("radio"), notify: triggerBubble,
+})
+provide("noriTransferBusy", () => !!radio.job || radio.active || chatStreaming.value || touchStreaming.value || typing.value || speaking.value ||
+	pendingQueue.value.length > 0 || !!discussion.value || !!diaryReference.value || !!chatTools.quote || !!historyFailure.value || !!draft.value.trim() || !!pendingImage.value)
 onMounted(radio.load)
 const {stopAutoDiary, scheduleDiary, bindDiaryWatcher} = useDiaryScheduler({
 	settings: () => cfg, chatStreaming, touchStreaming,
@@ -808,27 +840,47 @@ onBeforeUnmount(stopAutoDiary)
 
 /* ---------------- Fish Audio 流式 TTS UI 状态 ---------------- */
 bindReplyWatcher()
-const voice = useVoiceSettings({cfg, persistSettings: () => persistSettings()})
-const voiceSettings = reactive(voice)
-const {clonePrefix, rememberCloneVoice} = voice
+const voiceSettings = reactive(useVoiceSettings({cfg, persistSettings, saveVoiceConnection}))
+watch(panel, page => { if (page === "tts") voiceSettings.beginEdit() }, {flush: "sync"})
 
 /** 滑块实时调整"应用内朗读音量" (只影响本 App 播放, 不动系统音量; 松手时 change 事件落盘) */
 const applyTtsVolume = () => setTtsVolume(Number(cfg.ttsVolume))
 
 /* ---------------- 背景音乐 ---------------- */
 const {
-	bgmNowName, bgmState, bgmPct, bgmQuietHold,
-	bgmQuickTrack, bgmQuickActionLabel, bgmQuickStatus, bgmCanSkip,
-	onBgmToggle, onBgmQuickToggle, onBgmTrackChange, onBgmVolume,
-	onBgmNext, onBgmDownload, onBgmRedownload, onSfxVolume,
+	bgmState, bgmPct, bgmQuietHold, bgmPlaying, holdMusic, musicNeedsResume,
+	bgmQuickTrack, bgmQuickActionLabel, bgmQuickStatus, bgmCanSkip, holdMusicAfterStudy,
+	onBgmQuickToggle, onBgmTrackChange, onBgmVolume,
+	onBgmNext, onBgmDownload, onBgmRedownload, onSfxVolume, downloadMissingAudio,
 	sfxMsg, sfxMsgOk, sfxMsgBad, sfxBusy, sfxBtnText, doDownloadSfx,
 	onAmbientToggle, quietActive, ambientAllowed, bgmHeld, applyQuiet, onQuietModeChange, onQuietToggle,
 	registerBgmErrorHandler, registerBgmStateHandler, restoreBgm, initializeSfxControls, startQuietTimer, disposeAudioControls,
 } = useAudioControls({
 	cfg, persistSettings, notify: triggerBubble,
 	pomoFocusMuted: () => pomoFocusMuteOn.value,
+	studyOpen: () => studyOpen.value,
+	silent: () => chatTools.silent,
+	interrupted: () => audioInterrupted.value,
+	resumeAudio: () => resumeAudio(),
 	radioActive: () => radio.active,
+	pauseRadio: radio.pause,
 	cancelPomoSulk: () => pomoSulkCancelByUser(),
+})
+
+const {interrupted: audioInterrupted, blocked: audioBlocked, resume: resumeAudio} = useAudioRoute({
+	audible: () => speaking.value || radio.state === "playing" || bgmPlaying.value,
+	silent: () => chatTools.silent,
+	studyOpen: () => studyOpen.value,
+	pending: () => radio.active || radio.comment.writing || cfg.bgmEnabled || chatStreaming.value || touchStreaming.value || voiceSettings.ttsTesting,
+	hold: () => {
+		holdMusic()
+		setSfxHeld(true)
+		disposePetAudio()
+		radio.comment.stop()
+		radio.pause()
+		if (chatTools.silent) radio.cancel()
+	},
+	apply: () => { setSfxHeld(audioBlocked()); applyQuiet() },
 })
 
 watch(() => radio.active, () => { if (!document.hidden && !window.__noriAppPaused) applyQuiet() }, {flush: "sync"})
@@ -836,16 +888,17 @@ watch(speaking, value => { if (value && radio.active) radio.pause() })
 
 /** 底部 dock 按键音 (按到按钮上才响, 点空白处不响); 安静模式也保留按键音 */
 const onDockPress = (e: PointerEvent): void => {
-	if ((e.target as HTMLElement)?.closest?.(".fab, .side-action")) playSfx()
+	if ((e.target as HTMLElement)?.closest?.(".fab:not(.study-entry), .side-action:not(.study-entry)")) playSfx()
 }
 /* ---------------- 番茄钟 ----------------
  * 计时本体在原生 PomodoroEngine (进程存活即准点触发, 完成发系统通知);
- * 这里是遥控器 + 悬浮窗视图 + 联动: 播报(sfx/TTS)/每日统计(pomo.json)/放弃静音惩罚/ambient 抑制。
+ * 这里是遥控器 + 悬浮窗视图 + 联动: 播报(sfx/TTS)/每日统计(pomo.json)/结束后静音/ambient 抑制。
  * 时长以原生单调时钟快照为准；页面只展示，旧桥兼容 epoch 时间戳。 */
 const pomodoro = usePomodoro({
+	studyOpen: () => studyOpen.value,
 	cfg,
 	panel,
-	showPanel: value => { panel.value = value },
+	showPanel: value => { if (!studyOpen.value) panel.value = value },
 	persistSettings,
 	applyQuiet: () => applyQuiet(),
 })
@@ -862,137 +915,9 @@ const {
 } = pomodoro
 initializePomodoro()
 
-/* ---------------- 模型授权验证（答题门，2026-10-01；2026-10-02 抽成两处共用；2026-10-14 三处） ----------------
-   同一道门守三个"要联网拿 inori 东西"的动作：
-     · clone —— 一键克隆内置音色（原样：建音色 → 轮询审核 → 选中并持久化；参考音频同样走**联网下载**，
-                 原生侧负责下载+规范成 16bit，见 ChatBridge.createPresetCloneVoice）
-     · model —— 下载还没装的 Live2D 模型（见下面 pick()：**答对才真的开始下载**）
-     · persona —— 下载官方人设文案（见 openPersonaGate()：**答对才去拉 .md**）
-   题面/答案/判卷在 services/tts/clone-gate.ts（唯一事实源）；这里只放"这道门此刻为谁开"。
-   弹窗只有一份，克隆那边的类名(.clone-gate)与文案一字未改 —— probe-clone-gate 是护栏。 */
-const {
-	gateOn, gateKind, gateInput, gateMsg, gateOk, gateBusy,
-	openGate, closeGate, openCloneGate, doGate,
-} = useAuthorizationGate({cfg, clonePrefix, rememberCloneVoice, persistSettings, triggerBubble})
-
 registerSpeakingHandler()
 const {playMarkerEmotion, playMarkerMotion, returnToNeutral, pickMotionByKeyword, triggerEmotion} =
 	useReplyReactions({l2d, ready, motions, expressions})
-
-/**
- * 合并 AI 分析 (表情细化 + 记忆提取, 一次 LLM 调用, 省 token 省延迟)
- * - 表情: 先由关键词规则即时播放, 这里用 AI 结果细化/纠正
- * - 记忆: 规则结果 + AI 提取结果合并去重入库
- */
-const analyzeAfterReply = async (userText: string, _replyText: string, source?: ChatMsg, recentHistory?: readonly ChatMsg[]) => {
-	if (source?.origin === "touch") return
-	// 表情/动作已由流式标记驱动, 这里只做记忆写入:
-	// Mem0 两段式 → 规则免费兜底 + AI 提取事实 + AI 决策入库(ADD/UPDATE/DELETE/NONE),
-	// 有净新增/改写时用气泡提示 (让用户知道 Nori 记住了什么).
-	try {
-		const llmOk = cfg.memoryLlmExtract && !!cfg.apiKey.trim() && !!cfg.model.trim()
-		// 最近对话 (不含当前句) 供 AI 理解指代, 不作为提取来源
-		const recent = [...(recentHistory ?? messages.value)]
-			.filter(m => m.role === "user" || m.role === "assistant")
-			.slice(-6)
-			.filter(m => !(m.role === "user" && m.content === userText))
-			.map(m => ({role: m.role, content: m.content}))
-		/** 记忆相关的小调用统一走这里 (记忆提取与目标收尾共用同一个判据与端点) */
-		const llmCall = async (prompt: string): Promise<string> => {
-			const r = await sendChat(cfg.baseUrl, cfg.apiKey, cfg.model, [
-				{role: "system", content: prompt} as ChatMsg,
-			])
-			return r.ok ? (r.content ?? "") : ""
-		}
-		/* 记忆写入 (2026-09-27 重构 P3: 默认**不再**逐句提取)。
-		   现在的分工: 近期对话靠原文上下文, 记忆由"每次历史总结顺手筛出"生产
-		   (见下方 summarizeIfNeeded → services/memory 的记忆块通道)。
-		   留 memoryRealtimeExtract 开关只为出问题能一键切回旧的逐句通道。 */
-		if (cfg.memoryRealtimeExtract) {
-			const res = await extractMemoriesSmart(
-				userText,
-				llmOk ? llmCall : null,
-				recent,
-				source,
-			)
-			if (res.tips.length) {
-				const fmt = `记住了：${res.tips.join("、")}`
-				triggerBubble(fmt.length > 36 ? `${fmt.slice(0, 36)}…` : fmt, 3200)
-			}
-		}
-		/* 目标收尾 (2026-09-27 用户要求): 主人这句若明确表示某个「陪着你的事」已完成/已放弃,
-		   由 LLM 判定并把它从清单里摘掉 —— 否则目标会被每 3 天问一次、永远不收尾。
-		   · 库里没有目标时**零调用**(pruneDoneGoals 内部先查);
-		   · 判定失败/超时/编造 id → 什么都不删 (见 memory/index.ts 的注释);
-		   · 与记忆提取共用同一个 llmCall 判据 (都要求开关开启且配了 Key)。
-		   ⚠ 单独一次调用而不是并进记忆提取: 两件事语义无关, 合并会互相污染, 而"判错就删目标"
-		     属于用户数据损失, 不值得为省一次调用冒这个险。 */
-		if (llmOk) {
-			try {
-				const done = await pruneDoneGoals(userText, llmCall, recent)
-				if (done.length) {
-					const fmt = `这个目标我就先收起来啦：${done.join("、")}`
-					triggerBubble(fmt.length > 40 ? `${fmt.slice(0, 40)}…` : fmt, 3600)
-				}
-			} catch (e) {
-				console.error("[goal] pruneDoneGoals failed:", e)
-			}
-		}
-		refreshMemView()
-	} catch (e) {
-		// 兜底: 规则记忆
-		console.error("[mem] extractMemoriesSmart failed:", e)
-		try {
-			addMemoriesFromText(userText, source)
-		} catch (e2) {
-			console.error("[mem] fallback addMemoriesFromText failed:", e2)
-		}
-		refreshMemView()
-	}
-}
-
-/**
- * 记忆库入口的"害羞拦门"状态 (2026-09-27 用户要求)。
- *
- * 用户点「记忆库」时先弹气泡 + 念一句「这样子看的话，nori 会害羞的。」, **点第三下才真的进去**。
- * 为什么要有这条: 记忆库是她的"心里话", 用户希望进去之前有个当面的反应, 而不是静默翻开。
- *
- * 计数复位规则 (不谨慎就会锁死或形同虚设):
- *   · `entryGateLeaveTimer`: 4 秒没再点 → 假设用户走开了, 计数归零 (否则"点两次、过一会儿点一次"就进去了);
- *   · 打开/关闭任何面板 (openPanel) → 归零;
- *   · 真正进入记忆库 → 归零 (下次再进要重新数三下)。
- */
-const MEM_ENTRY_CLICKS = 3
-const memEntryClicks = ref(0)
-let memEntryLeaveTimer: ReturnType<typeof setTimeout> | null = null
-const MEM_ENTRY_LEAVE_MS = 4000
-const openMemoriesPage = () => openPanel("memories")
-const resetMemEntryGate = (): void => {
-	memEntryClicks.value = 0
-	if (memEntryLeaveTimer) { clearTimeout(memEntryLeaveTimer); memEntryLeaveTimer = null }
-}
-
-
-/**
- * 点击设置页里的「记忆库」入口。
- * 前两次只给反应 (气泡 + 朗读), 第三次才真的打开。
- */
-const onMemEntryTap = (): void => {
-	memEntryClicks.value += 1
-	if (memEntryClicks.value >= MEM_ENTRY_CLICKS) {
-		resetMemEntryGate()
-		openMemoriesPage()
-		return
-	}
-	const left = MEM_ENTRY_CLICKS - memEntryClicks.value
-	/* 气泡用**小气泡**（`triggerBubble`，与「记住了：…」同一套），不用 Nori 气泡：
-	   · 与"记忆新内容"的提示视觉统一（用户 2026-09-27 要求）；
-	   · 小气泡 z-index 15，聊天面板打开时也看得见 —— 而 Nori 气泡（58）会盖在面板内容上。 */
-	triggerBubble(`这样子看的话，nori 会害羞的。（还差 ${left} 下）`, 3000)
-	speakSideLine("这样子看的话，nori 会害羞的。")
-	if (memEntryLeaveTimer) clearTimeout(memEntryLeaveTimer)
-	memEntryLeaveTimer = setTimeout(() => { memEntryLeaveTimer = null; memEntryClicks.value = 0 }, MEM_ENTRY_LEAVE_MS)
-}
 
 /** E2E/实机诊断探针: 聊天与记忆管线的最小状态快照 (纯读, 不建连接)。
  *  排查"发完消息后记忆/目标判定没动静"这类问题时, 控制台敲 `__noriDiagChat()` 就能看到
@@ -1010,16 +935,21 @@ const onMemEntryTap = (): void => {
 	hasStreamBridge: typeof (window as unknown as {NoriChat?: {chatStream?: unknown}}).NoriChat?.chatStream === "function",
 })
 
-const saveSettingsNow = () => {
-	// 如实反馈: 写盘失败时不再谎报"设置已保存", 而且把原生给的真实原因一并显示 ——
-	// 只说"存储不可写"会把 err:insert / err:stream / SecurityException 等差异全盖掉, 真机没法定位。
-	const raw = persistSettings()
-	applyRenderScale()
-	modelLoadMsg.value = ""
-	const ok = raw === "ok"
-	triggerBubble(ok ? "设置已保存" : `设置保存失败：${raw} —— 请打开「所有文件访问权限」（系统设置 → 应用 → NoriDroid → 特殊应用权限）`, ok ? 2000 : 6000)
+const refreshResources = (kind: string) => {
+	if (kind === "model") void initializeModels()
+	if (kind === "sfx") initializeSfxControls()
+	if (kind === "bgm" && !document.hidden && !window.__noriAppPaused && bgmState.value !== "downloading") {
+		applyQuiet()
+		restoreBgm()
+	}
 }
-
+provide(downloadsKey, useResourceDownloads({
+	downloadMissingAudio, downloadMissingPersona,
+	refresh: kind => {
+		if (kind === "model" && (ready.value || loading.value)) void refreshModelList()
+		else refreshResources(kind)
+	},
+}))
 /* ---------------- 悬浮窗 ---------------- */
 const {
 	floatPermission, floatPermissionHint, refreshFloatPermission,
@@ -1053,14 +983,77 @@ const onResize = () => {
 
 const {renderPause, onNativeVisibility, onVisibility} = useAppVisibility({
 	pauseRadio: radio.pause,
-	version: APP_VERSION, settings: () => cfg, setStageRenderPaused,
+	version: APP_VERSION, settings: () => cfg,
+	setStageRenderPaused,
 	refreshFloatPermission, refreshStorage, cancelStageInteraction, stopAutoDiary,
 	pomoUpdateDisplay, pomoRefreshDate,
 	memoryHasPersistError: () => !!health.value.lastPersistError,
-	refreshMemFromDisk, bgmHeld, chatStreaming, touchStreaming, messages,
+	refreshMemFromDisk: () => { refreshMemFromDisk(); resumeMemoryJobs() }, bgmHeld, chatStreaming, touchStreaming, messages,
 })
 
+// 进出房间只影响舞台和声音。计时由原生持有，离开不会隐式操控计时。
+const onStudyReading = (active: boolean) => {
+	if (!studyOpen.value) return
+	if (active) {
+		resetHeadLook()
+		l2d.resetLook()
+		cancelReturnToNeutral()
+		returnToNeutral()
+	}
+	setStageDisplay(active ? "reading" : "still")
+}
+function joinRoom(five: boolean) {
+	if (five) {
+		pomodoro.studyAction("refresh")
+		if (!pomodoro.studyReady.value || pomo.value.phase !== "idle") {
+			openPanel("pomo")
+			pomoMessage.value = pomodoro.studyMessage.value || "已有计时，已显示当前会话。"
+			return
+		}
+		pomodoro.studyAction("start", pomo.value)
+		if (!pomo.value.study) {
+			openPanel("pomo")
+			pomoMessage.value = pomodoro.studyMessage.value || "未能开始，请核对计时。"
+			return
+		}
+	}
+	enterStudy()
+}
+const enterStudy = () => {
+	if (studyOpen.value) return
+	studyOpen.value = true
+	if (introOn.value) introClose(true)
+	sideRailOpen.value = false
+	imageMenu.value = false
+	cancelStageInteraction()
+	setStageDisplay("still")
+	setSfxHeld(true)
+	disposePetAudio()
+	holdMusicAfterStudy.value = !!cfg.bgmEnabled
+	applyQuiet()
+	radio.pause()
+	stopTTS()
+}
+const leaveStudy = () => {
+	studyOpen.value = false
+	setSfxHeld(audioBlocked())
+	ambientTouch()
+	applyQuiet()
+	renderPause.setHidden(document.hidden)
+	setStageDisplay("stage")
+}
+const openStudyTimer = () => {
+	leaveStudy()
+	panel.value = "pomo"
+}
+const handleStudyBack = () => {
+	if (introOn.value) { introDialog.value?.back(); return true }
+	if (!studyOpen.value) return !!chatPanelRef.value?.backMenu()
+	studyRoom.value?.back()
+	return true
+}
 onMounted(async () => {
+	window.__noriStudyBack = handleStudyBack
 	window.addEventListener("resize", onResize)
 	bindChatViewport()
 
@@ -1082,6 +1075,7 @@ onMounted(async () => {
 
 
 	hydrateSettings(loadSettings())
+	setSfxHeld(audioBlocked())
 	setSfxVolume(Number(cfg.sfxVolume))
 	background.setQuality(cfg.deepseaQuality)
 	applyUiFont(cfg.uiFont)
@@ -1114,19 +1108,21 @@ onMounted(async () => {
 	setStageRenderPaused(renderPause.setHidden(document.hidden))
 	// Ambient 主动搭话: 安静几分钟后轻轻说一句 (语料本地, 零 token)
 	startAmbient({
-		speak: (line) => {
-			if (!chatOpen.value) showAiBubble(line)
+		speak: async (line) => {
+			if (!chatTools.ambient() || studyOpen.value || chatOpen.value || panel.value || document.hidden || window.__noriAppPaused) return false
+			showAiBubble(line)
+			await nextTick()
+			const bubble = document.querySelector(portraitLayout.value ? ".portrait-reply" : ".ai-bubble")
+			return !studyOpen.value && !chatOpen.value && !panel.value && !document.hidden && !window.__noriAppPaused &&
+				aiBubble.value === line && !!bubble?.getClientRects().length
 		},
 		goalLine: () => {
-			const line = goalCarePrompt(true)
-			if (line) {
-				const m = line.match(/「(.+?)」/)
-				return m ? `对了，你说要「${m[1]}」的，进展怎么样啦？不要有压力哦，我就是问问。` : line
-			}
-			return null
+			const goal = ambientGoalFromChat()
+			return goal ? {line: goal.line, onShown: () => commitGoalCare(goal)} : null
 		},
 		idleAllowed: () =>
-			panel.value === "" && !chatOpen.value && !chatStreaming.value && !touchStreaming.value && !typing.value,
+			!studyOpen.value && panel.value === "" && !chatOpen.value && !chatStreaming.value && !touchStreaming.value && !typing.value &&
+			chatTools.ambient() && !keyboardOpen.value && !pendingImage.value && !discussion.value && !diaryReference.value && allowAmbientFromChat(),
 	})
 	startQuietTimer()
 	window.__noriRenderScale = normalizeRenderScale(renderScaleNum.value, 1)
@@ -1138,11 +1134,8 @@ onMounted(async () => {
 
 	if (!localStorage.getItem(INTRO_SEEN_KEY) && (!storageReady.value || !modelReady.value)) {
 		setTimeout(() => {
-			if (!localStorage.getItem(INTRO_SEEN_KEY) && !introOn.value) introOpen()
+			if (!studyOpen.value && !localStorage.getItem(INTRO_SEEN_KEY) && !introOn.value && !panel.value && !chatOpen.value && !draft.value) introOpen()
 		}, 1600)
-	} else if (!storageReady.value && !localStorage.getItem("storage_asked")) {
-		localStorage.setItem("storage_asked", "1")
-		setTimeout(grantStorage, 1200)
 	}
 	const loadedChat = loadChat()
 	const cleanedChat = loadedChat.map((m) => {
@@ -1151,17 +1144,19 @@ onMounted(async () => {
 		return content === m.content ? m : {...m, content}
 	}).filter((m) => m.role === "system" || m.content.trim() || m.parts?.length)
 	messages.value = cleanedChat
+	resumeMemoryJobs()
 	if (cleanedChat.length !== loadedChat.length || cleanedChat.some((m, i) => m !== loadedChat[i])) persistChat(cleanedChat)
 	refreshMemView()
 	window.dispatchEvent(new Event("nori-diary-updated"))
 	// 自定义人设的那行状态 (有导入过就显示「自定义 · N 字」, 否则内置)
 	refreshPersonaState()
-	if (cfg.apiKey.trim()) refreshModels(false)
 
 	await initializeModels()
 })
 
 onBeforeUnmount(async () => {
+	delete window.__noriStudyBack
+	setSfxHeld(false)
 	radio.cancel(); radio.pause()
 	cancelModelTagPress()
 	flushTransformSave()

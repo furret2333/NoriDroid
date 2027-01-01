@@ -9,12 +9,13 @@
  *
  * 运行: node tmp-memcheck/e2e-goal-done.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9411
 const profile = mkdtempSync(join(tmpdir(), "nori-goal-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
@@ -143,19 +144,19 @@ try {
 	 *   ② 发送后要等回复走完 (chatStreaming 期间不注入)。 */
 	const openChat = async () => {
 		const r = await evalJs(`(() => {
-			if (document.querySelector(".chat-input input")) return "already"
+			if (document.querySelector(".chat-input textarea")) return "already"
 			const fab = [...document.querySelectorAll(".fab")].find(x => /聊天|对话/.test(x.textContent));
 			if (!fab) return "NO_FAB"; fab.click(); return "CLICKED"
 		})()`)
 		for (let i = 0; i < 12; i += 1) {
-			if (await evalJs(`!!document.querySelector(".chat-input input")`)) return r
+			if (await evalJs(`!!document.querySelector(".chat-input textarea")`)) return r
 			await sleep(250)
 		}
 		return "NO_INPUT"
 	}
 	const sendMsg = async (text) => {
 		const typed = await evalJs(`(() => {
-			const inp = document.querySelector(".chat-input input") || document.querySelector(".chat-input textarea");
+			const inp = document.querySelector(".chat-input textarea");
 			if (!inp) return false;
 			inp.value = ${JSON.stringify(text)};
 			inp.dispatchEvent(new Event("input", {bubbles: true}));

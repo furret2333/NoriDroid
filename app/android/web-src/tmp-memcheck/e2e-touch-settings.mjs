@@ -1,4 +1,5 @@
 // 真实 Vue 页面 + 假渲染器/原生桥；不依赖未随仓库提供的模型，不调用外部 API。
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import assert from "node:assert/strict"
 import {spawn} from "node:child_process"
 import {mkdtempSync, writeFileSync} from "node:fs"
@@ -65,7 +66,7 @@ try {
 		transformIndexHtml() { return [{tag: "script", children: shim, injectTo: "head-prepend"}] },
 	}]})
 	await server.listen()
-	edge = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"], {stdio: "ignore", windowsHide: true})
+	edge = spawn(requireEdgeBinary(), ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"], {stdio: "ignore", windowsHide: true})
 	let debugUrl
 	await until(async () => { try { debugUrl = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl; return !!debugUrl } catch { return false } }, "Edge")
 	ws = new WebSocket(debugUrl)
@@ -186,7 +187,7 @@ try {
 	await send("Emulation.setDeviceMetricsOverride", {width: 900, height: 500, deviceScaleFactor: 1, mobile: true}, sessionId); await sleep(180)
 	check("横屏编辑器位于右侧，保留模型操作空间", await js('(() => { const r=document.querySelector(".touch-editor").getBoundingClientRect();return r.left>450 && r.right<=innerWidth+1 && r.bottom<=innerHeight+1 })()'))
 	await click(".touch-top button", "✕")
-	check("横屏导航五个入口均分，无第六列留白", await js('(() => { const dock=document.querySelector(".dock");const buttons=[...dock.querySelectorAll(".fab")];const style=getComputedStyle(dock);const r=dock.getBoundingClientRect();const first=buttons[0].getBoundingClientRect();const last=buttons.at(-1).getBoundingClientRect();const innerRight=r.right-parseFloat(style.paddingRight)-parseFloat(style.borderRightWidth);const innerLeft=r.left+parseFloat(style.paddingLeft)+parseFloat(style.borderLeftWidth);return buttons.length===5 && style.gridTemplateColumns.split(" ").length===5 && Math.abs(last.right-innerRight)<1 && Math.abs(first.left-innerLeft)<1 && r.width<500 })()'))
+	check("横屏导航七个入口均分，无空列", await js('(() => { const dock=document.querySelector(".dock");const buttons=[...dock.querySelectorAll(".fab")];const style=getComputedStyle(dock);const r=dock.getBoundingClientRect();const first=buttons[0].getBoundingClientRect();const last=buttons.at(-1).getBoundingClientRect();const innerRight=r.right-parseFloat(style.paddingRight)-parseFloat(style.borderRightWidth);const innerLeft=r.left+parseFloat(style.paddingLeft)+parseFloat(style.borderLeftWidth);return buttons.length===7 && style.gridTemplateColumns.split(" ").length===7 && Math.abs(last.right-innerRight)<1 && Math.abs(first.left-innerLeft)<1 && r.width<500 })()'))
 	check("页面无未处理异常", errors.length === 0)
 	console.log(`\n${passed} touch UI checks passed (fake renderer; no external API)`)
 } catch (error) { console.error(error); process.exitCode = 1 }

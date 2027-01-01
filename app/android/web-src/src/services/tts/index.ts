@@ -9,6 +9,7 @@
  * - stop(): 停止一切 (含已排队的句子)
  * - test(s): 连接测试
  */
+import {newUsageTask} from "../usage"
 import type {Settings} from "../chat"
 import {withTtsTransport, recordingChapter} from "./transportQueue"
 import {DEFAULT_FISH_TTS, cleanSpeechText, streamFishTTS, testFishTTS, type FishTTSConfig} from "./fishaudio"
@@ -26,14 +27,21 @@ import {
 export type {FishTTSConfig, CosyConfig}
 
 const player = new StreamPlayer()
+let speechPlaybackAllowed: (() => boolean) | undefined
+
+/** 播放限制独立于合成配置，电台离线制作仍可检查服务是否已配置。 */
+export const setSpeechPlaybackAllowed = (allow?: () => boolean) => { speechPlaybackAllowed = allow }
+const playbackBlocked = () => speechPlaybackAllowed?.() === false
 
 player.onPlaybackAmplitude = (rms) => notifyPlaybackAmplitude(rms)
 player.onPlaybackAmplitudeSource = (active) => setPlaybackAmplitudeSource(active)
 
 let currentAbort: AbortController | null = null
+let speechEpoch = 0
 
 /* ---------------- 会话式逐句播放状态 ---------------- */
 let speakSessionActive = false
+let speechTask: string | undefined
 /** 会话是否被强制中止 (stop): 已排队的句子也全部放弃 */
 let aborted = false
 /** 句子合成串行链: 保证音频顺序 = 句子顺序 */
@@ -103,7 +111,7 @@ export const cosyConfigOf = (s: Settings): CosyConfig => ({
 	apiKey: s.cosyApiKey ?? "",
 	baseUrl: s.cosyBaseUrl || "https://dashscope.aliyuncs.com",
 	model: s.cosyModel || "cosyvoice-v3.5-flash",
-	// 不使用系统音色: 留空就交给 streamCosyTTS 明确报错, 不要兜底成某个系统音色名
+	// 沿用设置页选择的音色，合成时不跨模型套用默认值
 	voice: s.cosyVoice ?? "",
 	format: "mp3",
 	sampleRate: 24000,
@@ -127,6 +135,7 @@ const streamTTS = async (
 	onChunk: (bytes: Uint8Array) => void,
 	signal?: AbortSignal,
 	format: VoiceChunkFormat = "mp3",
+	task?: string,
 ): Promise<{ok: boolean; error?: string}> => {
 	/* 把音频块喂给 lipSync 做编码格式的备用振幅分析；实际播放器分析器可用时会屏蔽这条提前到达信号。
 	   在这里接而不是改 cosyvoice/fishaudio 两个文件：本函数是唯一分发入口，一处覆盖两条通道。 */
@@ -135,9 +144,9 @@ const streamTTS = async (
 		onChunk(bytes)
 	}
 	if (providerOf(s) === "cosyvoice") {
-		return withTtsTransport(false, () => streamCosyTTS(text, cosyConfigOf(s), wrapped, signal))
+		return withTtsTransport(false, () => streamCosyTTS(text, cosyConfigOf(s), wrapped, signal, task))
 	}
-	return withTtsTransport(false, () => streamFishTTS(text, fishConfigOf(s), wrapped, signal))
+	return withTtsTransport(false, () => streamFishTTS(text, fishConfigOf(s), wrapped, signal, task))
 }
 
 /**
@@ -175,8 +184,8 @@ export const splitSpeechText = (buf: string, maxLen = 40, ellipsisAsBoundary = t
  * 开启一次"逐句朗读会话". 自动打断上一段.
  * @returns 是否成功开启 (未启用/缺 Key 返回 false)
  */
-export const beginSpeakSession = (s: Settings): boolean => {
-	if (!isTtsReady(s)) return false
+export const beginSpeakSession = (s: Settings, task?: string): boolean => {
+	if (!isTtsReady(s) || playbackBlocked()) return false
 	// 应用内音量 (每次会话按当前设置对齐, 悬浮窗/主界面都自动生效)
 	player.setVolume(volumeOf(s))
 	// 打断上一段 (含未开始排队的句子)
@@ -186,6 +195,7 @@ export const beginSpeakSession = (s: Settings): boolean => {
 	player.unlock()
 	aborted = false
 	speakSessionActive = true
+	speechTask = task ?? newUsageTask()
 	pendingEnd = false
 	return true
 }
@@ -198,14 +208,15 @@ export const speakAppend = (s: Settings, text: string): void => {
 	const clean = cleanSpeechText(text)
 	if (!speakSessionActive || !clean) return
 	const abort = new AbortController()
+	const task = speechTask
 	speakAborts.add(abort)
 	speakChain = speakChain.then(async () => {
 		try {
-			if (aborted) return
+			if (aborted || abort.signal.aborted || playbackBlocked()) return
 			const fmt = providerOf(s) === "cosyvoice" ? "mp3" : (fishConfigOf(s).format === "pcm" ? "pcm" : "mp3")
 			const res = await streamTTS(s, clean, (chunk) => {
-				player.pushChunk(chunk, fmt)
-			}, abort.signal, fmt)
+				if (!abort.signal.aborted && !playbackBlocked()) player.pushChunk(chunk, fmt)
+			}, abort.signal, fmt, task)
 			// 单句失败不打断整体, 但透传给界面提示
 			if (!res.ok && res.error && res.error !== "已停止") {
 				notifyError(res.error)
@@ -224,8 +235,9 @@ export const endSpeakSession = (): void => {
 	speakSessionActive = false
 	if (pendingEnd) return
 	pendingEnd = true
+	const ticket = speechEpoch
 	speakChain = speakChain.then(() => {
-		if (!aborted) player.endStream()
+		if (!aborted && ticket === speechEpoch) player.endStream()
 	})
 }
 
@@ -233,6 +245,7 @@ export const endSpeakSession = (): void => {
  * 一次性朗读一段文本 (自动打断上一段)
  */
 export const speak = async (s: Settings, text: string): Promise<{ok: boolean; error?: string}> => {
+	if (playbackBlocked()) return {ok: false, error: "当前声音已暂停，请先恢复声音"}
 	if (!isTtsReady(s)) return {ok: false, error: "TTS 未启用或未配置 API Key"}
 	if (!beginSpeakSession(s)) return {ok: false, error: "TTS 未启用或未配置 API Key"}
 	speakAppend(s, text)
@@ -244,6 +257,7 @@ export const speak = async (s: Settings, text: string): Promise<{ok: boolean; er
  * 停止一切朗读 (含已排队的句子), 并通知原生桥取消进行中的合成
  */
 export const stop = (): void => {
+	speechEpoch++
 	speakSessionActive = false
 	aborted = true
 	pendingEnd = false
@@ -270,22 +284,29 @@ export const stop = (): void => {
  * 连接测试: 合成"测试"并试播
  */
 export const test = async (s: Settings): Promise<{ok: boolean; error?: string}> => {
+	if (playbackBlocked()) return {ok: false, error: "当前声音已暂停，请先恢复声音"}
 	stop()
+	const request = currentAbort = new AbortController()
 	player.reset()
 	player.unlock()
-	if (providerOf(s) === "cosyvoice") {
-		if (!(s.cosyApiKey ?? "").trim()) return {ok: false, error: "请先填写千问 API Key"}
-		let gotBytes = 0
-		const res = await withTtsTransport(false, () => streamCosyTTS("测试", cosyConfigOf(s), () => { gotBytes++ }))
-		if (!res.ok) return {ok: false, error: res.error}
-		if (!gotBytes) return {ok: false, error: "连接成功但未收到音频数据"}
-	} else {
-		const cfg = fishConfigOf(s)
-		if (!cfg.apiKey.trim()) return {ok: false, error: "请先填写 Fish Audio API Key"}
-		const res = await withTtsTransport(false, () => testFishTTS(cfg))
-		if (!res.ok) return {ok: false, error: res.error}
+	try {
+		if (providerOf(s) === "cosyvoice") {
+			if (!(s.cosyApiKey ?? "").trim()) return {ok: false, error: "请先填写千问 API Key"}
+			let gotBytes = 0
+			const res = await withTtsTransport(false, () => streamCosyTTS("测试", cosyConfigOf(s), () => { gotBytes++ }, request.signal))
+			if (!res.ok) return {ok: false, error: res.error}
+			if (!gotBytes) return {ok: false, error: "连接成功但未收到音频数据"}
+		} else {
+			const cfg = fishConfigOf(s)
+			if (!cfg.apiKey.trim()) return {ok: false, error: "请先填写 Fish Audio API Key"}
+			const res = await withTtsTransport(false, () => testFishTTS(cfg, request.signal))
+			if (!res.ok) return {ok: false, error: res.error}
+		}
+	} finally {
+		if (currentAbort === request) currentAbort = null
 	}
 	// 试播 (测试未播放, 这里重新合成一段短音并播放)
+	if (request.signal.aborted || playbackBlocked()) return {ok: false, error: "已停止"}
 	const r2 = await speak(s, "你好,我是nori")
 	return r2
 }

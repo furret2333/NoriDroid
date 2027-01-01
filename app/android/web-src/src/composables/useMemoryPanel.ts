@@ -3,8 +3,10 @@ import {loadChat, sendChat, writeFile, type ChatMsg} from "../services/chat"
 import {listDiary} from "../services/nori-diary"
 import {needsSummaryRewrite, summaryRepairRange} from "../services/memory/summary"
 import {readMemoryDispatchToken} from "../services/memory/storage"
+import {matchesFactSource} from "../services/memory/evidence"
+import {sharedExperience} from "../services/memory/events"
 import {
-	listAll, listInvalidMemories, listFadedMemories, listDeletedMemories,
+	listAll, listInvalidMemories, listFadedMemories, listDeletedMemories, goalHistoryLabel,
 	listBlocks, listUnblockedMemories, organizeProgress, listGoals,
 	hasMemoryBackup, restoreMemoryBackup, backupMemoryNow,
 	restoreFadedMemory, fadeMemoryManually, restoreDeletedMemory, deleteMemoryForever,
@@ -374,13 +376,14 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 		]
 		let memoryToken: string | undefined
 		const r = await sendChat(cfg.baseUrl, cfg.apiKey, cfg.model, request, false, sourceAvailable ? {
+			usage: {kind: "memory"},
 			prepareMessages: () => {
 				memoryToken = readMemoryDispatchToken()
 				if (!sourceAvailable()) throw new Error("原对话或总结已变动")
 				return request
 			},
 			memoryDispatchToken: () => memoryToken,
-		} : undefined)
+		} : {usage: {kind: "memory"}})
 		if (!r.ok) throw new Error(r.message || "模型调用失败")
 		return r.content ?? ""
 	}
@@ -411,7 +414,10 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 		memOrganizing.value = true
 		memOrgMsg.value = ""
 		try {
-			const summarized = await summarizeIfNeeded(messages.value, callSummaryModel, !!cfg.memoryLlmExtract, true, retryKey)
+			const withMemory = !!cfg.memoryLlmExtract
+			const summarized = await summarizeIfNeeded(messages.value, (prompt, available) =>
+				callSummaryModel(prompt, () => !!cfg.memoryLlmExtract === withMemory && available?.() !== false),
+				withMemory, true, retryKey, () => messages.value)
 			const saved = await flushMemoryPersist()
 			maybeAutoTuneExamples()   // 自动优化 (开关打开时): 新增够 20 条就顺手刷新示例
 			refreshMemView()
@@ -475,11 +481,11 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 		void reportSaved(changed ? "已记下变化，旧说法留在「已作废」" : "已纠正，原说法移入「已删除」")
 		return true
 	}
-	const memorySource = (memory: MemoryItem): ChatMsg | undefined => {
+	const memorySource = (memory: MemoryItem) => {
 		const verified = profileEntries.value.find(entry => entry.memory.id === memory.id)?.source
 		if (verified) return verified
-		const ids = new Set(memory.sourceMessages?.map(source => source.id))
-		return messages.value.find(message => message.id && ids.has(message.id) && message.role === "user" && message.origin !== "touch")
+		if (memory.sourceKind === "manual" || (memory.type === "event" && sharedExperience(memory.content))) return
+		return messages.value.find(message => memory.sourceMessages?.some(source => matchesFactSource(source, message)))
 	}
 
 	/** 撤销上次清空/清理 (用 before-clear 快照整体还原) */
@@ -542,9 +548,9 @@ export const useMemoryPanel = (options: MemoryPanelOptions) => {
 		// 已作废的记忆 (B1): 导出要带上"历史" —— 用户可能靠它复盘 she 是什么时候改口的
 		const invalid = listInvalidMemories()
 		if (invalid.length) {
-			lines.push("", `## 已作废的记忆（${invalid.length} 条 · 已被后来说的话取代，Nori 不再使用）`)
+			lines.push("", `## 历史记忆（${invalid.length} 条）`)
 			for (const m of invalid) {
-				lines.push(`- [${typeLabel(m.type)}·${memProvenance(m)}] ${m.content} · 记于 ${fmtTs(m.createdAt)} · 作废于 ${fmtTs(m.invalidAt ?? 0)}`)
+				lines.push(`- [${typeLabel(m.type)}·${memProvenance(m)}] ${m.content} · 记于 ${fmtTs(m.createdAt)} · ${goalHistoryLabel(m.goalOutcome)} ${fmtTs(m.invalidAt ?? 0)}`)
 			}
 		}
 		// 已收起 / 回收站 (2026-09-29 补): 导出要能当"全量备份"用 —— 从新包退回旧包前,

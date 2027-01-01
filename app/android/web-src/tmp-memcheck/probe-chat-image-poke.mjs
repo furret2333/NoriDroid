@@ -1,4 +1,5 @@
 /* 真实 Vue 页面 + 假原生桥：横竖屏布局、画布锁定、图片/排队与戳戳，不调用真实聊天模型。 */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
@@ -80,7 +81,7 @@ try {
 			await until(serverReady, "harness")
 		}
 	}
-	edge = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", [
+	edge = spawn(requireEdgeBinary(), [
 		"--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
 		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=360,780", "about:blank",
 	], {stdio: "ignore", windowsHide: true})
@@ -112,10 +113,10 @@ try {
 	await send("Page.navigate", {url: pageUrl}, sessionId)
 	await until(() => evalJs('!!document.querySelector(".fab") && !!window.NoriChat'), "Vue 页面")
 	await until(() => evalJs('!!document.querySelector(".l2d-host canvas") && !document.querySelector(".topbar .loading")'), "Live2D 加载")
-	check("竖屏默认常驻输入栏，历史与底部 Dock 收起", await evalJs('!!document.querySelector(".stage-root.portrait") && !!document.querySelector(".chat-input input") && !document.querySelector(".chat-history").offsetHeight && !document.querySelector(".dock").offsetHeight'))
+	check("竖屏默认常驻输入栏，历史与底部 Dock 收起", await evalJs('!!document.querySelector(".stage-root.portrait") && !!document.querySelector(".chat-input textarea") && !document.querySelector(".chat-history").offsetHeight && !document.querySelector(".dock").offsetHeight'))
 	check("右侧默认只露把手", await evalJs('!!document.querySelector(".side-rail-handle") && !document.querySelector(".side-rail-items").offsetHeight'))
 	await evalJs('document.querySelector(".side-rail-handle").click()')
-	check("展开侧栏显示四个功能入口", await evalJs('document.querySelector(".side-rail-items").offsetHeight > 0 && [...document.querySelectorAll(".side-action")].map(b => b.textContent.trim()).join(",") === "日记,模型,番茄,设置"'))
+	check("展开侧栏显示陪学在内的六个功能入口", await evalJs('document.querySelector(".side-rail-items").offsetHeight > 0 && [...document.querySelectorAll(".side-action")].map(b => b.textContent.trim()).join(",") === "陪学,电台,日记,模型,番茄,设置"'))
 	await evalJs('document.querySelector(".side-rail-mask").dispatchEvent(new PointerEvent("pointerdown", {bubbles: true}))')
 	check("点外部收起侧栏", await evalJs('!document.querySelector(".side-rail-items").offsetHeight'))
 	await evalJs('document.querySelector(".side-rail-handle").click(); [...document.querySelectorAll(".side-action")].find(b => b.textContent.includes("设置")).click()')
@@ -131,12 +132,12 @@ try {
 	await sleep(300)
 	await evalJs('document.querySelector(".sheet-head .x").click()')
 	await until(() => evalJs('!document.querySelector(".sheet")'), "关闭设置")
-	await evalJs('document.querySelector(".chat-input input").focus()')
+	await evalJs('document.querySelector(".chat-input textarea").focus()')
 	await until(() => evalJs('!!document.querySelector(".stage-root.portrait.keyboard-open")'), "设置键盘返回聊天")
-	check("设置页唤起键盘后回聊天仍保持竖屏并识别键盘", await evalJs('!!document.querySelector(".stage-root.portrait.keyboard-open") && document.querySelector(".chat-input input").getBoundingClientRect().bottom <= innerHeight'))
+	check("设置页唤起键盘后回聊天仍保持竖屏并识别键盘", await evalJs('!!document.querySelector(".stage-root.portrait.keyboard-open") && document.querySelector(".chat-input textarea").getBoundingClientRect().bottom <= innerHeight'))
 	await send("Emulation.setDeviceMetricsOverride", {width: 360, height: 780, deviceScaleFactor: 1, mobile: true}, sessionId)
 	await until(() => evalJs('!document.querySelector(".stage-root.keyboard-open")'), "收起设置键盘")
-	await evalJs('document.querySelector(".chat-input input").blur()')
+	await evalJs('document.querySelector(".chat-input textarea").blur()')
 	const touch = (type, points) => send("Input.dispatchTouchEvent", {type, touchPoints: points}, sessionId)
 	const pressTag = async (ms, move = false) => {
 		const point = await evalJs('(() => { const r = document.querySelector(".tag").getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2, id: 1} })()')
@@ -220,12 +221,12 @@ try {
 		await evalJs(`document.querySelectorAll(".image-menu button")[${source === "album" ? 0 : 1}].click()`)
 		await until(() => evalJs('!document.querySelector(".image-menu button").disabled'), "选择结束")
 	}
-	const draft = async (text) => evalJs(`(() => { const input = document.querySelector(".chat-input input"); input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event("input", {bubbles: true})) })()`)
+	const draft = async (text) => evalJs(`(() => { const input = document.querySelector(".chat-input textarea"); input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event("input", {bubbles: true})) })()`)
 	// 生成中按钮承担停止；输入框 Enter 仍走原排队路径。
-	const sendText = async (text) => { await draft(text); await evalJs('document.querySelector(".chat-input input").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}))') }
+	const sendText = async (text) => { await draft(text); await evalJs('document.querySelector(".chat-input textarea").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}))') }
 	const idle = () => until(() => evalJs('!document.querySelector(".poke").disabled'), "生成结束")
 	const payloads = () => evalJs("window.__toolPayloads")
-	const layout = async () => evalJs(`(() => { const panel = document.querySelector(".chat-panel"); const input = panel.querySelector("input").getBoundingClientRect(); return panel.scrollWidth <= panel.clientWidth + 1 && input.width >= 150 && [...panel.querySelectorAll(".chat-tools button, .composer-more > button, .send")].every(b => { const r = b.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight }) })()`)
+	const layout = async () => evalJs(`(() => { const panel = document.querySelector(".chat-panel"); const input = panel.querySelector(".chat-input textarea").getBoundingClientRect(); return panel.scrollWidth <= panel.clientWidth + 1 && input.width >= 150 && [...panel.querySelectorAll(".chat-tools button, .composer-more > button, .send")].every(b => { const r = b.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight }) })()`)
 	await idle()
 	check("360px 窄屏输入与工具按钮不溢出", await layout())
 	await choose("album")
@@ -233,7 +234,7 @@ try {
 	check("仅图片也能发送", await evalJs('!!document.querySelector(".image-preview") && !document.querySelector(".send").disabled'))
 	await draft("保留草稿")
 	await evalJs('document.querySelector(".image-remove").click()')
-	check("移除图片保留草稿", await evalJs('!document.querySelector(".image-preview") && document.querySelector(".chat-input input").value === "保留草稿"'))
+	check("移除图片保留草稿", await evalJs('!document.querySelector(".image-preview") && document.querySelector(".chat-input textarea").value === "保留草稿"'))
 	await evalJs("window.__cancelPick = true")
 	await choose("album")
 	check("取消相册不添加图片", await evalJs('!document.querySelector(".image-preview")'))
@@ -261,14 +262,14 @@ try {
 	await evalJs('window.__layoutCanvas = document.querySelector(".l2d-host canvas")')
 	await send("Emulation.setDeviceMetricsOverride", {width: 780, height: 360, deviceScaleFactor: 1, mobile: true}, sessionId)
 	await until(() => evalJs('!document.querySelector(".stage-root.portrait") && !!document.querySelector(".chat-tools")'), "横屏布局")
-	check("横屏保持底部五入口和原聊天工具栏", await evalJs('!!document.querySelector(".dock").offsetHeight && document.querySelectorAll(".fab").length === 5 && !document.querySelector(".side-rail") && !document.querySelector(".history-toggle")'))
-	check("切换横屏保留草稿和图片，不重挂模型", await evalJs('document.querySelector(".chat-input input").value === "旋转保留草稿" && !!document.querySelector(".image-preview") && document.querySelector(".l2d-host canvas") === window.__layoutCanvas'))
+	check("横屏保持底部七入口和原聊天工具栏", await evalJs('!!document.querySelector(".dock").offsetHeight && [...document.querySelectorAll(".dock .fab-label")].map(e => e.textContent.trim()).join(",") === "电台,日记,模型,陪学,番茄,设置,对话" && !document.querySelector(".side-rail") && !document.querySelector(".history-toggle")'))
+	check("切换横屏保留草稿和图片，不重挂模型", await evalJs('document.querySelector(".chat-input textarea").value === "旋转保留草稿" && !!document.querySelector(".image-preview") && document.querySelector(".l2d-host canvas") === window.__layoutCanvas'))
 	await send("Emulation.setDeviceMetricsOverride", {width: 360, height: 780, deviceScaleFactor: 1, mobile: true}, sessionId)
 	await until(() => evalJs('!!document.querySelector(".stage-root.portrait") && !!document.querySelector(".composer-more")'), "返回竖屏")
-	check("返回竖屏保留历史展开、草稿、图片和画布", await evalJs('!!document.querySelector(".chat-history").offsetHeight && document.querySelector(".chat-input input").value === "旋转保留草稿" && !!document.querySelector(".image-preview") && document.querySelector(".l2d-host canvas") === window.__layoutCanvas'))
+	check("返回竖屏保留历史展开、草稿、图片和画布", await evalJs('!!document.querySelector(".chat-history").offsetHeight && document.querySelector(".chat-input textarea").value === "旋转保留草稿" && !!document.querySelector(".image-preview") && document.querySelector(".l2d-host canvas") === window.__layoutCanvas'))
 	await evalJs('document.querySelector(".image-remove").click(); document.querySelector(".history-toggle").click()')
 	await until(() => evalJs('!document.querySelector(".chat-history").offsetHeight'), "历史收起动画结束")
-	check("收起历史后只剩输入栏和最新回复气泡", await evalJs('!document.querySelector(".chat-history").offsetHeight && !!document.querySelector(".chat-input input") && !!document.querySelector(".portrait-reply")'))
+	check("收起历史后只剩输入栏和最新回复气泡", await evalJs('!document.querySelector(".chat-history").offsetHeight && !!document.querySelector(".chat-input textarea") && !!document.querySelector(".portrait-reply")'))
 	/* v2.2.0 起气泡改成**分段渲染**（bubbleSegments: 每段一个 .portrait-reply-text），
 	   原来的"最多三行" line-clamp 随之退役 —— 改成"每段限宽 + 整块不超出视口"来防铺满屏。 */
 	check("回复气泡透明底 + 分段渲染 + 宽度有上限 (不铺满屏)", await evalJs(`(() => {
@@ -289,7 +290,7 @@ try {
 	await evalJs('window.__noriChatDelta("生成中的第一句。"); window.__streamBubble = document.querySelector(".portrait-reply")')
 	await until(() => evalJs('document.querySelector(".portrait-reply")?.textContent.includes("第一句")'), "流式气泡")
 	await sleep(9200)
-	check("生成超过9秒时回复气泡仍保留，发送按钮变停止", await evalJs('document.querySelector(".portrait-reply")?.textContent.includes("第一句") && document.querySelector(".send").textContent === "停止" && !document.querySelector(".send").disabled'))
+	check("生成超过9秒时回复气泡仍保留，发送按钮变停止", await evalJs('document.querySelector(".portrait-reply")?.textContent.includes("第一句") && document.querySelector(".send").textContent === "停止生成" && !document.querySelector(".send").disabled'))
 	await evalJs('window.__noriChatDelta("接着第二句。");')
 	await until(() => evalJs('document.querySelector(".portrait-reply")?.textContent.includes("第二句")'), "流式更新")
 	check("流式增量更新同一个气泡，不反复重建", await evalJs('document.querySelector(".portrait-reply") === window.__streamBubble'))
@@ -308,9 +309,9 @@ try {
 	check("戳戳明确告诉模型动作并注入简短灵活指令", poke.at(-1).content.includes("戳戳") && poke.some(m => m.role === "system" && m.content.includes("自然闲聊 1～3 句")))
 	check("戳戳复用时间和文字历史，未带旧图", poke.every(m => typeof m.content === "string") && poke.some(m => m.content.includes("当前时间")))
 	check("连续戳戳只触发一次生成", await evalJs('window.__toolPayloads.length === 5 && document.querySelector(".poke").disabled'))
-	const composingEnter = () => evalJs('(() => { const input = document.querySelector(".chat-input input"); input.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true})); input.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", isComposing: true, bubbles: true})); input.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true})); })()')
-	const legacyEnter = () => evalJs('document.querySelector(".chat-input input").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", keyCode: 229, bubbles: true}))')
-	const unchangedImeDraft = () => evalJs('window.__toolPayloads.length === 5 && !document.querySelector(".queue-hint") && document.querySelector(".chat-input input").value === "输入法确认文字"')
+	const composingEnter = () => evalJs('(() => { const input = document.querySelector(".chat-input textarea"); input.dispatchEvent(new CompositionEvent("compositionstart", {bubbles: true})); input.dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", isComposing: true, bubbles: true})); input.dispatchEvent(new CompositionEvent("compositionend", {bubbles: true})); })()')
+	const legacyEnter = () => evalJs('document.querySelector(".chat-input textarea").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", keyCode: 229, bubbles: true}))')
+	const unchangedImeDraft = () => evalJs('window.__toolPayloads.length === 5 && !document.querySelector(".queue-hint") && document.querySelector(".chat-input textarea").value === "输入法确认文字"')
 	await draft("输入法确认文字")
 	await composingEnter()
 	check("生成中输入法合成回车保留草稿且不发送或排队", await unchangedImeDraft())
@@ -323,13 +324,13 @@ try {
 	check("空闲时输入法合成回车保留草稿且不发送或排队", await unchangedImeDraft())
 	await legacyEnter()
 	check("空闲时 keyCode 229 回车保留草稿且不发送或排队", await unchangedImeDraft())
-	await evalJs('window.__holdReply = false; document.querySelector(".chat-input input").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}))')
+	await evalJs('window.__holdReply = false; document.querySelector(".chat-input textarea").dispatchEvent(new KeyboardEvent("keydown", {key: "Enter", bubbles: true}))')
 	await until(() => evalJs("window.__toolPayloads.length === 6"), "输入法确认后普通回车发送")
 	await idle()
 	await sleep(250)
 	all = await payloads()
-	check("输入法确认后的普通回车只发送一次正文", all.length === 6 && messageBody(all[5].at(-1).content) === "输入法确认文字" && await evalJs('!document.querySelector(".queue-hint") && document.querySelector(".chat-input input").value === ""'))
-	await evalJs('document.querySelector(".chat-input input").focus(); document.querySelector(".history-toggle").click()')
+	check("输入法确认后的普通回车只发送一次正文", all.length === 6 && messageBody(all[5].at(-1).content) === "输入法确认文字" && await evalJs('!document.querySelector(".queue-hint") && document.querySelector(".chat-input textarea").value === ""'))
+	await evalJs('document.querySelector(".chat-input textarea").focus(); document.querySelector(".history-toggle").click()')
 	for (let height = 740; height >= 300; height -= 40) {
 		await send("Emulation.setDeviceMetricsOverride", {width: 360, height, screenWidth: 360, screenHeight: 780, deviceScaleFactor: 1, mobile: true}, sessionId)
 		await sleep(40)
@@ -344,10 +345,10 @@ try {
 	await until(() => evalJs('!!document.querySelector(".stage-root.portrait")'), "键盘期间返回竖屏")
 	check("键盘未收起时旋转回来仍识别竖屏并保留画布", await evalJs('!!document.querySelector(".stage-root.portrait.keyboard-open") && document.querySelector(".l2d-host canvas") === window.__layoutCanvas'))
 	// 用默认画布位置截图，避免前面的捏合测试放大模型影响外观审查。
-	await send("Emulation.setDeviceMetricsOverride", {width: 360, height: 780, deviceScaleFactor: 1, mobile: true}, sessionId)
-	await evalJs('["l2d_scale_ARGNori", "l2d_offset_x_ARGNori", "l2d_offset_y_ARGNori"].forEach(key => localStorage.removeItem(key))')
-	await send("Page.navigate", {url: pageUrl}, sessionId)
-	await until(() => evalJs('!!document.querySelector(".l2d-host canvas") && !document.querySelector(".topbar .loading") && !!document.querySelector(".composer-more")'), "默认画布截图页")
+	await send("Emulation.setDeviceMetricsOverride", {width: 360, height: 780, screenWidth: 360, screenHeight: 780, deviceScaleFactor: 1, mobile: true}, sessionId)
+	await evalJs('document.activeElement?.blur(); window.__probeReloadPending = true; ["l2d_scale_ARGNori", "l2d_offset_x_ARGNori", "l2d_offset_y_ARGNori"].forEach(key => localStorage.removeItem(key))')
+	await send("Page.reload", {}, sessionId)
+	await until(() => evalJs('!window.__probeReloadPending && !!document.querySelector(".l2d-host canvas") && !document.querySelector(".topbar .loading") && !!document.querySelector(".composer-more")'), "默认画布截图页")
 	check("外观截图使用默认模型位置和缩放", sameView({scale: 1.12, offsetX: 0, offsetY: 0}, await view()))
 	await evalJs(`(() => {
 		window.NoriChat.chat = () => setTimeout(() => window.__noriChatRes?.(JSON.stringify({ok: true, content: "{}"})), 10);
@@ -366,7 +367,7 @@ try {
 	writeFileSync(path.join(root, "tmp-memcheck/_chat-tools-360.png"), Buffer.from(screenshot.data, "base64"))
 	await evalJs('document.querySelector(".composer-more > button").click(); document.querySelector(".side-rail-handle").click()')
 	await until(() => evalJs('[...document.querySelectorAll(".side-action img")].every(img => img.complete && img.naturalWidth > 0)'), "侧栏图标加载")
-	check("侧栏复用的四个图标全部正常显示", await evalJs('document.querySelectorAll(".side-action img").length === 4 && [...document.querySelectorAll(".side-action img")].every(img => img.naturalWidth > 0)'))
+	check("侧栏的六个图标全部正常显示", await evalJs('document.querySelectorAll(".side-action img").length === 6 && [...document.querySelectorAll(".side-action img")].every(img => img.naturalWidth > 0)'))
 	const sideScreenshot = await send("Page.captureScreenshot", {format: "png"}, sessionId)
 	writeFileSync(path.join(root, "tmp-memcheck/_portrait-side-rail.png"), Buffer.from(sideScreenshot.data, "base64"))
 	await evalJs('document.querySelector(".side-rail-handle").click(); document.querySelector(".history-toggle").click()')

@@ -84,15 +84,22 @@ const cases = [
 	["直接", "吃东西要注意什么过敏", ["allergy"]], ["直接", "我平时跑步怎么安排", ["sport"]],
 	["别名", "推荐一部科幻片", ["movie"]], ["别名", "考前复习怎么安排", ["exam"]],
 	["别名", "养宠物要花多少钱", ["pet"]], ["别名", "我开发的项目进度怎么样", ["project"]],
-	["别名", "想锻炼身体", ["sport"]], ["别名", "那个开放世界游戏", ["game"]],
-	["改写", "我叫什么", ["name"]], ["改写", "想看太空题材的影片", ["movie"]],
-	["改写", "米哈游那个开放世界作品", ["game"]], ["改写", "我报考研究生的事", ["exam"]],
+	["别名", "想锻炼身体", ["sport"]], ["别名", "那个开放世界游戏", ["game"], true],
+	["改写", "我叫什么", ["name"]], ["改写", "想看太空题材的影片", ["movie"], true],
+	["改写", "米哈游那个开放世界作品", ["game"], true], ["改写", "我报考研究生的事", ["exam"]],
 	["无关", "今天天气怎么样", []], ["无关", "你好呀", []], ["无关", "这道数学题怎么解", []],
 	["无关", "我喜欢这个按钮的颜色", []], ["无关", "朋友问我天气怎么样", []],
 	["无关", "帮我准备一份会议纪要模板", []], ["无关", "我的电脑怎么重装系统", []],
 	["无关", "电影票丢了怎么补办", []],
-].map(([category, query, required]) => ({category, query, required}))
+].map(([category, query, required, requiresExternalKnowledge = false]) => ({category, query, required, requiresExternalKnowledge}))
 
+// 保留上面的原始库、问题和标注。另测明确带有题材、厂商的条目，以及相似但不匹配的干扰项。
+const evidenceLib = lib.map(m => m.id === "movie" ? {...m, kw: [...m.kw, "太空"]}
+	: m.id === "game" ? {...m, kw: [...m.kw, "米哈游", "开放世界"]} : m)
+const unrelatedMedia = [
+	item("puzzle", "我喜欢玩俄罗斯方块", {type: "preference", kw: ["游戏", "解谜"]}),
+	item("horror", "我最喜欢的电影是《午夜凶铃》", {type: "preference", kw: ["恐怖片"]}),
+]
 try {
 	for (const mode of ["正文与别名", "模拟AI选择", "AI失败降级"]) {
 		for (const c of cases) await run(store(lib), async m => {
@@ -106,9 +113,24 @@ try {
 			const ids = m.materializeRecall(selection).ids
 			const missing = c.required.filter(id => !ids.includes(id))
 			const extra = ids.filter(id => !c.required.includes(id))
-			record(`召回/${mode}`, `${c.category}：${c.query}`, !missing.length && !extra.length,
-				{category: c.category, query: c.query, required: c.required, ids, missing, extra, candidates})
+			const abstain = c.requiresExternalKnowledge && mode !== "模拟AI选择"
+			record(`召回/${mode}`, `${c.category}：${c.query}${abstain ? "（离线应留空）" : ""}`,
+				abstain ? ids.length === 0 : !missing.length && !extra.length,
+				{category: c.category, query: c.query, required: c.required, ids, missing, extra, candidates, abstain})
 		})
+		if (mode === "模拟AI选择") continue
+		for (const c of cases.filter(c => c.requiresExternalKnowledge)) {
+			for (const [label, memories, expected] of [
+				["别名提供限定条件", evidenceLib, c.required], ["只有不匹配的偏好", unrelatedMedia, []],
+				["匹配项与干扰项共存", [...unrelatedMedia, ...evidenceLib], c.required],
+			]) await run(store(memories), async m => {
+				const selection = mode === "正文与别名" ? m.selectRecall(c.query)
+					: await m.selectRecallSmart(c.query, async () => {throw new Error("模拟离线")})
+				const ids = m.materializeRecall(selection).ids
+				const ok = ids.length === expected.length && expected.every(id => ids.includes(id))
+				record("召回/媒体限定条件", [mode, label, c.query].join(" · "), ok, {expected, ids})
+			})
+		}
 	}
 
 	const mixed = [item("target", "我在开发NoriDroid", {type: "project", kw: ["项目"]}),
@@ -272,18 +294,20 @@ try {
 		const injected = rows.reduce((n, r) => n + r.ids.length, 0)
 		metrics[mode] = {queries: rows.length, needed, missed, unrelatedInjected: extra, injected,
 			recall: (needed - missed) / needed, precision: injected ? (injected - extra) / injected : 1,
-			exactQueries: rows.filter(r => r.ok).length}
+			exactQueries: rows.filter(r => !r.missing.length && !r.extra.length).length,
+			abstainedForMissingEvidence: rows.filter(r => r.abstain && !r.ids.length).map(r => r.query)}
 	}
 	const sourceHashes = Object.fromEntries(["memory/index.ts", "memory/core.ts", "memory/lifecycle.ts", "memory/context.ts", "memory/subjects.ts",
 		"memory/evidence.ts", "memory/query.ts", "memory/candidates.ts", "memory/diag.ts", "chat/index.ts"]
 		.map(file => [file, createHash("sha256").update(readFileSync(path.join(root, "src/services", file))).digest("hex")]))
-	const report = {date: new Date().toISOString().slice(0, 10), scope: "当前源码，固定人工标注语料，模拟公共文件原生桥；不调用真实模型。", sourceHashes,
+	const report = {date: new Date().toISOString().slice(0, 10), scope: "当前源码，原库和原标注照常统计漏召。离线缺少题材、厂商依据时要求留空，另测证据齐全、干扰及混合库。使用模拟公共文件原生桥和模拟选择器。", sourceHashes,
 		deviceValidation: "本脚本不验证 Android 真机或重装", grouped, metrics,
 		guardScope: "结构护栏、摘要状态、直接/别名可达性必须通过；纯词面同义与噪音仍完整报告，不伪称实际模型准确率。",
 		guards: {total: results.filter(r => r.guard).length, passed: results.filter(r => r.guard && r.ok).length}, results}
 	const reportPath = process.argv.find(arg => arg.startsWith("--report="))?.slice("--report=".length)
 		?? path.join(output, "report.json")
 	writeFileSync(reportPath, JSON.stringify(report, null, 2) + "\n")
-	console.log(JSON.stringify({grouped, metrics, total: results.length, gaps: results.filter(r => !r.ok).length, reportPath}, null, 2))
+	console.log(JSON.stringify({grouped, metrics,
+		total: results.length, gaps: results.filter(r => !r.ok).length, reportPath}, null, 2))
 	process.exitCode = results.some(r => !r.ok && (process.argv.includes("--strict") || process.argv.includes("--guards") && r.guard)) ? 1 : 0
 } finally {Date.now = realNow}

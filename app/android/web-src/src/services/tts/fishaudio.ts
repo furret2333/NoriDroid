@@ -6,6 +6,8 @@
  * 响应为 HTTP 分块音频流 (每个 chunk 是一段可独立解码的音频, 拼接即为完整音频).
  */
 
+import {labelVoiceTask} from "./transportQueue"
+
 export interface FishTTSConfig {
 	enabled: boolean
 	apiKey: string
@@ -53,6 +55,7 @@ export const streamFishTTS = async (
 	cfg: FishTTSConfig,
 	onChunk: (bytes: Uint8Array) => void,
 	signal?: AbortSignal,
+	task?: string,
 ): Promise<FishStreamResult> => {
 	if (!cfg.apiKey.trim()) return {ok: false, error: "未配置 Fish Audio API Key"}
 	const clean = cleanSpeechText(text)
@@ -60,7 +63,7 @@ export const streamFishTTS = async (
 	// 优先走原生桥 (WebView 内 fetch 受 CORS/系统代理限制, 原生 HTTP 无此问题)
 	const nori = (window as unknown as {NoriChat?: {ttsStream: (...args: unknown[]) => void}}).NoriChat
 	if (nori && typeof nori.ttsStream === "function") {
-		return streamViaBridge(clean, cfg, onChunk, signal)
+		return streamViaBridge(clean, cfg, onChunk, signal, task)
 	}
 	return streamViaFetch(clean, cfg, onChunk, signal)
 }
@@ -73,6 +76,7 @@ const streamViaBridge = async (
 	cfg: FishTTSConfig,
 	onChunk: (bytes: Uint8Array) => void,
 	signal?: AbortSignal,
+	task?: string,
 ): Promise<FishStreamResult> => {
 	type Callbacks = {
 		__noriTtsChunk?: (b64: string) => void
@@ -128,6 +132,7 @@ const streamViaBridge = async (
 		}
 		try {
 			const nori = (window as unknown as {NoriChat?: {ttsStream: (...args: unknown[]) => void}}).NoriChat
+			labelVoiceTask(task)
 			nori!.ttsStream(
 				cfg.baseUrl.trim().replace(/\/+$/, "") || "https://api.fish.audio",
 				cfg.apiKey.trim(),
@@ -218,9 +223,9 @@ const streamViaFetch = async (
 /**
  * 连接测试: 合成一句短文本, 收到任意音频字节即视为连通
  */
-export const testFishTTS = async (cfg: FishTTSConfig): Promise<FishStreamResult> => {
+export const testFishTTS = async (cfg: FishTTSConfig, signal?: AbortSignal): Promise<FishStreamResult> => {
 	let gotBytes = false
-	const res = await streamFishTTS("测试", cfg, () => { gotBytes = true })
+	const res = await streamFishTTS("测试", cfg, () => { gotBytes = true }, signal)
 	if (res.ok && gotBytes) return {ok: true, bytes: res.bytes}
 	if (res.ok && !gotBytes) return {ok: false, error: "服务连通但未返回音频"}
 	return res

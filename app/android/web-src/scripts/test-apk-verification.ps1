@@ -118,6 +118,6 @@ try {
     Write-Output "$passed APK verification checks passed (temporary unsigned ZIP fixtures; no claim of signature verification)."
 } finally {
     $resolved = [IO.Path]::GetFullPath($fixtureRoot)
-    if ([IO.Path]::GetDirectoryName($resolved).TrimEnd('\') -cne $tempRoot.TrimEnd('\') -or -not [IO.Path]::GetFileName($resolved).StartsWith('nori-apk-check-')) { throw 'Refusing to remove an unchecked fixture path.' }
+    if ([IO.Path]::GetDirectoryName($resolved).TrimEnd('\', '/') -cne $tempRoot.TrimEnd('\', '/') -or -not [IO.Path]::GetFileName($resolved).StartsWith('nori-apk-check-')) { throw 'Refusing to remove an unchecked fixture path.' }
     if (Test-Path -LiteralPath $resolved) { Remove-Item -LiteralPath $resolved -Recurse -Force }
 }

@@ -256,6 +256,9 @@ export class StreamPlayer {
 				this.audioEl = null
 			}
 			this.audioEl = new Audio()
+			const media = this.audioEl
+			const generation = this.gen
+			media.muted = !!window.NoriAudioFocus
 			this.audioEl.preload = "auto"
 			this.audioEl.volume = this.vol // 应用内音量 (不动系统音量)
 			/* MSE 也尽量接入同一个分析器；失败就保留 HTMLAudioElement 原始输出。 */
@@ -276,24 +279,31 @@ export class StreamPlayer {
 			this.blobUrl = URL.createObjectURL(this.ms)
 			this.audioEl.src = this.blobUrl
 			this.audioEl.addEventListener("playing", () => {
+				if (this.gen !== generation) return
 				this.setPlaying(true)
+				if (this.gen !== generation) return
+				media.muted = false
 				this.setAmplitudeSourceActive(!!this.mediaSourceNode)
 			})
 			this.audioEl.addEventListener("pause", () => {
+				if (this.gen !== generation) return
+				media.muted = !!window.NoriAudioFocus
 				this.setPlaying(false)
 				this.setAmplitudeSourceActive(false)
 			})
 			this.audioEl.addEventListener("ended", () => {
+				if (this.gen !== generation) return
 				this.setPlaying(false)
 				this.setAmplitudeSourceActive(false)
 				this.onEnded?.()
 			})
 			const onOpen = () => {
-				if (this.stopped || !this.ms) return
+				if (this.stopped || this.gen !== generation || !this.ms) return
 				try {
 					this.sb = this.ms.addSourceBuffer(this.mseMime!)
 					this.sb.mode = "sequence"
 					this.sb.addEventListener("updateend", () => {
+						if (this.gen !== generation) return
 						this.sbBusy = false
 						this.flushMse()
 						if (this.mseEndRequested) this.finishMse()
@@ -455,17 +465,28 @@ export class StreamPlayer {
 	/** 排入播放队列 (连续衔接) */
 	private scheduleBuffer(ctx: AudioContext, buffer: AudioBuffer): void {
 		if (this.stopped) return
+		const generation = this.gen
 		const source = ctx.createBufferSource()
 		source.buffer = buffer
 		source.connect(this.ensureGain(ctx)) // 经增益节点输出 → 应用内音量生效
 		this.setAmplitudeSourceActive(!!this.analyser)
 		const now = ctx.currentTime
 		if (this.nextTime < now + 0.05) this.nextTime = now + 0.05
-		source.start(this.nextTime)
+		this.setPlaying(true)
+		if (this.gen !== generation) { source.disconnect(); return }
+		try { source.start(this.nextTime) }
+		catch {
+			source.disconnect()
+			if (!this.sources.length) {
+				this.setPlaying(false)
+				this.setAmplitudeSourceActive(false)
+			}
+			return
+		}
 		this.nextTime += buffer.duration
 		this.sources.push(source)
-		this.setPlaying(true)
 		source.onended = () => {
+			if (this.gen !== generation) return
 			const idx = this.sources.indexOf(source)
 			if (idx >= 0) this.sources.splice(idx, 1)
 			if (!this.sources.length && this.nextTime <= ctx.currentTime + 0.05) {

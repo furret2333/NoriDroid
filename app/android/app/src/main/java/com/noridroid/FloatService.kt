@@ -144,6 +144,32 @@ class FloatService : Service() {
             }
         }
 
+        @androidx.annotation.MainThread
+        fun followBubble(token: IBinder, x: Double?, y: Double?) {
+            if (activeChatToken != token) return
+            val service = activeService?.get() ?: return
+            val model = service.webView ?: return
+            if (x == null || y == null) {
+                model.evaluateJavascript("window.__noriFollow?.()", null)
+                return
+            }
+            if (service.screenLocked || service.capturing || model.width <= 0 || model.height <= 0) return
+            val origin = IntArray(2)
+            model.getLocationOnScreen(origin)
+            val u = (x - origin[0]) / model.width
+            val v = (y - origin[1]) / model.height
+            model.evaluateJavascript("window.__noriFollow?.($u,$v)", null)
+        }
+
+        @androidx.annotation.MainThread
+        fun hideForLook(hidden: Boolean) {
+            activeService?.get()?.let { service ->
+                if (hidden) service.greeting.dismiss()
+                service.capturing = hidden
+                service.screenVisibility(service.screenLocked)
+            }
+        }
+
         /** Called before finish(), while the Activity token can still be copied safely. */
         @androidx.annotation.MainThread
         fun prepareChatWindowClose(token: IBinder, ready: () -> Unit) {
@@ -201,6 +227,16 @@ class FloatService : Service() {
          * (android14-release L5600)。所以 FloatService 在 ACTION_SHOW 分支里**第一件事**就是
          * startForeground (见 onStartCommand/promoteToForeground), 绝不拖延。
          */
+        internal fun pauseRadio(main: WebView, ticket: Int) {
+            if (main.isAttachedToWindow && !FloatFocusIndicator.blocked(main.context)) {
+                main.evaluateJavascript("window.__noriPauseRadio?.($ticket)", null)
+            }
+        }
+
+        internal fun follow(area: FloatingBounds?) {
+            activeService?.get()?.followSelection(area)
+        }
+
         fun startShow(ctx: Context) {
             val intent = Intent(ctx, FloatService::class.java).setAction(ACTION_SHOW)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -214,6 +250,8 @@ class FloatService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val greeting by lazy { FloatGreeting(this, ::launchFloatBubble) }
     private val edgeDock = FloatEdgeDock()
+    private var focusIndicator: FloatFocusIndicator? = null
+    private var screenLocked = false
     private val touchGesture = FloatTouchGesture()
     private var wm: WindowManager? = null
     private var floatView: View? = null
@@ -410,6 +448,7 @@ class FloatService : Service() {
         // 注释)。这里只负责把窗口加上, 并把成败回传 —— 失败时调用方会 stopSelf(), 此时
         // startForeground 已清掉 r.fgRequired, 所以结束服务不会触发系统的崩溃判定。
         return try {
+            if (FloatFocusIndicator.blocked(this)) view.visibility = View.INVISIBLE
             wm?.addView(view, params)
             floatView = view
             floatParams = params
@@ -417,6 +456,8 @@ class FloatService : Service() {
                 updateCrop()
                 v.onApplyWindowInsets(insets)
             }
+            focusIndicator = FloatFocusIndicator(this, ::screenVisibility)
+            focusIndicator?.start()
             activeChatToken?.let { setChatWindow(it) }
             Log.d(TAG, "float view added ${winW}x$winH @(${params.x},${params.y})")
             true
@@ -432,6 +473,48 @@ class FloatService : Service() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun safeFloatBounds(): FloatingBounds = floatingScreenBounds(this)
+
+    private var capturing = false
+
+    private fun screenVisibility(locked: Boolean) {
+        val changed = screenLocked != locked
+        screenLocked = locked
+        val visibility = if (locked || capturing) View.INVISIBLE else View.VISIBLE
+        floatView?.visibility = visibility
+        transitionCover?.visibility = visibility
+        if (changed) setRenderPaused(renderPaused) else updateIndicator()
+    }
+
+    private var followOrigin: Pair<Int, Int>? = null
+
+    private fun followSelection(area: FloatingBounds?) {
+        val p = floatParams ?: return
+        val web = webView ?: return
+        if (area == null) {
+            followOrigin?.let { (x, y) -> p.x = x + cropLeft; p.y = y + cropTop }
+            followOrigin = null
+            web.evaluateJavascript("window.__noriFollow?.()", null)
+            return
+        }
+        if (screenLocked || attachedChatToken != null || edgeDock.origin != null || gestureActive) return
+        if (renderPaused) setRenderPaused(false)
+        if (followOrigin == null) followOrigin = (p.x - cropLeft) to (p.y - cropTop)
+        if (p.x < area.right && p.x + p.width > area.left && p.y < area.bottom && p.y + p.height > area.top) {
+            val screen = safeFloatBounds()
+            val next = avoidSelection(FloatingFrame(p.x, p.y, p.width, p.height), screen, area, dp(8))
+            p.x = next.x
+            p.y = next.y
+            submitFloatLayout()
+        }
+        val x = ((area.left + area.right) / 2.0 - p.x + cropLeft) / winW
+        val y = ((area.top + area.bottom) / 2.0 - p.y + cropTop) / winH
+        web.evaluateJavascript("window.__noriFollow?.($x,$y)", null)
+    }
+
+    private fun updateIndicator() {
+        val show = !screenLocked && !renderPaused && !chatTransitionPending && attachedChatToken == null
+        focusIndicator?.attach(floatView as? FrameLayout, show, edgeDock.origin != null)
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
@@ -521,9 +604,10 @@ class FloatService : Service() {
     }
 
     private fun setRenderPaused(paused: Boolean) {
-        if (paused) { greeting.dismiss(); touchGesture.clear(); touchMode = false }
+        if (paused || screenLocked) { greeting.dismiss(); touchGesture.clear(); touchMode = false }
         renderPaused = paused
-        val suspendModel = paused || edgeDock.origin != null
+        val suspendModel = paused || edgeDock.origin != null || screenLocked
+        updateIndicator()
         webView?.let { view ->
             view.evaluateJavascript(
                 "window.__noriFloatNativePaused = $suspendModel; window.__noriSetPaused && window.__noriSetPaused($suspendModel)", null)
@@ -549,8 +633,9 @@ class FloatService : Service() {
         val sourceToken = attachedChatToken
         val opening = token != null && sourceToken == null
         val closing = token == null && sourceToken != null && onDetached != null
-        if ((opening || closing) && !renderPaused && Build.VERSION.SDK_INT >= 34 && root.isAttachedToWindow) {
+        if ((opening || closing) && !renderPaused && !screenLocked && Build.VERSION.SDK_INT >= 34 && root.isAttachedToWindow) {
             chatTransitionPending = true
+            updateIndicator()
             pendingChatToken = token
             copyFloatingFrame(root, mainHandler) { bitmap ->
                 val expectedToken = if (opening) token else sourceToken
@@ -581,6 +666,7 @@ class FloatService : Service() {
         // A closing transition needs its own desktop cover: the Activity's child window
         // cannot survive finish(). Opening can continue to use the original desktop root.
         val cover = if (token == null) FrameLayout(this) else oldRoot
+        if (screenLocked || capturing) cover.visibility = View.INVISIBLE
         val image = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_XY
             setImageBitmap(bitmap)
@@ -609,7 +695,10 @@ class FloatService : Service() {
             mainHandler.post {
                 if (request != chatTransitionId || oldRoot !== floatView || !chatTransitionPending || transitionCover !== cover) return@post
                 val childParams = child.layoutParams
-                val nextRoot = FrameLayout(this).apply { clipChildren = true }
+                val nextRoot = FrameLayout(this).apply {
+                    clipChildren = true
+                    if (screenLocked || capturing) visibility = View.INVISIBLE
+                }
                 val next = WindowManager.LayoutParams().apply {
                     copyFrom(previous)
                     applyFloatWindowMode(this, token)
@@ -687,6 +776,7 @@ class FloatService : Service() {
         // HWUI may still retain a submitted display list; let it release the drawn bitmap.
         chatTransitionPending = false
         pendingChatToken = null
+        updateIndicator()
         floatParams?.let { if (it.alpha != 1f) { it.alpha = 1f; submitFloatLayout() } }
         updateCrop()
         acknowledgeGeometry()
@@ -726,6 +816,7 @@ class FloatService : Service() {
                 stopSelf()
             }
         }
+        updateIndicator()
     }
 
     private fun submitFloatLayout(): Boolean {
@@ -859,6 +950,7 @@ class FloatService : Service() {
 
     /** 记忆当前尺寸/位置, 下次启动悬浮窗时恢复 */
     private fun saveState() {
+        if (followOrigin != null) return
         try {
             val p = floatParams ?: return
             getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -871,8 +963,8 @@ class FloatService : Service() {
         } catch (_: Exception) { /* 忽略 */ }
     }
 
-    /** 只由轻触气泡里的聊天按钮调用。 */
-    private fun launchFloatBubble() {
+    /** 轻触后的聊天与看图共用一个气泡窗口。 */
+    private fun launchFloatBubble(look: Boolean) {
         if (FloatBubbleActivity.isOpen) return
         val now = SystemClock.uptimeMillis()
         if (now - lastBubbleAt < BUBBLE_COOLDOWN_MS) return
@@ -885,6 +977,7 @@ class FloatService : Service() {
                 putExtra(FloatBubbleActivity.EXTRA_Y, (p?.y ?: 200) - cropTop)
                 putExtra(FloatBubbleActivity.EXTRA_W, winW)
                 putExtra(FloatBubbleActivity.EXTRA_H, winH)
+                putExtra(FloatBubbleActivity.EXTRA_LOOK, look)
                 putExtra(FloatBubbleActivity.EXTRA_MODEL_FEET, modelFeetY)
             }
             startActivity(intent)
@@ -990,7 +1083,7 @@ class FloatService : Service() {
 
     private fun handleFloatTouch(event: MotionEvent): Boolean {
         val params = floatParams ?: return false
-        if (edgeDock.origin != null) return true
+        if (screenLocked || edgeDock.origin != null) return true
         if (event.actionMasked != MotionEvent.ACTION_DOWN) touchGesture.track(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -1197,6 +1290,8 @@ class FloatService : Service() {
     }
 
     private fun removeFloat() {
+        focusIndicator?.close()
+        focusIndicator = null
         greeting.dismiss()
         touchGesture.clear()
         chatTransitionId = frameTransitionGeneration.incrementAndGet()

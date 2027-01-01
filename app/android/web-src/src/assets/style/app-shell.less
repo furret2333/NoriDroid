@@ -7,6 +7,31 @@
 	touch-action: none;
 	user-select: none;
 
+	/* 昼夜微氛围叠加：纯 CSS 极淡色温渐晕，零 backdrop-filter 与每帧 JS 开销 */
+	&::after {
+		content: "";
+		position: absolute;
+		inset: 0;
+		pointer-events: none;
+		z-index: 2;
+		opacity: 0.72;
+		background: var(--stage-tod-glow, none);
+		transition: opacity 0.6s ease;
+	}
+	&.tod-morning {
+		--stage-tod-glow: radial-gradient(ellipse at 78% 12%, rgba(127, 212, 230, 0.11), transparent 56%);
+	}
+	&.tod-afternoon {
+		--stage-tod-glow: radial-gradient(ellipse at 50% 8%, rgba(79, 184, 204, 0.08), transparent 52%);
+	}
+	&.tod-twilight {
+		--stage-tod-glow: radial-gradient(ellipse at 22% 16%, rgba(217, 180, 92, 0.09), transparent 56%),
+			radial-gradient(ellipse at 82% 88%, rgba(164, 138, 212, 0.08), transparent 55%);
+	}
+	&.tod-night {
+		--stage-tod-glow: radial-gradient(ellipse at 50% 100%, rgba(14, 116, 144, 0.14), transparent 58%);
+	}
+
 	/* ============ 设计 token: 取自网页版 NoriOS 的 --px-* 设计系统 ============
 	 * 来源: D:\norios网页版\archive_0831_nori-os\os.inori.ai\assets\index-FU-0vwSE.css
 	 * (网页版 :root 里的 --px-* 是权威取值, 这里是**逐色搬运**, 不是我自己配的)
@@ -297,7 +322,7 @@
 	-webkit-touch-callout: none;
 }
 .tag-hint {
-	font-size: 10px;
+	font-size: 12px;
 	color: var(--fg-3);
 	font-weight: 400;
 }
@@ -519,23 +544,14 @@
 
 /* 设置页：保持现有控件和业务事件，只用分组与层级降低长列表的阅读负担。 */
 
-.settings-sheet-head {
-	display: grid;
-	grid-template-columns: minmax(0, 1fr) auto;
-	grid-template-areas: "title close" "player player";
-	align-items: center;
-	gap: 9px 10px;
-}
-.settings-sheet-head .sheet-title { grid-area: title; min-width: 0; }
-.settings-sheet-head > .x { grid-area: close; }
 .settings-bgm-player {
-	grid-area: player;
-	width: 100%;
-	max-width: 300px;
+	flex: 1 1 auto;
+	margin: 0 10px;
+	max-width: 420px;
 	box-sizing: border-box;
 	justify-self: end;
 	display: grid;
-	grid-template-columns: minmax(72px, 1fr) 56px 32px 32px;
+	grid-template-columns: minmax(0, 1fr) 52px 44px 44px;
 	align-items: center;
 	gap: 4px;
 	min-width: 0;
@@ -612,14 +628,6 @@
 }
 .settings-bgm-control:disabled { opacity: 0.38; }
 .settings-bgm-control:active { transform: translateY(1px); }
-@media (min-width: 720px) {
-	.settings-sheet-head {
-		grid-template-columns: auto minmax(0, 1fr) auto;
-		grid-template-areas: "title player close";
-		gap: 12px;
-	}
-}
-
 .empty { padding: 24px 0; text-align: center; color: var(--fg-dim); font-size: 14px; }
 
 .mini {
@@ -790,3 +798,28 @@
 		.side-rail-items { max-height: calc(100vh - 160px); }
 	}
 }
+
+.stage-music {
+	pointer-events: auto; flex-shrink: 0; color: #b3ede5; font-size: 13px; min-height: 44px; padding-inline: 10px;
+	background: #102638ae; border-radius: var(--ui-radius-ctl);
+}
+.tag, .sheet-head .x { min-height: 44px; min-width: 44px; }
+.portrait .side-rail-handle { width: 44px; height: 44px; }
+.portrait .side-rail-handle svg { transition: transform .18s ease; }
+.rail-enter-active { transition: opacity .18s, transform .18s ease-out; }
+.rail-leave-active { transition: opacity .12s, transform .12s; }
+.rail-enter-from, .rail-leave-to { opacity: 0; transform: translate(8px, -6px); }
+.l2d-host { transition: opacity .24s; }
+.l2d-host.changing { opacity: .14; }
+@media (max-width: 389px) {
+	.settings-bgm-player { grid-template-columns: minmax(0, 1fr) 44px 44px; margin: 0 5px; }
+	.settings-bgm-icon { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+	.settings-bgm-player.is-playing .settings-bgm-icon i { animation: none; }
+}
+.settings-bgm-control { width: 44px; height: 44px; }
+.settings-bgm-copy small { font-size: 12px; }
+.presence { color: var(--fg-2); font-size: 14px; line-height: 1.7; padding: 12px; }
+.presence label { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+.ai-bubble { max-height: 54vh; pointer-events: auto; }

@@ -1,14 +1,19 @@
-import {computed, ref} from "vue"
+import {computed, ref, watch} from "vue"
 import {
 	syncBgm, nextBgmTrack, setBgmVolume, pauseBgm, resumeBgm, bgmNameOf, bgmCurrentId,
-	setBgmErrorHandler, setBgmStateHandler, downloadBgm, type BgmState,
+	setBgmErrorHandler, setBgmStateHandler, setBgmPlayingHandler, downloadBgm, refreshBgmReady, type BgmState,
 } from "../services/bgm"
 import {setSfxVolume, readSfxStatus, downloadSfx, setSfxDownloadHandler, SFX_SOURCE, type SfxDownloadResult} from "../services/sfx"
 import {setAmbientEnabled} from "../services/ambient"
 import type {AppSettings} from "./useAppSettings"
 
 interface AudioControlsOptions {
+	studyOpen?: () => boolean
 	radioActive?: () => boolean
+	pauseRadio?: () => void
+	silent?: () => boolean
+	interrupted?: () => boolean
+	resumeAudio?: () => void
 	cfg: AppSettings
 	persistSettings: () => string
 	notify: (message: string, ms?: number) => void
@@ -17,13 +22,39 @@ interface AudioControlsOptions {
 }
 
 /** UI audio controls; App explicitly preserves native, TTS and foreground ordering. */
-export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, radioActive = () => false, cancelPomoSulk}: AudioControlsOptions) => {
+export const useAudioControls = ({
+	cfg, persistSettings, notify, pomoFocusMuted, radioActive = () => false, pauseRadio, studyOpen = () => false,
+	silent = () => false, interrupted = () => false, resumeAudio, cancelPomoSulk,
+}: AudioControlsOptions) => {
 	const bgmNowName = ref("")
+	const bgmPlaying = ref(false)
 	const bgmState = ref<BgmState>("missing")
 	const bgmPct = ref(0)
+	// 退出房间后，原有音乐等用户主动续听，不改写播放偏好。
+	const holdMusicAfterStudy = ref(false)
+	const holdMusicAfterInterruption = ref(false)
+	const musicNeedsResume = computed(() => holdMusicAfterStudy.value || holdMusicAfterInterruption.value)
+	const holdMusic = () => {
+		if (cfg.bgmEnabled) holdMusicAfterInterruption.value = true
+		pauseBgm()
+	}
+	const continueMusic = () => {
+		if (silent()) { notify("请先在聊天中解除全局安静"); return }
+		if (interrupted()) resumeAudio?.()
+		holdMusicAfterStudy.value = false
+		holdMusicAfterInterruption.value = false
+		applyQuiet()
+	}
 	const setBgmEnabled = (enabled: boolean): void => {
 		cfg.bgmEnabled = enabled
+		if (enabled && (musicNeedsResume.value || interrupted())) continueMusic()
+		if (enabled && silent()) holdMusic()
 		const id = syncBgm(cfg)
+		if (!enabled && musicNeedsResume.value) {
+			holdMusicAfterStudy.value = false
+			holdMusicAfterInterruption.value = false
+			applyQuiet()
+		}
 		bgmNowName.value = id ? bgmNameOf(id) : bgmNameOf(cfg.bgmTrack)
 		persistSettings()
 	}
@@ -31,6 +62,10 @@ export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, 
 	const onBgmQuickToggle = (): void => {
 		if (bgmState.value === "missing" && cfg.bgmEnabled) {
 			downloadBgm()
+			return
+		}
+		if (musicNeedsResume.value && cfg.bgmEnabled) {
+			continueMusic()
 			return
 		}
 		setBgmEnabled(!cfg.bgmEnabled)
@@ -128,6 +163,22 @@ export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, 
 				: `下载触发失败（${r}）（可重试）`
 	}
 
+	// 批量下载观察原控件的回执，不接管全局回调，也不改变播放偏好。
+	async function downloadMissingAudio(kind: "bgm" | "sfx") {
+		const ready = kind === "bgm" ? refreshBgmReady : () => readSfxStatus().ready
+		const pending = () => kind === "bgm" ? bgmState.value === "downloading" : sfxBusy.value
+		if (ready()) return
+		if (kind === "bgm") onBgmDownload()
+		else doDownloadSfx()
+		if (pending()) await new Promise<void>((resolve, reject) => {
+			const timeout = setTimeout(() => { stop(); reject(Error("等候下载超时")) }, 300_000)
+			const stop = watch(pending, busy => {
+				if (!busy) { clearTimeout(timeout); stop(); resolve() }
+			})
+		})
+		if (!ready()) throw Error("声音资源尚未就绪")
+	}
+
 	const onAmbientToggle = (): void => {
 		setAmbientEnabled(ambientAllowed())
 		persistSettings()
@@ -149,24 +200,29 @@ export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, 
 	const bgmQuickTrack = computed(() => bgmNowName.value || bgmNameOf(cfg.bgmTrack))
 	const bgmQuickActionLabel = computed(() => bgmState.value === "missing" && cfg.bgmEnabled
 		? "重新下载背景音乐"
-		: cfg.bgmEnabled ? "暂停背景音乐" : "播放背景音乐")
+		: musicNeedsResume.value ? "继续播放背景音乐" : cfg.bgmEnabled ? "暂停背景音乐" : "播放背景音乐")
 	const bgmQuickStatus = computed(() => {
 		if (bgmState.value === "downloading") return `正在准备音乐 · ${bgmPct.value}%`
 		if (bgmState.value === "missing") return cfg.bgmEnabled ? "音乐资源未就绪 · 点此重试" : "背景音乐已暂停"
+		if (silent()) return "全局安静中"
+		if (interrupted()) return "声音已中断 · 点此恢复播放"
+		if (holdMusicAfterInterruption.value) return "背景音乐已暂停 · 点此继续"
+		if (holdMusicAfterStudy.value) return "陪学时已暂停 · 点此继续"
+		if (cfg.bgmEnabled && radioActive()) return "电台播放中 · 背景音乐已暂停"
 		if (cfg.bgmEnabled && bgmQuietHold.value) return "安静模式暂停中"
 		return cfg.bgmEnabled ? "正在循环播放" : "背景音乐已暂停"
 	})
 	const bgmCanSkip = computed(() => cfg.bgmEnabled && bgmState.value === "ready" && !bgmQuietHold.value)
 	/** ambient 总闸: 设置开关 × 安静模式 × 番茄钟专注 (唯一入口, 任何重评估都走这里) */
-	const ambientAllowed = (): boolean => cfg.ambientEnabled && !quietActive() && !pomoFocusMuted()
+	const ambientAllowed = (): boolean => !silent() && !studyOpen() && cfg.ambientEnabled && !quietActive() && !pomoFocusMuted()
 	/** 现在是否应当"保持安静"(不主动搭话 / BGM 不出声): 安静模式 或 番茄钟专注期静音 */
-	const bgmHeld = (): boolean => quietActive() || pomoFocusMuted() || radioActive()
+	const bgmHeld = (): boolean => studyOpen() || musicNeedsResume.value || interrupted() || silent() || quietActive() || pomoFocusMuted() || radioActive()
 	let quietTimer = 0
 	const applyQuiet = (): void => {
-
+		if (radioActive() && (silent() || interrupted() || quietActive() || pomoFocusMuted() || studyOpen())) pauseRadio?.()
 		bgmQuietHold.value = bgmHeld()
 		setAmbientEnabled(ambientAllowed())
-		if (bgmHeld()) pauseBgm()
+		if (bgmHeld() || document.hidden || window.__noriAppPaused) pauseBgm()
 		else resumeBgm()
 	}
 	const onQuietModeChange = (): void => {
@@ -188,6 +244,7 @@ export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, 
 
 	/** Register before Pomodoro recovery, then restore BGM only after applyQuiet(). */
 	const registerBgmStateHandler = (): void => {
+		setBgmPlayingHandler(playing => { bgmPlaying.value = playing })
 		setBgmStateHandler((st, pct) => {
 			bgmState.value = st
 			bgmPct.value = pct
@@ -220,14 +277,16 @@ export const useAudioControls = ({cfg, persistSettings, notify, pomoFocusMuted, 
 
 	const disposeAudioControls = (): void => {
 		setBgmErrorHandler(null)
+		setBgmPlayingHandler(null)
+		setBgmStateHandler(null)
 		if (quietTimer) { clearInterval(quietTimer); quietTimer = 0 }
 	}
 
 	return {
-		bgmNowName, bgmState, bgmPct, bgmQuietHold,
+		bgmNowName, bgmState, bgmPct, bgmQuietHold, holdMusicAfterStudy, bgmPlaying, holdMusic, musicNeedsResume,
 		bgmQuickTrack, bgmQuickActionLabel, bgmQuickStatus, bgmCanSkip,
 		onBgmToggle, onBgmQuickToggle, onBgmTrackChange, onBgmVolume,
-		onBgmNext, onBgmDownload, onBgmRedownload, onSfxVolume,
+		onBgmNext, onBgmDownload, onBgmRedownload, onSfxVolume, downloadMissingAudio,
 		sfxMsg, sfxMsgOk, sfxMsgBad, sfxBusy, sfxBtnText, sfxRefresh, sfxShowStatus, doDownloadSfx,
 		onAmbientToggle, quietActive, ambientAllowed, bgmHeld, applyQuiet, onQuietModeChange, onQuietToggle,
 		registerBgmErrorHandler, registerBgmStateHandler, restoreBgm, initializeSfxControls, startQuietTimer, disposeAudioControls,

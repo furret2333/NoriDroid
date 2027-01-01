@@ -10,12 +10,13 @@
  *
  * 运行: node tmp-memcheck/e2e-blink.mjs   (需 harness 在 8123 跑着)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9357
 const SAMPLE_MS = 50
 const SAMPLE_FOR_MS = 12000

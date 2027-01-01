@@ -3,12 +3,13 @@
  * 运行: node tmp-memcheck/_probe-webver-dock.mjs
  * 输出: 从左到右第 N 个图标的名字与 src
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9446
 const profile = mkdtempSync(join(tmpdir(), "nori-dock-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,

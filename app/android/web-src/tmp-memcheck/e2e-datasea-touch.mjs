@@ -17,12 +17,13 @@
  *
  * 运行: node tmp-memcheck/e2e-datasea-touch.mjs   (需 harness 在 8123 + 先 pnpm build)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9411
 const profile = mkdtempSync(join(tmpdir(), "nori-dstouch-"))
 /* 窗口故意开得很小：这一套只测**背景粒子**，与布局无关；而 headless 走 SwiftShader，

@@ -20,6 +20,7 @@ export const createRenderPauseState = (apply: (paused: boolean) => void) => {
 declare global {
 	interface Window {
 		__noriAppPaused?: boolean
+		__noriStudyBack?: () => boolean
 		__noriFloatNativePaused?: boolean
 	}
 }

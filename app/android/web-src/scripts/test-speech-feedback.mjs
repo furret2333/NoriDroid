@@ -26,6 +26,8 @@ try {
    export const isTtsReady = () => state().ready;
    export const speak = async (cfg, text) => { state().spoken.push({cfg, text}) };
    export const onSpeakingChange = cb => { state().registrations++; state().handler = cb };
+   export const setSpeechPlaybackAllowed = cb => { state().allowed = cb };
+   export const stop = () => { if (state().feedback.speaking.value) state().handler(false) };
   `,
   "../services/bgm": `export const setBgmDucking = playing => {
    const h = globalThis.__noriSpeechTest;
@@ -37,14 +39,17 @@ try {
   };`,
  }
  await build({
-  stdin: {contents: 'export {useSpeechFeedback} from "./src/composables/useSpeechFeedback"; export {ref, nextTick, effectScope} from "vue"', resolveDir: root},
+  stdin: {contents: `
+   export {useSpeechFeedback} from "./src/composables/useSpeechFeedback"
+   export {useAudioRoute} from "./src/composables/useAudioRoute"
+   export {ref, nextTick, effectScope, createRenderer} from "vue"`, resolveDir: root},
   outfile, bundle: true, format: "esm", platform: "node",
   plugins: [{name: "speech-io-fixture", setup(b) {
    b.onResolve({filter: /^\.\.\/services\/(tts|bgm|live2d\/petSpeech)$/}, args => ({path: args.path, namespace: "speech-test"}))
    b.onLoad({filter: /.*/, namespace: "speech-test"}, args => ({contents: stubs[args.path], loader: "js"}))
   }}],
  })
- const {useSpeechFeedback, ref, nextTick, effectScope} = await import(pathToFileURL(outfile))
+ const {useSpeechFeedback, useAudioRoute, ref, nextTick, effectScope, createRenderer} = await import(pathToFileURL(outfile))
  globalThis.setTimeout = (callback, delay = 0, ...args) => {
   const id = ++timerId
   timers.set(id, {at: now + Math.max(0, Number(delay) || 0), callback: () => callback(...args)})
@@ -119,6 +124,65 @@ try {
   assert.equal(f.speaking.value, false)
   assert.equal(h.registrations, 1)
   assert.deepEqual(h.ducking, [{playing: true, speakingAtDucking: true}, {playing: false, speakingAtDucking: false}])
+ })
+ await test("focus loss holds playback until manual recovery and a denied request cannot leave speech active", async make => {
+  const {f, h, playing} = make()
+  const globals = ["window", "document"].map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)])
+  const focus = [], music = ref(false), silent = ref(false), study = ref(false)
+  let route, grant = true, heldMusic = false
+  const page = Object.assign(new EventTarget(), {
+   NoriAudioFocus: {audible(value) { focus.push(value); return !value || grant }},
+  })
+  const {createApp} = createRenderer({
+   insert() {}, remove() {}, createComment: () => ({}), parentNode: () => null, nextSibling: () => null,
+  })
+  const app = createApp({setup() {
+   route = useAudioRoute({
+    audible: () => f.speaking.value || music.value,
+    silent: () => silent.value, studyOpen: () => study.value,
+    hold: () => { heldMusic = true; music.value = false },
+   })
+   return () => null
+  }})
+  try {
+   Object.defineProperty(globalThis, "window", {configurable: true, value: page})
+   Object.defineProperty(globalThis, "document", {configurable: true, value: {hidden: false}})
+   app.mount({})
+   assert.equal(h.registrations, 1)
+   playing(true)
+   music.value = true
+   playing(false)
+   assert.deepEqual(focus, [true])
+   page.dispatchEvent(new Event("nori-audio-interrupted"))
+   assert.deepEqual(focus, [true, false])
+   assert.ok(route.interrupted.value && heldMusic && !music.value && !h.allowed())
+   page.dispatchEvent(new Event("nori-app-resume"))
+   assert.ok(!h.allowed())
+   study.value = true
+   route.resume()
+   assert.ok(route.interrupted.value)
+   study.value = false
+   route.resume()
+   assert.ok(h.allowed() && !music.value)
+   grant = false
+   playing(true)
+   assert.ok(!f.speaking.value && !h.allowed() && !h.ducking.at(-1).playing)
+   assert.deepEqual(focus, [true, false, true, false])
+   silent.value = true
+   route.resume()
+   silent.value = false
+   assert.ok(route.interrupted.value && !h.allowed())
+   route.resume()
+   grant = true
+   playing(true)
+   silent.value = true
+   assert.ok(!f.speaking.value && !h.allowed() && !route.interrupted.value)
+   assert.deepEqual(focus.slice(-2), [true, false])
+  } finally {
+   app.unmount()
+   for (const [k, d] of globals) if (d) Object.defineProperty(globalThis, k, d); else delete globalThis[k]
+  }
+  assert.equal(h.allowed, undefined)
  })
  await test("new touch notification replaces the previous expiry", async make => {
   const {f} = make()

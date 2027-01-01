@@ -27,9 +27,8 @@ const mem = await import(pathToFileURL(path.join(root, "tmp-memcheck/memory-bund
 
 let clock = Date.now() - 10_000_000
 const summarizeCall = async (prompt) => {
-	const tss = [...prompt.matchAll(/第(\d+)句/g)].map(m => Number(m[1]))
-	return `[1] 话题：第${tss[0]}句\n===MEM===\n${JSON.stringify({topic: "段",
-		items: [{content: `覆盖 ${Math.min(...tss)}-${Math.max(...tss)}`, type: "fact", importance: 0.5}]})}`
+	const first = prompt.match(/第(\d+)句/)?.[1]
+	return `[1] 话题：第${first}句\n===MEM===\n{"topic":"段","items":[]}`
 }
 
 /**
@@ -56,8 +55,8 @@ const run = async (label, trim, maxMsgs) => {
 				msgNo: next,                    // 触发时已产生的消息条数
 				arrayLen: arr.length,           // 触发时数组长度 (含占位符)
 				pendingBefore: before.pending,  // 触发前"待整理"条数
-				batches: (disk.blocks ?? []).length,
-				lastRange: (disk.blocks ?? []).slice(-1)[0]?.toTs,
+				batches: (disk.summaries ?? []).length,
+				lastRange: (disk.summaries ?? []).at(-1)?.toTs,
 			})
 			if (trim) {
 				const dropN = mem.safeTrimDrop(arr.length)
@@ -70,7 +69,7 @@ const run = async (label, trim, maxMsgs) => {
 		}
 		/* 不变量: 每条消息要么被摘要覆盖, 要么在上下文窗口里 */
 		const disk = JSON.parse(files.get("memory.json") || "{}")
-		const ranges = (disk.blocks ?? []).map(b => [b.fromTs, b.toTs])
+		const ranges = (disk.summaries ?? []).map(b => [b.fromTs, b.toTs])
 		const ctx = mem.contextHistory(arr)
 		const ctxTs = new Set(ctx.map(m => m.ts))
 		for (const m of arr) {
@@ -82,9 +81,9 @@ const run = async (label, trim, maxMsgs) => {
 	}
 	console.log(`\n===== ${label} =====`)
 	console.log(`  上下文窗口长度 (contextHistory): ${mem.contextHistory(arr).length} 条 · 当前数组 ${arr.length} 条`)
-	console.log(`  自动整理触发点 (已产生消息数 → 触发前待整理数 → 累计块数):`)
+	console.log(`  自动整理触发点 (已产生消息数 → 触发前待整理数 → 累计摘要数):`)
 	for (const t of triggers.slice(0, 6)) {
-		console.log(`    第 ${t.msgNo} 条消息时触发 (数组 ${t.arrayLen} 条, 触发前待整理 ${t.pendingBefore}, 累计块 ${t.batches})`)
+		console.log(`    第 ${t.msgNo} 条消息时触发 (数组 ${t.arrayLen} 条, 触发前待整理 ${t.pendingBefore}, 累计摘要 ${t.batches})`)
 	}
 	if (triggers.length > 6) console.log(`    … 共 ${triggers.length} 次`)
 	const gaps = triggers.slice(1).map((t, i) => t.msgNo - triggers[i].msgNo)

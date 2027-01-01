@@ -1,6 +1,6 @@
 // Explicit, local-only installation. Never replace an existing custom hook setup.
 import {spawnSync} from "node:child_process"
-import {chmodSync, existsSync, readFileSync} from "node:fs"
+import {chmodSync, existsSync, readFileSync, realpathSync} from "node:fs"
 import path from "node:path"
 import {pathToFileURL} from "node:url"
 
@@ -27,7 +27,7 @@ export function installHooks(root) {
 	console.log("PASS local Git hooks installed: .githooks/pre-commit checks the staged Web snapshot")
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && existsSync(process.argv[1]) && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
 	try {
 		if (process.argv.length !== 2) throw new Error("Usage: node scripts/install-git-hooks.mjs")
 		const root = git(path.resolve(import.meta.dirname, "../../../.."), ["rev-parse", "--show-toplevel"])

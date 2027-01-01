@@ -19,13 +19,14 @@
  *
  * 运行: node tmp-memcheck/e2e-pet-speech.mjs [模型名]   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
 const MODEL = process.argv[2] || "ARGNori"
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9398
 const profile = mkdtempSync(join(tmpdir(), "nori-petspeech-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,

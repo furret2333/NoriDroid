@@ -38,7 +38,11 @@ const parseBridgeResult = (raw: string): {ok: boolean; entryBase?: string; messa
 
 export const fetchModelList = async (): Promise<{id: string; name: string}[]> => {
 	const body = await fetchLive2dList()
-	return body.list ?? []
+	const models = [...(body.list ?? [])]
+	for (const {id} of await listInstalled()) {
+		if (!models.some(model => model.id === id)) models.push({id, name: id})
+	}
+	return models
 }
 
 export const listInstalled = async (): Promise<InstalledMeta[]> => {
@@ -52,7 +56,7 @@ export const listInstalled = async (): Promise<InstalledMeta[]> => {
 	}
 }
 
-export const getInstalled = async (id: string): Promise<InstalledMeta | undefined> =>
+const getInstalled = async (id: string): Promise<InstalledMeta | undefined> =>
 	(await listInstalled()).find((i) => i.id === id)
 
 

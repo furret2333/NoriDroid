@@ -1,12 +1,13 @@
 /** 假桥浏览器回归；只验证前端交互，不代替 Android WindowManager/IME 真机验收。
  * 先启动 app/android/.harness/server.mjs，再运行本文件。 */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
 const profile = mkdtempSync(join(tmpdir(), "nori-float-controls-"))
-const edge = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", [
+const edge = spawn(requireEdgeBinary(), [
 	"--headless=new", "--remote-debugging-port=9361", `--user-data-dir=${profile}`,
 	"--no-first-run", "--disable-gpu", "--window-size=520,900", "about:blank",
 ], {stdio: "ignore", windowsHide: true})
@@ -76,9 +77,9 @@ try {
 	await send("Page.navigate", {url: "http://127.0.0.1:8123/assets/web/bubble.html?shim=1"})
 	await waitFor("!!document.querySelector('.bubble-close')")
 	await sleep(200)
-	check("打开聊天不自动聚焦输入", await evaluate("document.activeElement !== document.querySelector('input')"))
+	check("打开聊天不自动聚焦输入", await evaluate("document.activeElement !== document.querySelector('.bubble-input')"))
 	await evaluate("document.querySelector('.bubble-reply').click()")
-	check("点击回复不聚焦输入", await evaluate("document.activeElement !== document.querySelector('input')"))
+	check("点击回复不聚焦输入", await evaluate("document.activeElement !== document.querySelector('.bubble-input')"))
 	await evaluate("document.querySelector('.bubble-lock').click()")
 	await sleep(50)
 	check("锁定独立生效且不关闭", await evaluate("__floatTest.locked && __floatTest.closes === 0 && document.querySelector('.bubble-lock').getAttribute('aria-label') === '解锁聊天窗口' && document.querySelector('.bubble-lock').getAttribute('aria-pressed') === 'true'"))
@@ -96,7 +97,7 @@ try {
 		await send("Emulation.setDeviceMetricsOverride", {width: 280, height, deviceScaleFactor: 2.75, mobile: true})
 		await sleep(200)
 		check(`${height}px 高窗口保留输入及发送按钮`, await evaluate(`(() => {
-			const input = document.querySelector('input').getBoundingClientRect();
+			const input = document.querySelector('.bubble-input').getBoundingClientRect();
 			const send = document.querySelector('.bubble-send').getBoundingClientRect();
 			return input.width > 80 && send.bottom <= innerHeight && send.right <= innerWidth;
 		})()`))
@@ -127,11 +128,11 @@ try {
 	for (const mode of ['stream', 'done', 'metadata']) {
 		await evaluate(`(() => {
 			Object.assign(__replyTest, {mode: ${JSON.stringify(mode)}, spoken: [], snapshots: [], done: false});
-			const input = document.querySelector('input'); input.value = '本地测试'; input.dispatchEvent(new Event('input', {bubbles: true}));
+			const input = document.querySelector('.bubble-input'); input.value = '本地测试'; input.dispatchEvent(new Event('input', {bubbles: true}));
 		})()`)
 		await sleep(20)
 		await evaluate("document.querySelector('.bubble-send').click()")
-		await waitFor("__replyTest.done && !document.querySelector('input').disabled")
+		await waitFor("__replyTest.done && document.querySelector('.bubble-panel').getAttribute('aria-busy')==='false'")
 		await sleep(120)
 		const expected = mode === 'metadata' ? '' : '你好。明天 08:00 见。'
 		check(`${mode}: 悬浮回复和朗读仅含正文`, await evaluate(`

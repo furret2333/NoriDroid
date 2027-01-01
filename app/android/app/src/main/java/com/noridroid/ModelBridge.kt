@@ -7,13 +7,11 @@ import android.webkit.WebView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.zip.ZipInputStream
 
 
 class ModelBridge(private val appContext: Context) {
@@ -34,9 +32,9 @@ class ModelBridge(private val appContext: Context) {
         // 与写文件之间互踩, 损坏模型目录且无自愈. 静态 = 跨实例生效 (主界面/悬浮窗各有
         // 一个 ModelBridge 实例, 各带自己的线程池).
         private val downloadLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+        internal fun lockFor(id: String): Any = downloadLocks.computeIfAbsent(id) { Any() }
     }
 
-    private fun lockFor(id: String): Any = downloadLocks.computeIfAbsent(id) { Any() }
 
     val modelsDir: File
 
@@ -48,7 +46,8 @@ class ModelBridge(private val appContext: Context) {
         ioExecutor.execute {
             val json = synchronized(lockFor(id)) {
                 runCatching {
-                    val modelDir = modelsDir.resolve(safeSegment(id))
+                    require(ResourceFiles.validId(id))
+                    val modelDir = ResourceFiles.child(modelsDir, id)
                     val existing = findEntryBase(modelDir)
                     if (existing != null) return@runCatching ok(existing)
                     val url = getDownloadUrl(id)
@@ -75,8 +74,9 @@ class ModelBridge(private val appContext: Context) {
         val arr = JSONArray()
         runCatching {
             val root = modelsDir
+            recoverModels()
             root.listFiles()?.forEach { dir ->
-                dir.takeIf { it.isDirectory }?.let { d ->
+                dir.takeIf { it.isDirectory && ResourceFiles.validId(it.name) }?.let { d ->
                     findEntryBase(d)?.let { base ->
                         // Stat metadata also invalidates cached geometry after model replacement.
                         val fingerprint = d.walkTopDown().filter { it.isFile }
@@ -95,7 +95,12 @@ class ModelBridge(private val appContext: Context) {
     
     @android.webkit.JavascriptInterface
     fun delete(id: String) {
-        runCatching { modelsDir.resolve(safeSegment(id)).deleteRecursively() }
+        if (!ResourceFiles.validId(id)) return
+        synchronized(lockFor(id)) {
+            ResourceFiles.recover(ResourceFiles.child(modelsDir, id), ResourceFiles.child(backupDir, id))
+            ResourceFiles.child(modelsDir, id).deleteRecursively()
+            ResourceFiles.child(backupDir, id).deleteRecursively()
+        }
     }
 
     
@@ -118,7 +123,7 @@ class ModelBridge(private val appContext: Context) {
 
     
     private fun depthOfEntry(modelDir: File, entryBase: String): Int {
-        val dir = modelDir.resolve(safeSegment(entryBase))
+        val dir = ResourceFiles.child(modelDir, entryBase)
         val f = File(dir, "$entryBase.model3.json")
         return if (f.exists()) 0 else 1
     }
@@ -137,101 +142,42 @@ class ModelBridge(private val appContext: Context) {
         }
         try {
             if (conn.responseCode !in 200..299) throw RuntimeException("下载 ZIP 失败: HTTP ${conn.responseCode}")
-            val outPath = out.canonicalFile.toPath()
-            conn.inputStream.use { input ->
-                java.nio.file.Files.newOutputStream(outPath).use { fos ->
-                    input.copyTo(fos, 64 * 1024)
-                    fos.flush()
-                }
-            }
+            conn.inputStream.use { input -> ResourceFiles.copy(input, out, 256L shl 20) {} }
         } finally {
             conn.disconnect()
         }
     }
 
-    /**
-     * 流式安装: zip 落到临时文件后分两遍处理 (只扫条目名 / 逐条流式解压),
-     * 任何条目都不整包进内存; 解压先进暂存目录, 成功后再换名 —— 解压中途失败
-     * 不会像旧实现那样留下"删了旧的、新的只有一半"的损坏目录.
-     */
+    private val backupDir get() = File(appContext.filesDir, "resource-backup/model")
+
+    private fun recoverModels() {
+        backupDir.listFiles()?.forEach { old ->
+            val id = old.name.removeSuffix(".swap")
+            if (ResourceFiles.validId(id) && (old.name.endsWith(".swap") || !File(modelsDir, id).exists())) {
+                synchronized(lockFor(id)) { ResourceFiles.recover(File(modelsDir, id), File(backupDir, id)) }
+            }
+        }
+    }
+
     private fun installZipStreaming(id: String, url: String): String {
-        val target = modelsDir.resolve(safeSegment(id))
-        val tmp = File(modelsDir, "${safeSegment(id)}.download.tmp")
-        val staging = File(modelsDir, "${safeSegment(id)}.install.tmp")
+        val target = ResourceFiles.child(modelsDir, id)
+        val previous = ResourceFiles.child(backupDir, id)
+        val tmp = File(appContext.cacheDir, "$id.download.tmp")
+        val staging = File(appContext.filesDir, "$id.install.tmp")
         try {
             modelsDir.mkdirs()
+            ResourceFiles.recover(target, previous)
+            findEntryBase(target)?.let { return it }
             downloadToFile(url, tmp)
-            // 第一遍: 只读条目名, 选最浅的 .model3.json 作入口 (与旧实现同一选择规则)
-            var best: String? = null
-            ZipInputStream(tmp.inputStream().buffered()).use { zip ->
-                var e = zip.nextEntry
-                while (e != null) {
-                    if (!e.isDirectory) {
-                        val name = sanitize(e.name)
-                        if (name.endsWith(".model3.json", true)) {
-                            val cur = best
-                            if (cur == null || name.count { c -> c == '/' } < cur.count { c -> c == '/' }) best = name
-                        }
-                    }
-                    zip.closeEntry()
-                    e = zip.nextEntry
-                }
-            }
-            val bestPath = best ?: throw RuntimeException("模型包缺少 .model3.json")
-            val parts = bestPath.split("/")
-            val entryBase = parts[parts.size - 1].removeSuffix(".model3.json").trim()
-            if (entryBase.isEmpty()) throw RuntimeException("模型入口名无效")
-            val prefix = parts.dropLast(1).joinToString("/")
-            // 第二遍: 流式解压到暂存目录 (逐条边读边写, 不缓存条目内容)
-            if (staging.exists()) staging.deleteRecursively()
-            staging.mkdirs()
-            val outBase = File(staging, safeSegment(entryBase))
-            ZipInputStream(tmp.inputStream().buffered()).use { zip ->
-                var e = zip.nextEntry
-                while (e != null) {
-                    if (!e.isDirectory) {
-                        var rel = sanitize(e.name)
-                        if (prefix.isNotEmpty() && rel.startsWith("$prefix/")) rel = rel.removePrefix("$prefix/")
-                        val out = outBase.resolve(sanitizeSegments(rel, entryBase))
-                        out.parentFile?.mkdirs()
-                        if (isSafeChild(out, staging)) {
-                            FileOutputStream(out).use { o -> zip.copyTo(o) }
-                        }
-                    }
-                    zip.closeEntry()
-                    e = zip.nextEntry
-                }
-            }
-            if (staging.walkTopDown().none { it.isFile }) throw RuntimeException("模型包为空或解压失败")
-            // 原子换名: 校验通过才动现有目录
-            if (target.exists()) target.deleteRecursively()
-            if (!staging.renameTo(target)) {
-                staging.copyRecursively(target, overwrite = true)
-                staging.deleteRecursively()
-            }
-            return entryBase
+            if (staging.exists()) require(staging.deleteRecursively())
+            val base = ResourceFiles.unpack(tmp, staging, "model") {}
+            ResourceFiles.publish(staging, target, previous)
+            return base
         } finally {
             tmp.delete()
             staging.deleteRecursively()
         }
     }
-
-    private fun isSafeChild(f: File, root: File): Boolean {
-        return try {
-            f.canonicalFile.toPath().startsWith(root.canonicalFile.toPath())
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun sanitizeSegments(rel: String, entryBase: String): String {
-        val segs = rel.split("/").filter { it.isNotEmpty() && it != "." && it != ".." }
-        return sanitize(segs.joinToString("/"))
-    }
-
-    private fun sanitize(raw: String): String = raw.replace("\\", "/")
-
-    private fun safeSegment(s: String): String = s.replace(Regex("[^A-Za-z0-9._-]"), "_")
 
     private fun encode(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
 

@@ -1,7 +1,7 @@
 import {computed, nextTick, ref} from "vue"
 import type {createLive2D, MotionGroup} from "../services/live2d"
 import {readExpressionNames, readMotionGroups} from "../services/live2d/motions"
-import {ensureModel, fetchModelList, getInstalled, listInstalled} from "../services/live2d/modelStore"
+import {ensureModel, fetchModelList, listInstalled} from "../services/live2d/modelStore"
 import type {AppSettings} from "./useAppSettings"
 
 export interface ModelControlsOptions {
@@ -10,7 +10,6 @@ export interface ModelControlsOptions {
 	settings: () => Pick<AppSettings, "live2dModel">
 	persistSettings: () => string
 	closePanel: () => void
-	openModelGate: (onPass: () => void) => void
 	restoreTransform: (id: string) => Promise<void>
 	relayout: () => void
 	resetHeadLook: () => void
@@ -19,7 +18,7 @@ export interface ModelControlsOptions {
 
 /** Model selection and loading. Initialization stays explicit in App's mounted sequence. */
 export const useModelControls = ({
-	l2d, host, settings, persistSettings, closePanel, openModelGate,
+	l2d, host, settings, persistSettings, closePanel,
 	restoreTransform, relayout, resetHeadLook, loadTouchForModel,
 }: ModelControlsOptions) => {
 	const loading = ref(false)
@@ -92,9 +91,9 @@ export const useModelControls = ({
 		}
 	}
 
-	/** 「选模型」的落地点：记选择 → 落盘 → 加载（已装=直接切；没装=走 ensureModel 下载）。
-	 *  抽出来是因为它现在有两个入口：已装的直接走 / 没装的要等答题门放行。 */
-	const applyModelPick = (id: string): void => {
+	/** ensureModel 统一处理已安装模型和首次下载。 */
+	const pick = (id: string): void => {
+		if (modelSwitching || (id === currentModelId.value && ready.value)) return
 		currentModelId.value = id
 		// 2026-09-30 修：把选择**落盘**，否则重启会回到"已装列表第一个"（用户报的 bug）
 		settings().live2dModel = id
@@ -103,23 +102,12 @@ export const useModelControls = ({
 		loadModel()
 	}
 
-	/** 点「选择模型」里的卡片：已装的直接切；**没装的那只，点它就是要下载** ——
-	 *  和「一键克隆」同一道「模型授权验证」，答对才真的开始下载（答错/取消都不下载）。
-	 *  下载逻辑本身没动：放行后仍是 loadModel → ensureModel → NoriBridge.download（原生 ModelBridge，
-	 *  源 https://fc39e5fc.pinme.dev 未改）。 */
-	const pick = (id: string): void => {
-		if (id === currentModelId.value && ready.value) return
-		void (async () => {
-			if (await getInstalled(id)) { applyModelPick(id); return }
-			openModelGate(() => applyModelPick(id))
-		})()
-	}
-
 	const initializeModels = async (): Promise<void> => {
 		// 本地模型先行 (启动提速): 先扫本地已装模型立即开始加载, 网关列表后台拉取.
 		// 旧逻辑 await 联网列表成功后才 loadModel —— 弱网/离线时白等到超时才见模型
 		try {
 			const installed = await listInstalled()
+			modelList.value = installed.map(({id}) => ({id, name: id}))
 			if (installed.length) {
 				// 优先用**上次选的那只**（2026-09-30 修：以前写死 installed[0].id，换模型后重启就回第一只）;
 				// 但必须校验它仍然装着（模型可能被卸载/换机），校验不过才回落列表第一个。
@@ -133,19 +121,23 @@ export const useModelControls = ({
 		} catch { /* 忽略 */ }
 		void loadModel().catch(() => { /* loadModel 内部有错误提示 */ })
 
-		// 网关列表后台刷新: 只更新 UI 列表, 不再阻塞/切换模型加载
-		void (async () => {
-			try {
-				modelList.value = await fetchModelList()
-				listError.value = ""
-			} catch (e: any) {
-				listError.value = "获取模型列表失败: " + (e?.message ?? String(e)) + "（将使用本地已下载的模型）"
-			}
-		})()
+		void refreshModelList()
+	}
+
+	// 补齐其他形象只刷新列表，不销毁当前舞台或自习室借用的画布。
+	async function refreshModelList() {
+		try {
+			const remote = await fetchModelList()
+			const ids = new Set(remote.map(model => model.id))
+			modelList.value = [...remote, ...modelList.value.filter(model => !ids.has(model.id))]
+			listError.value = ""
+		} catch (e: any) {
+			listError.value = "获取形象列表失败: " + (e?.message ?? String(e)) + "（可使用本机已下载的形象）"
+		}
 	}
 
 	return {
 		loading, error, ready, currentModelId, motions, expressions, loadingMsg,
-		modelList, listError, currentModel, loadModel, pick, initializeModels,
+		modelList, listError, currentModel, loadModel, pick, initializeModels, refreshModelList,
 	}
 }

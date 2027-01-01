@@ -2,7 +2,7 @@
 // Only installed dependencies are linked; source and generated outputs stay local
 // to the temporary snapshot. This command never stashes or edits the Git index.
 import {spawnSync} from "node:child_process"
-import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync} from "node:fs"
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync} from "node:fs"
 import {tmpdir} from "node:os"
 import path from "node:path"
 import {pathToFileURL} from "node:url"
@@ -105,7 +105,7 @@ export function checkStaged(root) {
 	}
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && existsSync(process.argv[1]) && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
 	try {
 		if (process.argv.length !== 2) throw new Error("Usage: node scripts/check-staged.mjs (checks the current Git index)")
 		const root = git(path.resolve(import.meta.dirname, "../../../.."), ["rev-parse", "--show-toplevel"]).trim()

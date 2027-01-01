@@ -1,8 +1,9 @@
 ﻿import {spawn} from "node:child_process"
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9412
 const profile = mkdtempSync(join(tmpdir(), "nori-dbg2-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
@@ -35,8 +36,8 @@ console.log("2) 假模型注入后:", JSON.stringify(await ev(`window.__noriDiag
 // 打开聊天并发送
 await ev(`[...document.querySelectorAll(".fab")].find(x => /聊天|对话/.test(x.textContent))?.click()`)
 await sleep(900)
-console.log("3) 打开聊天后:", JSON.stringify(await ev(`({diag: window.__noriDiagChat(), hasInput: !!document.querySelector(".chat-input input")})`)))
-const sent = await ev(`(() => { const i = document.querySelector(".chat-input input"); if (!i) return "NO_INPUT"; i.value = "我雅思不考了"; i.dispatchEvent(new Event("input", {bubbles: true})); const b = document.querySelector(".chat-input .send"); if (b) { b.click(); return "SENT" } return "NO_BTN" })()`)
+console.log("3) 打开聊天后:", JSON.stringify(await ev(`({diag: window.__noriDiagChat(), hasInput: !!document.querySelector(".chat-input textarea")})`)))
+const sent = await ev(`(() => { const i = document.querySelector(".chat-input textarea"); if (!i) return "NO_INPUT"; i.value = "我雅思不考了"; i.dispatchEvent(new Event("input", {bubbles: true})); const b = document.querySelector(".chat-input .send"); if (b) { b.click(); return "SENT" } return "NO_BTN" })()`)
 console.log("4) 发送:", sent)
 await sleep(2500)
 console.log("5) 发送后 LLM 调用:", JSON.stringify(await ev(`({calls: window.__llmCalls, stream: window.__streamCalls, diag: window.__noriDiagChat()})`)))

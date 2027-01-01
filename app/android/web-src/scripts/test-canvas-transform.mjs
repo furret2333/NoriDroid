@@ -24,8 +24,10 @@ const touch = (id, x, y = 0, ui = false) => ({
 })
 const event = (...touches) => ({touches})
 let captures = []
+const classes = new Set()
+const classList = {add: name => classes.add(name), remove: name => classes.delete(name)}
 const pointer = (overrides = {}) => ({isPrimary: true, button: 0, pointerId: 1, clientX: 0, clientY: 0,
-	currentTarget: {setPointerCapture: id => captures.push(id)}, ...overrides})
+	currentTarget: {classList, setPointerCapture: id => captures.push(id)}, ...overrides})
 try {
 	const outfile = path.join(dir, "canvas.mjs")
 	await build({entryPoints: [path.join(root, "src/composables/useCanvasTransform.ts")], outfile, bundle: true, format: "esm", platform: "node"})
@@ -104,8 +106,10 @@ try {
 
 	c = make(); start(c); c.onTouchMove(event(touch(1, 0), touch(2, 150)))
 	c.onModelTagDown(pointer()); assert.deepEqual(captures, [1])
+	assert.ok(classes.has("press-ring"))
 	mock.timers.tick(699); assert.equal(c.canvasLocked.value, false)
 	mock.timers.tick(1); assert.equal(c.canvasLocked.value, true); assert.equal(data.get("l2d_canvas_locked"), "1")
+	assert.ok(!classes.has("press-ring"))
 	assert.equal(modelWrites().length, 3)
 	const lockedPosition = position(c)
 	start(c); c.onTouchMove(event(touch(1, -100), touch(2, 300)))
@@ -119,6 +123,7 @@ try {
 	console.log("PASS long press locks and persists, preserves final transform, suppresses click and space ignores repeats")
 
 	c = make(); c.onModelTagDown(pointer()); c.onModelTagMove(pointer({clientX: 11}))
+	assert.ok(!classes.has("press-ring"))
 	mock.timers.tick(800); assert.equal(c.canvasLocked.value, false)
 	c.onModelTagClick(); assert.equal(opens, 0)
 	c.onModelTagDown(pointer()); c.onModelTagMove(pointer({pointerId: 2, clientX: 40}))

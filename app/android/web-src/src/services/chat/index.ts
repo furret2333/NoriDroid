@@ -1,3 +1,5 @@
+import {labelRequest, type Task} from "../usage"
+import {DEFAULT_CHAT_BASE_URL} from "../serviceEndpoint"
 
 
 
@@ -208,7 +210,7 @@ const formatElapsed = (ms: number): string => {
 
 export const DEFAULT_SETTINGS: Settings = {
 	apiKey: "",
-	baseUrl: "https://api.openai.com/v1",
+	baseUrl: DEFAULT_CHAT_BASE_URL,
 	model: "",
 	live2dModel: "",
 	bubbleScale: 1,
@@ -283,11 +285,13 @@ export interface ImagePickedResult {
 interface NoriChat {
 	fetchModels: (baseUrl: string, apiKey: string) => void
 	chat: (baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string) => void
+	chatRequestForLook?: (requestId: string, baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string, lease: string) => void
 	chatRequest?: (requestId: string, baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string) => void
 	chatRequestWithMemory?: (requestId: string, baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string, token: string) => void
 	chatRequestStop?: (requestId: string) => void
 	chatStream: (baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string) => void
 	chatStreamWithMemory?: (baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string, token: string) => void
+	chatStreamWithMemoryReceipt?: (requestId: string, baseUrl: string, apiKey: string, model: string, messagesJson: string, thinkingMode: string, token: string) => void
 	chatStop: () => void
 	readFile: (name: string) => string
 	readFileState?: (name: string) => string
@@ -354,12 +358,22 @@ const bridge = (): NoriChat => {
 
 
 
+// 旧版会在保存其他设置时写入空白连接的默认地址。已有密钥不能自动换到另一家服务商。
+const previousChatBase = "https://api.openai.com/v1"
+const savedChatBase = (saved: Partial<Settings>): string => {
+	const base = typeof saved.baseUrl === "string" ? saved.baseUrl.trim() : ""
+	const hasKey = typeof saved.apiKey === "string" && !!saved.apiKey.trim()
+	if (!base) return hasKey ? previousChatBase : DEFAULT_CHAT_BASE_URL
+	if (base === previousChatBase && !hasKey && !saved.model) return DEFAULT_CHAT_BASE_URL
+	return base
+}
+
 export const loadSettings = (): Settings => {
 	try {
 		const raw = bridge().readFile("settings.json")
 		if (!raw) return {...DEFAULT_SETTINGS}
 		const parsed = JSON.parse(raw)
-		const merged = {...DEFAULT_SETTINGS, ...parsed} as Settings
+		const merged = {...DEFAULT_SETTINGS, ...parsed, baseUrl: savedChatBase(parsed)} as Settings
 		// 必须读取合并前的原值，否则默认 backgroundMode 会覆盖旧版的 false。
 		merged.backgroundMode = normalizeBackgroundMode(parsed?.backgroundMode, parsed?.dataseaBg)
 		merged.dataseaBg = merged.backgroundMode !== "off"
@@ -513,18 +527,30 @@ export const pickImageFile = (): Promise<ImagePickedResult> => pickImageViaBridg
 export const captureImage = (): Promise<ImagePickedResult> => pickImageViaBridge("captureImage")
 
 let customPersonaCache: string | null = null
+const personaRevisionKey = "nori.character.revision.v1"
+let personaRevision: string | null = null
 
 /** 读自定义人设 (没导入过 / 读不到 ⇒ 空串)。带模块级缓存, 避免每轮对话读盘 */
 export const loadCustomPersona = (): string => {
+	try {
+		const revision = localStorage.getItem(personaRevisionKey)
+		if (revision !== personaRevision) { customPersonaCache = null; personaRevision = revision }
+	} catch { /* 当前窗口继续使用已有缓存。 */ }
 	if (customPersonaCache !== null) return customPersonaCache
 	customPersonaCache = readFile(PERSONA_FILE).trim()
 	return customPersonaCache
 }
 
 /** 保存自定义人设 (写盘 + 清缓存)。传空串 = 恢复内置: 只是把文件内容清空, 不删文件 */
-export const saveCustomPersona = (text: string): void => {
+export const saveCustomPersona = (text: string, onlyIfEmpty = false): boolean => {
+	const saved = onlyIfEmpty ? compareAndWriteFile(PERSONA_FILE, "", text) === "ok" : writeFile(PERSONA_FILE, text)
+	if (!saved) { customPersonaCache = null; return false }
 	customPersonaCache = text.trim()
-	writeFile(PERSONA_FILE, text)
+	try {
+		personaRevision = Date.now() + "-" + Math.random().toString(36).slice(2)
+		localStorage.setItem(personaRevisionKey, personaRevision)
+	} catch { /* 旧环境由重启后重新读取。 */ }
+	return true
 }
 
 /** 本轮该用的人设: **自定义优先**, 没有自定义才用内置 —— 三处注入点统一走这里 */
@@ -532,7 +558,7 @@ export const personaPrompt = (): string => loadCustomPersona()
 
 /* ---------------- 官方人设文案下载 (2026-10-14 用户要求) ----------------
  * 人设**不在包里**（内置 `nori-prompt.md` 已于 2026-10-01 删除），新用户本来只能去群里要一份。
- * 这里给一个 App 内的下载入口：过了「人设授权验证」那道答题门之后，从静态托管拉 .md 回来。
+ * 用户点击下载后，从静态托管读取并校验 .md 文件。
  * 源与模型/音效是同一套（PinMe / IPFS 静态子域，见 gateway/api.ts、sfx.ts），换源只改这一行。 */
 export const PERSONA_DOWNLOAD_URL = "https://c8b197e2.pinme.dev"
 
@@ -618,8 +644,8 @@ export const saveSettings = (s: Settings): boolean => saveSettingsRaw(s) === "ok
 
 /** Main and Bubble share a CAS-backed chat journal. */
 export const {
-	loadChat, persistChat, flushChatPersist, acceptChatMessage, discardChatMessages, getChatPersistError,
-	setChatTrimCutoff, __resetChatCutoffForTest,
+	loadChat, persistChat, flushChatPersist, acceptChatMessage, discardChatMessages, getChatPersistError, updateChatMemoryWork, appendReplyAlternative,
+	setChatTrimCutoff, readChatTrimmedCount, readTrimmedExperienceProofs, trimChatPrefix, __resetChatCutoffForTest,
 } = createChatHistory({
 	read: () => readFileState("chat.json"),
 	compareAndWrite: (expected, content) => compareAndWriteFileDetailed("chat.json", expected, content),
@@ -632,12 +658,18 @@ const toApiMessage = (message: ChatMsg): {role: ChatMsg["role"]; content: string
 })
 
 export interface ChatRequestOptions {
+	lookLease?: string
+	usage?: Task
 	/** 只由用户对话入口启用；记忆、日记等辅助请求保持原有契约。 */
 	timeAware?: boolean
 	signal?: AbortSignal
 	/** 在队列真正执行时刷新记忆；不修改 UI 历史。 */
 	prepareMessages?: () => ChatMsg[] | Promise<ChatMsg[]>
 	onDispatched?: (messages: ChatMsg[]) => void
+	/** Remote acceptance evidenced by a successful HTTP response or a valid reply. */
+	onAccepted?: (messages: ChatMsg[]) => void
+	/** Successful transport terminal event, independent of what the page displayed. */
+	onReplyCompleted?: (content: string) => void
 	/** 字符预算是保守上限，并非精确 token 数。最新用户消息超限时明确报错。 */
 	inputCharBudget?: number
 	prioritySystemMessage?: (message: ChatMsg) => boolean
@@ -937,6 +969,7 @@ export const sendChat = (
 			const requestId = `chat-${Date.now()}-${Math.random().toString(36).slice(2)}`
 			const cancellable = typeof nori.chatRequest === "function"
 			let settled = false
+			let accepted = false
 			let timeout: ReturnType<typeof setTimeout> | null = null
 			const done = (result: ChatResult): void => {
 				if (settled) return
@@ -944,7 +977,16 @@ export const sendChat = (
 				if (timeout) { clearTimeout(timeout); timeout = null }
 				options?.signal?.removeEventListener("abort", onAbort)
 				if (window.__noriChatRes === onResult) delete window.__noriChatRes
+				if (window.__noriChatAccepted === onAccepted) delete window.__noriChatAccepted
 				resolve(result)
+			}
+			const notifyAccepted = (): void => {
+				if (accepted) return
+				accepted = true
+				safeUiCallback(() => options?.onAccepted?.(ready))
+			}
+			const onAccepted = (id: string): void => {
+				if (id === requestId && !settled && !options?.signal?.aborted) notifyAccepted()
 			}
 			const onAbort = (): void => {
 				if (cancellable) {
@@ -957,25 +999,35 @@ export const sendChat = (
 				try {
 					const result = JSON.parse(json)
 					if (cancellable && result.requestId !== requestId) return
-					done(options?.signal?.aborted ? {ok: false, message: "已停止"} : result)
+					if (options?.signal?.aborted) return done({ok: false, message: "已停止"})
+					done(result)
+					if (result.ok === true && typeof result.content === "string") {
+						notifyAccepted()
+						safeUiCallback(() => options?.onReplyCompleted?.(result.content))
+					}
 				} catch { done({ok: false, message: "响应解析失败"}) }
 			}
 			window.__noriChatRes = onResult
+			if (memoryToken !== undefined && options?.onAccepted) window.__noriChatAccepted = onAccepted
 			options?.signal?.addEventListener("abort", onAbort, {once: true})
 			timeout = setTimeout(() => {
 				done({ok: false, message: "请求超时, 请检查网络后重试"})
 				if (cancellable) { try { nori.chatRequestStop?.(requestId) } catch { /* 忽略 */ } }
 			}, CHAT_TOTAL_TIMEOUT_MS)
 			try {
-				if (memoryToken !== undefined) {
+				labelRequest(options?.usage, ready.some(m => !!m.parts?.some(part => part.type === "image_url")))
+				if (options?.lookLease) {
+					if (!nori.chatRequestForLook || !cancellable) return done({ok: false, message: "当前版本无法核验共享授权，请手动选图"})
+					nori.chatRequestForLook(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking), options.lookLease)
+				} else if (memoryToken !== undefined) {
 					if (!nori.chatRequestWithMemory || !cancellable) throw new Error("记忆发送校验不可用")
 					nori.chatRequestWithMemory(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking), memoryToken)
 				}
 				else if (cancellable) nori.chatRequest!(requestId, baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
 				else nori.chat(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
 				if (memoryToken === undefined) safeUiCallback(() => options?.onDispatched?.(ready))
-			} catch {
-				done({ok: false, message: "请求失败"})
+			} catch (error) {
+				done({ok: false, message: error instanceof RangeError ? error.message : "请求失败"})
 			}
 		})
 	})
@@ -1059,6 +1111,8 @@ declare global {
 		__noriChatDone?: (json: string) => void
 		__noriChatError?: (json: string) => void
 		__noriChatDispatched?: () => void
+		__noriChatAccepted?: (requestId: string) => void
+		__noriChatStreamAccepted?: (requestId: string) => void
 	}
 }
 
@@ -1140,11 +1194,14 @@ export const sendChatStream = (
 				return
 			}
 			if (nori && typeof nori.chatStream === "function") {
+				const requestId = `stream-${Date.now()}-${Math.random().toString(36).slice(2)}`
+				let accepted = false
 				const cleanup = () => {
 					if (window.__noriChatDelta === onDelta) delete window.__noriChatDelta
 					if (window.__noriChatDone === onDone) delete window.__noriChatDone
 					if (window.__noriChatError === onError) delete window.__noriChatError
 					if (window.__noriChatDispatched === onDispatched) delete window.__noriChatDispatched
+					if (window.__noriChatStreamAccepted === onStreamAccepted) delete window.__noriChatStreamAccepted
 					signal?.removeEventListener("abort", onAbort)
 				}
 				const onAbort = () => {
@@ -1174,19 +1231,24 @@ export const sendChatStream = (
 				}
 				const onDone = (json: string): void => {
 					if (settled) return
-					cleanup()
 					// 坏格式是传输失败，不能伪装为合法空回复。
 					let content = ""
+					let replyComplete = true
 					try {
-						const r = JSON.parse(json) as {ok?: boolean; content?: string}
+						const r = JSON.parse(json) as {ok?: boolean; content?: string; replyComplete?: boolean}
 						if (r.ok === false || typeof r.content !== "string") throw new Error("响应解析失败")
 						content = r.content
+						replyComplete = r.replyComplete !== false
 					} catch {
+						cleanup()
 						finish({ok: false, content: "", cancelled: false, message: "响应解析失败"})
 						safeCallback(() => callbacks.onError("响应解析失败"))
 						return
 					}
+					cleanup()
 					finish({ok: true, content, cancelled: false})
+					notifyAccepted()
+					if (replyComplete) safeCallback(() => options?.onReplyCompleted?.(content))
 					safeCallback(() => callbacks.onDone(content))
 				}
 				const onError = (json: string): void => {
@@ -1208,16 +1270,32 @@ export const sendChatStream = (
 					delete window.__noriChatDispatched
 					safeCallback(() => options?.onDispatched?.(ready))
 				}
+				const notifyAccepted = (): void => {
+					if (accepted) return
+					accepted = true
+					safeCallback(() => options?.onAccepted?.(ready))
+				}
+				const onStreamAccepted = (id: string): void => {
+					if (id !== requestId || settled || signal?.aborted) return
+					notifyAccepted()
+					onDispatched()
+				}
 				if (signal) {
 					if (signal.aborted) { onAbort(); return }
 					signal.addEventListener("abort", onAbort)
 				}
 				armIdleWatchdog()
 				try {
+					labelRequest(options?.usage, ready.some(m => !!m.parts?.some(part => part.type === "image_url")))
 					if (memoryToken !== undefined) {
-						if (!nori.chatStreamWithMemory) throw new Error("记忆发送校验不可用")
+						const thinkingMode = resolveThinking(baseUrl, thinking)
 						window.__noriChatDispatched = onDispatched
-						nori.chatStreamWithMemory(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking), memoryToken)
+						if (nori.chatStreamWithMemoryReceipt) {
+							window.__noriChatStreamAccepted = onStreamAccepted
+							nori.chatStreamWithMemoryReceipt(requestId, baseUrl, apiKey, model, payload, thinkingMode, memoryToken)
+						} else if (nori.chatStreamWithMemory) {
+							nori.chatStreamWithMemory(baseUrl, apiKey, model, payload, thinkingMode, memoryToken)
+						} else throw new Error("记忆发送校验不可用")
 					} else {
 						nori.chatStream(baseUrl, apiKey, model, payload, resolveThinking(baseUrl, thinking))
 						safeCallback(() => options?.onDispatched?.(ready))

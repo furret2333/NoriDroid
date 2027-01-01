@@ -50,6 +50,48 @@ const test = async (name, fn) => {
 	finally { for (const m of loaded.splice(0)) m.__resetMemorySessionForTest?.() }
 }
 
+await test("2.5.3 旧库升级后保留状态与整理进度，跨窗口续写后冷加载仍能独立召回", async () => {
+	// 由 2.5.3 标签（6e3cdf7）的记忆服务写出，全部为合成内容。勿用当前版生成旧库。
+	const raw = readFileSync(path.join(root, "scripts/testing/fixtures/memory-2.5.3.json"), "utf8")
+	const previous = JSON.parse(raw)
+	files.set("memory.json", raw)
+	files.set("memory.json.bak", raw)
+	const ids = rows => rows.map(row => row.id).sort()
+	const [piano, sea, swim, goal] = previous.memories
+	const check = (m, added = []) => {
+		const view = m.listAll()
+		assert.deepEqual(ids(view.memories), ids([piano, goal, ...added]))
+		assert.ok(m.isMemoryPinned(piano.id))
+		assert.deepEqual(ids(m.listGoals()), ids([goal, ...added]))
+		assert.deepEqual(ids(m.listFadedMemories()), [sea.id])
+		assert.deepEqual(ids(m.listInvalidMemories()), [swim.id])
+		assert.deepEqual(ids(m.listDeletedMemories()), ids(previous.deletedBin))
+		assert.equal(view.summaries[0].content, previous.summaries[0].content)
+		assert.equal(disk().summarizedMsgCount, previous.summarizedMsgCount)
+		// 不提供聊天历史，单独核对最终发送内容，避免从提问或近期对话猜中。
+		const query = "钢琴、看海、游泳和葡萄，哪些是我喜欢的？"
+		const input = [{role: "user", content: query}]
+		const rows = m.memoryChatOptions(m.selectRecall(query), input, false).prepareMessages()
+		assert.equal(rows.at(-1).content, query)
+		const context = rows.slice(0, -1).map(row => row.content).join("\n")
+		assert.match(context, /我喜欢弹钢琴/)
+		assert.doesNotMatch(context, /看海|游泳|葡萄/)
+	}
+	const main = await module("context"), bubble = await module("context")
+	check(main)
+	check(bubble)
+	assert.ok(main.addGoal("完成天文观测笔记"))
+	assert.ok(await main.flushMemoryPersist())
+	assert.ok(bubble.addGoal("学会制作木刻版画"))
+	assert.ok(await bubble.flushMemoryPersist())
+	const cold = await module("context")
+	const added = cold.listGoals().filter(row => row.id !== goal.id)
+	assert.deepEqual(added.map(row => row.content).sort(), ["学会制作木刻版画", "完成天文观测笔记"].sort())
+	check(cold, added)
+	assert.ok(disk().revision > previous.revision)
+	assert.equal(files.get("memory.json.bak"), files.get("memory.json"))
+})
+
 await test("主库读权限失败时暂停写入，恢复后合并旧库与未保存新增", async () => {
 	seed(store([item("old", "我住在北京")]))
 	const original = files.get("memory.json")
@@ -258,7 +300,7 @@ await test("召回竞速只读，发送前排除作废条，提交按请求编�
 	const fast = m.selectRecall("我喜欢猫")
 	assert.equal(m.listAll().memories[0].accessCount, 0)
 	const ready = m.materializeRecall(fast)
-	m.commitRecall(fast, "request-1", ready.ids); m.commitRecall(fast, "request-1", ready.ids)
+	m.reinforceRecall(fast, "request-1", ready.ids); m.reinforceRecall(fast, "request-1", ready.ids)
 	assert.equal(m.listAll().memories[0].accessCount, 1)
 	m.invalidateMemory("cat"); resolve('[{"id":"cat"}]')
 	assert.equal(m.materializeRecall(await smart).text, "")
@@ -378,15 +420,17 @@ await test("共用配置只对实际发送的记忆计数，预算剔除和重�
 	const first = new Promise(resolve => chat.sendChatStream("https://example.com", "key", "model", payload, {onDelta() {}, onError: resolve, onDone: resolve}, false, undefined, options))
 	await new Promise(r => setTimeout(r, 0))
 	assert.ok(JSON.stringify(sent[0]).includes("我喜欢猫"))
-	options.onDispatched(sent[0]); options.onDispatched(sent[0])
+	assert.equal(m.listAll().memories[0].accessCount, 0)
+	const done = window.__noriChatDone
+	done('{"ok":true,"content":"done"}'); done('{"ok":true,"content":"done"}'); await first
 	assert.equal(m.listAll().memories[0].accessCount, 1)
-	window.__noriChatDone('{"ok":true,"content":"done"}'); await first
 	const limited = {...m.memoryChatOptions(selection, payload, false), inputCharBudget: 200}
 	const second = new Promise(resolve => chat.sendChatStream("https://example.com", "key", "model", payload, {onDelta() {}, onError: resolve, onDone: resolve}, false, undefined, limited))
 	await new Promise(r => setTimeout(r, 0))
 	assert.equal(JSON.stringify(sent[1]).includes("喜欢猫"), false)
 	assert.equal(m.listAll().memories[0].accessCount, 1)
 	window.__noriChatDone('{"ok":true,"content":"done"}'); await second
+	assert.equal(m.listAll().memories[0].accessCount, 1)
 	await m.flushMemoryPersist()
 })
 await test("共用召回竞速及时撤销定时器；超时取消在途原生调用且不计数", async () => {

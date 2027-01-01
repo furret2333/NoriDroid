@@ -1,6 +1,6 @@
 // Advisory only: file size can prompt a responsibility review, not judge cohesion.
 // The fixed baseline is reviewed data; this checker never refreshes it.
-import {readFileSync, readdirSync} from "node:fs"
+import {existsSync, readFileSync, readdirSync, realpathSync} from "node:fs"
 import path from "node:path"
 import {pathToFileURL} from "node:url"
 
@@ -86,7 +86,7 @@ function runCli() {
 	console.log(`PASS source-growth scan: ${filesScanned} source files; ${warnings.length} review reminder(s). Size checks are advisory, not an architecture approval.`)
 }
 
-if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && existsSync(process.argv[1]) && pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url) {
 	try { runCli() } catch (error) {
 		console.error(`FAIL source-growth: ${error.message}`)
 		process.exitCode = 1

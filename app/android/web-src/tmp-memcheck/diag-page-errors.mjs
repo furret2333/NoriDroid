@@ -1,11 +1,12 @@
 /* 诊断: 打开页面并把控制台报错/异常原样打出来 (页面启动就炸时用)。
  * 运行: node tmp-memcheck/diag-page-errors.mjs */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9405
 const profile = mkdtempSync(join(tmpdir(), "nori-diag-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,

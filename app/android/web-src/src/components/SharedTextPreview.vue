@@ -3,22 +3,31 @@
 		<h2 id="share-title">分享给 Nori</h2>
 		<label>预览并编辑文字<textarea v-model="text" rows="6" /></label>
 		<p>{{ hasDraft ? '这段文字会追加到现有草稿。' : '加入聊天框后，可继续编辑或发送。' }}</p>
+		<button v-if="link" class="mini" @click="emit('external', link.href)">去原站 · {{ link.hostname }} ↗</button>
 		<p v-if="error" role="alert">{{ error }}</p>
 		<div><button class="mini" @click="finish(false)">丢弃这条分享</button>
-			<button class="mini" :disabled="!text.trim()" @click="finish(true)">加入聊天草稿</button></div>
+			<button class="mini" :disabled="!text.trim()" @click="finish(true)">加入聊天草稿</button>
+			<button class="mini" :disabled="!text.trim() || radioBusy || text.length > 1800" @click="finish('radio')">电台聊这一条</button>
+			<small v-if="text.length > 1800">电台选材请精简至 1800 字以内</small></div>
 	</dialog>
 </template>
 
 <script setup lang="ts">
-import {onBeforeUnmount, onMounted, ref, watch} from "vue"
-defineProps<{hasDraft: boolean; blocked: boolean}>()
-const emit = defineEmits<{accept: [text: string]}>()
+import {computed, onBeforeUnmount, onMounted, ref, watch} from "vue"
+defineProps<{hasDraft: boolean; blocked: boolean; radioBusy?: boolean}>()
+const emit = defineEmits<{accept: [text: string]; radio: [text: string]; external: [url: string]}>()
 interface SharedText {id: string; text: string}
 const bridge = () => (window as Window & {NoriShare?: {peek(): string; acknowledge(id: string): boolean}}).NoriShare
 const dialog = ref<HTMLDialogElement>()
 const item = ref<SharedText | null>(null)
 const text = ref("")
 const error = ref("")
+const link = computed(() => {
+	try {
+		const url = new URL(text.value.trim())
+		if (url.protocol === "https:" && !url.username && !url.password) return url
+	} catch { /* 普通文字 */ }
+})
 const readNext = () => {
 	if (item.value) return
 	const raw = bridge()?.peek()
@@ -31,10 +40,11 @@ const readNext = () => {
 watch(dialog, el => {
 	if (el?.showModal) { el.close(); el.showModal() }
 }, {flush: "post"})
-const finish = (accept: boolean) => {
+const finish = (accept: boolean | "radio") => {
 	if (!item.value) return
 	if (!bridge()?.acknowledge(item.value.id)) { error.value = "这条分享处理失败，请重试。"; return }
-	if (accept) emit("accept", text.value.trim())
+	if (accept === "radio") emit("radio", text.value.trim())
+	else if (accept) emit("accept", text.value.trim())
 	item.value = null
 	readNext()
 }

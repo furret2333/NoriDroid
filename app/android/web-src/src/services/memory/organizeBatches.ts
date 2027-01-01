@@ -3,7 +3,9 @@ interface HistoryMessage {
 	role?: string
 	content?: string
 	ts?: number
+	utcOffsetMinutes?: number
 	origin?: string
+	revision?: number
 }
 
 export interface OrganizeBatch {
@@ -11,6 +13,10 @@ export interface OrganizeBatch {
 	first: string
 	count: number
 	completed: boolean
+	/** Older incomplete entries are deferred. New entries can also checkpoint an active batch. */
+	deferred?: boolean
+	summaryDone?: boolean
+	memoryDone?: boolean
 }
 
 const fingerprint = (value: string): string => {
@@ -24,13 +30,14 @@ const fingerprint = (value: string): string => {
 	return `${(first >>> 0).toString(36)}-${(second >>> 0).toString(36)}`
 }
 
-const messageKey = (message: HistoryMessage): string =>
-	fingerprint(JSON.stringify([message.id, message.role, message.ts, message.origin, message.content]))
+const messageKey = (message: HistoryMessage, legacy = false): string =>
+	fingerprint(JSON.stringify([message.id, message.role, message.ts, message.origin, message.content,
+		...(!legacy ? [message.utcOffsetMinutes, message.revision ?? 0] : [])]))
 
 /** Identify the exact raw slice. Nothing from the chat body is stored in the progress record. */
-export const identifyOrganizeBatch = (messages: readonly HistoryMessage[]): Omit<OrganizeBatch, "completed"> => {
-	const keys = messages.map(messageKey)
-	return {key: fingerprint(keys.join(",")), first: keys[0]!, count: keys.length}
+export const identifyOrganizeBatch = (messages: readonly HistoryMessage[], legacy = false): Pick<OrganizeBatch, "key" | "first" | "count"> => {
+	const keys = messages.map(message => messageKey(message, legacy))
+	return {key: (legacy ? "" : "v2:") + fingerprint(keys.join(",")), first: keys[0]!, count: keys.length}
 }
 
 export const readOrganizeBatches = (value: unknown): OrganizeBatch[] | undefined => {
@@ -45,7 +52,12 @@ export const readOrganizeBatches = (value: unknown): OrganizeBatch[] | undefined
 export const mergeOrganizeBatches = (first: readonly OrganizeBatch[] = [], second: readonly OrganizeBatch[] = []): OrganizeBatch[] | undefined => {
 	const batches = new Map<string, OrganizeBatch>()
 	for (const batch of [...first, ...second]) {
-		if (!batches.get(batch.key)?.completed) batches.set(batch.key, batch)
+		const previous = batches.get(batch.key)
+		if (previous?.completed) continue
+		if (!previous || batch.completed) { batches.set(batch.key, batch); continue }
+		batches.set(batch.key, {...batch, deferred: previous.deferred !== false || batch.deferred !== false,
+			summaryDone: previous.summaryDone === true || batch.summaryDone === true,
+			memoryDone: previous.memoryDone === true || batch.memoryDone === true})
 	}
 	return batches.size ? [...batches.values()] : undefined
 }
@@ -61,17 +73,25 @@ export const scanOrganizeBatches = (messages: readonly HistoryMessage[], start: 
 	}
 	let next = start
 	let completedEnd = start
+	let active: OrganizeBatch | undefined
 	const deferred: (OrganizeBatch & {start: number})[] = []
 	while (next < end && batches.length) {
-		const candidates = (byFirst.get(messageKey(messages[next]!)) ?? [])
+		const first = messages[next]!
+		const key = messageKey(first)
+		const legacyKey = messageKey(first, true)
+		const candidates = [...(byFirst.get(key) ?? []), ...(key === legacyKey ? [] : byFirst.get(legacyKey) ?? [])]
 			.filter(batch => next + batch.count <= end)
 			.sort((a, b) => Number(b.completed) - Number(a.completed) || b.count - a.count)
-		const batch = candidates.find(candidate =>
-			identifyOrganizeBatch(messages.slice(next, next + candidate.count)).key === candidate.key)
+		const batch = candidates.find(candidate => {
+			const slice = messages.slice(next, next + candidate.count)
+			return identifyOrganizeBatch(slice).key === candidate.key ||
+				(!candidate.key.startsWith("v2:") && identifyOrganizeBatch(slice, true).key === candidate.key)
+		})
 		if (!batch) break
+		if (!batch.completed && batch.deferred === false) { active = batch; break }
 		if (!batch.completed) deferred.push({...batch, start: next})
 		next += batch.count
 		if (!deferred.length) completedEnd = next
 	}
-	return {next, completedEnd, deferred}
+	return {next, completedEnd, deferred, active}
 }

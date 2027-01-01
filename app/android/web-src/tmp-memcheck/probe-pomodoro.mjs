@@ -1,7 +1,9 @@
 /* 真 Vue 页面 + 可控、持久化的桥契约夹具；只验证 UI 联动。
  * 原生计时/跨天/账本算法由 PomodoroTest 验证，不能用本假桥证明 Android 后台通知。 */
-import {spawn} from "node:child_process"
-import {mkdtempSync, writeFileSync, mkdirSync} from "node:fs"
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
+import {spawn, spawnSync} from "node:child_process"
+import {once} from "node:events"
+import {mkdtempSync, writeFileSync, mkdirSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import path from "node:path"
 
@@ -127,7 +129,7 @@ try {
 		harness = spawn(process.execPath, [".harness/server.mjs"], {cwd: path.resolve(root, ".."), stdio: "ignore", windowsHide: true})
 		await until(serverReady, "harness")
 	}
-	edge = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", [
+	edge = spawn(requireEdgeBinary(), [
 		"--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
 		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=360,780", "about:blank",
 	], {stdio: "ignore", windowsHide: true})
@@ -157,7 +159,7 @@ try {
 	const url = `http://127.0.0.1:8123/assets/web/index.html?shim=1&seed=${Buffer.from(JSON.stringify(settings)).toString("base64url")}`
 	const navigate = async () => {
 		await send("Page.navigate", {url}, sessionId)
-		await until(() => evalJs('!!document.querySelector(".chat-input input") && !!window.__pomoProbe'), "页面就绪")
+		await until(() => evalJs('!!document.querySelector(".chat-input textarea") && !!window.__pomoProbe'), "页面就绪")
 	}
 	const clickText = async text => {
 		const ok = await evalJs(`(() => { const b = [...document.querySelectorAll("button,summary")].find(b => b.textContent.trim() === ${JSON.stringify(text)} || b.getAttribute("aria-label") === ${JSON.stringify(text)} || b.matches("summary") && b.textContent.trim().startsWith(${JSON.stringify(text)})); if (!b) return false; b.click(); return true })()`)
@@ -284,9 +286,20 @@ try {
 } catch (e) {
 	check("探针执行", false, e.stack || String(e))
 } finally {
+	for (const {timer} of pending.values()) clearTimeout(timer)
 	if (ws) ws.close()
-	if (edge) spawn("taskkill", ["/PID", String(edge.pid), "/T", "/F"], {stdio: "ignore", windowsHide: true})
-	if (harness) harness.kill()
+	try {
+		if (edge?.pid && edge.exitCode === null && edge.signalCode === null) {
+			const closed = once(edge, "close")
+			const stopped = process.platform === "win32" &&
+				spawnSync("taskkill.exe", ["/PID", String(edge.pid), "/T", "/F"], {stdio: "ignore", windowsHide: true}).status === 0
+			if (!stopped) edge.kill()
+			await closed
+		}
+	} finally {
+		harness?.kill()
+		rmSync(profile, {recursive: true, force: true, maxRetries: 3})
+	}
 }
 console.log(`${results.filter(r => r.ok).length}/${results.length} passed`)
 if (results.some(r => !r.ok)) process.exitCode = 1

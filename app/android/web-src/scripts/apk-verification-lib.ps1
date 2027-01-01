@@ -1,5 +1,7 @@
 Set-StrictMode -Version Latest
 
+$noriWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+
 function Get-NoriExpectedSigner {
     param([string]$Override)
     $digest = $Override
@@ -44,15 +46,23 @@ function Find-NoriAndroidTools {
             $line = [IO.File]::ReadAllLines($properties) | Where-Object { $_ -match '^\s*sdk\.dir\s*=' } | Select-Object -Last 1
             if ($line) { $candidates += (($line -replace '^\s*sdk\.dir\s*=\s*', '').Replace('\:', ':').Replace('\\', '\')) }
         }
-        if ($env:LOCALAPPDATA) { $candidates += Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
+        if ($noriWindows -and $env:LOCALAPPDATA) {
+            $candidates += Join-Path $env:LOCALAPPDATA 'Android/Sdk'
+        } elseif (-not $noriWindows) {
+            $userDirectory = [Environment]::GetFolderPath('UserProfile')
+            $candidates += Join-Path $userDirectory 'Library/Android/sdk'
+            $candidates += Join-Path $userDirectory 'Android/Sdk'
+        }
     }
+    $aaptName = if ($noriWindows) { 'aapt.exe' } else { 'aapt' }
+    $signerName = if ($noriWindows) { 'apksigner.bat' } else { 'apksigner' }
     foreach ($candidate in ($candidates | Where-Object { $_ } | Select-Object -Unique)) {
         $buildTools = Join-Path $candidate 'build-tools'
         if (-not (Test-Path -LiteralPath $buildTools -PathType Container)) { continue }
         $versions = Get-ChildItem -LiteralPath $buildTools -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending
         foreach ($version in $versions) {
-            $aapt = Join-Path $version.FullName 'aapt.exe'
-            $signer = Join-Path $version.FullName 'apksigner.bat'
+            $aapt = Join-Path $version.FullName $aaptName
+            $signer = Join-Path $version.FullName $signerName
             if ((Test-Path -LiteralPath $aapt -PathType Leaf) -and (Test-Path -LiteralPath $signer -PathType Leaf)) {
                 return [pscustomobject]@{ Sdk = [IO.Path]::GetFullPath($candidate); Aapt = $aapt; ApkSigner = $signer; BuildTools = $version.Name }
             }

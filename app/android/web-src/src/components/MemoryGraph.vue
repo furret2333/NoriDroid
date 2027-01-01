@@ -18,7 +18,7 @@
 				<path v-for="link in connections" :key="link.id" :class="mode === 'topics' ? 'constellation' : 'relation'" :d="link.path" />
 			</svg>
 			<button v-for="(star, index) in stars" :key="star.id" type="button" class="star-node"
-				:class="{'label-behind': dense && !foreground.has(positions[index]!)}"
+				:class="{fresh: !!star.fresh, 'label-behind': dense && !foreground.has(positions[index]!)}"
 				:data-kind="star.kind" :style="starStyle(positions[index]!)" :aria-label="star.label"
 				@click="$emit('open', star.id)">
 				<i class="star-target" aria-hidden="true"><i class="star-light"></i></i>
@@ -41,6 +41,7 @@ export interface MapStar {
 	title: string
 	label: string
 	kind: "topic" | "summary" | "memory"
+	fresh?: boolean
 	relatedSummaries?: readonly string[]
 }
 const props = defineProps<{title: string; mode: "topics" | "records"; stars: readonly MapStar[]}>()
@@ -160,6 +161,16 @@ header span, footer span { flex-shrink: 0; }
 .star-node:not([data-kind="memory"]) .star-light {
 	border-radius: 2px; width: 14px; height: 14px; transform: rotate(45deg);
 	background: #92fff0; border: 3px solid #194654; box-shadow: 0 0 0 1px #71e4df, 0 0 0 5px #42dedc19, 0 0 22px #46d9cd82;
+}
+.star-node.fresh .star-light {
+	animation: star-fresh-pulse 2.4s ease-in-out infinite;
+}
+@keyframes star-fresh-pulse {
+	0%, 100% { filter: brightness(1); }
+	50% { filter: brightness(1.42) drop-shadow(0 0 6px #92fff0); }
+}
+@media (prefers-reduced-motion: reduce) {
+	.star-node.fresh .star-light { animation: none; }
 }
 .star-label {
 	margin-top: -7px; color: #eaf7fc; font-size: 12px; font-weight: 500; line-height: 1.4;

@@ -20,12 +20,13 @@
  *   harness: 双击 app/android/打开测试服务器.bat, 或 node .harness/server.mjs
  * 依赖: 本机 Edge + 一块真 GPU。走 SwiftShader 时绝对帧率不可信(见文末打印的判定)。
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const CDP_PORT = 9414
 const BASE = "http://127.0.0.1:8123/assets/web/index.html"
 const DPR = 3          // 模拟真机 (见坑①)

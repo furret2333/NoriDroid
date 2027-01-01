@@ -1,4 +1,4 @@
-import {ref, type Ref} from "vue"
+import {ref, onBeforeUnmount, type Ref} from "vue"
 import type {createLive2D} from "../services/live2d"
 import {normalizeRenderScale} from "../services/live2d/renderScale"
 import {canvasPointFromClient} from "../services/live2d/stage"
@@ -242,13 +242,15 @@ export const useStageInteraction = ({
 	const SPRING_RETURN = {k: 7, c: 4.4}
 	let lookVel = {x: 0, y: 0}
 	let lookLastTs = 0
+	let previewTarget = false
 
 	const lookLoop = (ts?: number) => {
 		const now = ts ?? performance.now()
 		const dt = lookLastTs ? Math.min((now - lookLastTs) / 1000, 0.05) : 0.016
 		lookLastTs = now
+		const following = headFollowActive || previewTarget
 		let spring: {k: number; c: number}
-		if (headFollowActive) {
+		if (following) {
 			const k = 500 * (Number(settings().lookSens) || 0.2) + 40
 			spring = {k, c: 1.5 * Math.sqrt(k)}
 		} else {
@@ -288,7 +290,7 @@ export const useStageInteraction = ({
 		// 收尾混合 (修"半秒后突然归位"): 慢弹簧的长尾会让 resetLook 迟到一秒以上,
 		// 库零位与映射零位的细微差被拖成肉眼可见的跳变 —— 距目标很近时切快速
 		// 插值精准落点, 头部视觉归中后立即 resetLook, 不留长尾窗口
-		if (!headFollowActive && distT < 14) {
+		if (!following && distT < 14) {
 			lookCur.x += (lookTarget.x - lookCur.x) * 0.22
 			lookCur.y += (lookTarget.y - lookCur.y) * 0.22
 			lookVel.x *= 0.6
@@ -296,7 +298,7 @@ export const useStageInteraction = ({
 		}
 		try { l2d.lookAt(lookCur.x * K, lookCur.y * K) } catch { /* 忽略 */ }
 		const speed = Math.hypot(lookVel.x, lookVel.y)
-		const done = !headFollowActive && distT < 0.6 && speed < 4
+		const done = !following && distT < 0.6 && speed < 4
 		if (done) {
 			lookRaf = 0
 			lookVel = {x: 0, y: 0}
@@ -309,8 +311,40 @@ export const useStageInteraction = ({
 
 	const startLookLoop = () => { if (!lookRaf) lookRaf = requestAnimationFrame(lookLoop) }
 
+	// 图像选区只借用画布坐标转换与回正弹簧，不生成摸头动作或语音。
+	let cueTimer = 0
+	let cueUntil = 0
+	const clearCue = () => { clearTimeout(cueTimer); cueTimer = 0 }
+	onBeforeUnmount(clearCue)
+	const glanceAtPreview = (point?: {x: number; y: number}) => {
+		clearCue()
+		if (headFollowActive || !ready.value) return
+		if (!point) {
+			if (!previewTarget) return
+			previewTarget = false
+			lookTarget = canvasCenter()
+		} else {
+			if (document.hidden || window.__noriAppPaused || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
+			if (!lookInit) { lookCur = canvasCenter(); lookInit = true }
+			previewTarget = true
+			lookTarget = toLookTarget(point.x, point.y)
+		}
+		startLookLoop()
+	}
+
+	const stageCue = (kind: "input" | "send" | "diary" | "favorite") => {
+		if (performance.now() < cueUntil || headFollowActive || stagePointers || !ready.value || previewTarget ||
+			document.hidden || window.__noriAppPaused || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return false
+		const x = kind === "diary" ? .16 : kind === "input" && innerWidth > innerHeight ? .78 : .5
+		const y = kind === "input" ? .94 : kind === "diary" ? .45 : .3
+		glanceAtPreview({x: innerWidth * x, y: innerHeight * y})
+		cueUntil = performance.now() + (kind === "input" ? 1100 : 3200)
+		cueTimer = window.setTimeout(() => glanceAtPreview(), 460 + Math.random() * 360)
+		return true
+	}
 	const startHeadFollow = (x: number, y: number) => {
 		if (!ready.value) return
+		previewTarget = false
 		headFollowActive = true
 		headBase = {x, y}
 		if (!lookInit) {
@@ -415,7 +449,7 @@ export const useStageInteraction = ({
 
 	const onStagePointerDown = (e: PointerEvent) => {
 		const onUI = (elm: EventTarget | null): boolean =>
-			!!(elm as HTMLElement)?.closest?.("button, input, textarea, select, a, summary, [role=button], .sheet, .dock, .topbar, .pet-fab, .chat-panel, .touch-editor, .touch-top, .pomo-widget, .side-rail, .side-rail-mask, .intro-mask, .gate-mask")
+			!!(elm as HTMLElement)?.closest?.("button, input, textarea, select, a, summary, [role=button], .sheet, .dock, .topbar, .pet-fab, .chat-panel, .touch-editor, .touch-top, .pomo-widget, .side-rail, .side-rail-mask, .intro-mask, dialog")
 		if (onUI(e.target) || e.button !== 0) return
 		if (panel.value !== "" && !(panel.value === "touch" && (touchEditor().touchDrawing.value || touchEditor().touchAdjusting.value || touchEditor().touchTesting.value))) return
 		activeStagePointers.add(e.pointerId)
@@ -536,6 +570,7 @@ export const useStageInteraction = ({
 	}
 
 	const cancelStageInteraction = () => {
+		glanceAtPreview()
 		for (const id of activeStagePointers) removeTouchDot(id)
 		activeStagePointers.clear()
 		stagePointers = 0
@@ -781,10 +816,18 @@ export const useStageInteraction = ({
 	const zoneText = (hit: {hit: boolean; err?: string} | null): string =>
 		!hit ? "未知" : hit.err ? "异常:" + hit.err : hit.hit ? "实体" : "留白"
 
-	const resetHeadLook = (): void => { lookInit = false; lookRaf = 0 }
+	const resetHeadLook = (): void => {
+		clearCue()
+		if (lookRaf) cancelAnimationFrame(lookRaf)
+		lookRaf = 0
+		lookLastTs = 0
+		lookVel = {x: 0, y: 0}
+		lookInit = false
+		previewTarget = false
+	}
 	return {
 		touchDotHost, hitDebug, hitZoneText, petDebugText,
 		onPetTouchSetting, onStagePointerDown, onStagePointerMove, onStagePointerUp,
-		cancelStageInteraction, resetHeadLook, canvasView, registerStageDiagnostics,
+		cancelStageInteraction, resetHeadLook, canvasView, registerStageDiagnostics, glanceAtPreview, stageCue,
 	}
 }

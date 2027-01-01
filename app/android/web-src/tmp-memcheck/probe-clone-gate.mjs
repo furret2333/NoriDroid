@@ -1,22 +1,12 @@
-/* 探针: 一键克隆的「模型授权验证」+ 引导里的 Steam 愿望单（2026-10-01 用户要求）
- *
- * A. 一键克隆
- *   ① TTS 页有「一键克隆预设音色」按钮 → 点开弹窗（音频改为联网下载，不再打进包）
- *   ② 弹窗里有题面（Nori 写的诗第一句？8 字）+ 输入框 + 取消/验证并克隆
- *   ③ **答错不许克隆**：点验证后必须报错，且 createBundledCloneVoice **一次都没被调用**
- *   ④ 答对（水母是水里的月亮，故意带标点空格）→ 调用原生桥，参数 = (key, 模型, 前缀)
- *   ⑤ 审核通过后音色被选中并持久化到 settings.json（cosyVoice + cosyCloneVoices 绑模型）
- * B. 引导最后一步的「加入 Steam 愿望单」
- *   ⑥ 按钮存在 ⑦ 点击后走原生 openExternal 且 URL 正确
- *
- * 运行: node tmp-memcheck/probe-clone-gate.mjs   (需 harness 在 8123)
- */
+// 一键克隆直接请求预设音色，审核通过后持久化。另验引导外链。
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
+import {createCdpReplies} from "../scripts/testing/cdp-replies.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9454
 const STEAM = "https://store.steampowered.com/app/4996280/I_NORI/?beta=0"
 const REPO = "https://github.com/furret2333/NoriDroid"
@@ -25,15 +15,12 @@ const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `
 	"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 let id = 0
-const pending = new Map()
+const replies = createCdpReplies(30000)
 let ws
 const send = (method, params = {}, sid) => {
 	const m = ++id
 	ws.send(JSON.stringify({id: m, method, params, ...(sid ? {sessionId: sid} : {})}))
-	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 30000)
-	})
+	return replies.wait(m, method)
 }
 const results = []
 const check = (name, cond, detail = "") => {
@@ -53,6 +40,12 @@ const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
 const FAKE = `(() => {
 	window.__cloneCalls = []; window.__queryCalls = []; window.__opened = [];
 	const nc = window.NoriChat || (window.NoriChat = {});
+	window.__fileCalls = 0;
+	nc.pickVoiceFile = () => window.__noriVoicePickedRes(JSON.stringify({ok: true, name: "sample.wav", size: 1024}));
+	nc.createCloneVoice = () => {
+		window.__fileCalls++;
+		window.__noriCloneCreateRes(JSON.stringify({ok: false, message: "模拟文件创建失败"}));
+	};
 	nc.createPresetCloneVoice = function (apiKey, model, prefix) {
 		window.__cloneCalls.push([apiKey, model, prefix]);
 		const n = window.__cloneCalls.length;
@@ -74,7 +67,7 @@ try {
 	await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
 	ws.onmessage = (ev) => {
 		const m = JSON.parse(ev.data)
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+		replies.receive(m)
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
 	const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true})
@@ -89,68 +82,61 @@ try {
 		// ⚠ 必须显式选千问：TTS 页默认是 fish，声音克隆那一整段在 cosyvoice 分支里（v-if）
 		ttsProvider: "cosyvoice", cosyApiKey: "sk-cosy-probe", cosyModel: "cosyvoice-v3.5-flash"}
 
-	/* ================= A. 一键克隆 + 答题门 ================= */
+	/* ================= A. 预设音色克隆 ================= */
 	await send("Page.navigate", {url: `http://127.0.0.1:8123/assets/web/index.html?seed=${b64(seed)}`}, sessionId)
 	await sleep(4300)
 	await evalJs(`localStorage.setItem("intro_seen_v1","1"); localStorage.setItem("storage_asked","1")`)
 	await evalJs(`document.querySelector(".intro-mask")?.remove()`)
 	await evalJs(FAKE)
 
-	// 设置 → 语音合成（TTS）
+	// 设置 → 语音服务（TTS）
 	await evalJs(`[...document.querySelectorAll(".fab")].find(x => /设置/.test(x.textContent))?.click()`)
 	await sleep(900)
-	await evalJs(`[...document.querySelectorAll("button")].find(x => /语音合成/.test(x.textContent))?.click()`)
+	await evalJs(`document.querySelector(".settings-tts-entry button")?.click()`)
 	await sleep(1200)
 	const hasTtsPage = await evalJs(`!!document.querySelector(".tts-page")`)
-	check("① 进得了「语音合成」页", hasTtsPage === true, String(hasTtsPage))
+	check("① 进得了「语音服务」页", hasTtsPage === true, String(hasTtsPage))
+
+	const clickVoiceButton = text => evalJs(`[...document.querySelectorAll(".tts-page button")]
+		.find(button => button.textContent.trim() === ${JSON.stringify(text)})?.click()`)
+	const setKey = value => evalJs(`(() => {
+		const input = document.querySelector('.tts-page input[aria-label="千问 API Key"]')
+		input.value = ${JSON.stringify(value)}
+		input.dispatchEvent(new Event("input", {bubbles:true}))
+	})()`)
+	await setKey("")
+	await clickVoiceButton("一键克隆预设音色")
+	check("未配置千问时仅提示填写密钥，不请求音频", await evalJs(`window.__cloneCalls.length === 0 &&
+		document.querySelector(".tts-page").textContent.includes("请先填写千问 API Key")`))
+	await setKey(seed.cosyApiKey)
+	await clickVoiceButton("选择音频文件")
+	await clickVoiceButton("创建克隆音色")
+	check("文件克隆只走文件接口，失败后允许改用预设", await evalJs(`window.__fileCalls === 1 &&
+		window.__cloneCalls.length === 0 && document.querySelector(".tts-page").textContent.includes("模拟文件创建失败")`))
 
 	const clicked = await evalJs(`(() => {
 		const b = [...document.querySelectorAll(".tts-page button")].find(x => /一键克隆|内置音频/.test(x.textContent))
 		if (!b) return "没找到按钮"
-		b.click(); return "clicked"
+		b.click(); b.click(); return "clicked"
 	})()`)
 	check("② 有「一键克隆预设音色」按钮且能点开", clicked === "clicked", String(clicked))
 	await sleep(500)
-	const gate = await evalJs(`(() => {
-		const g = document.querySelector(".clone-gate")
-		if (!g) return null
-		return {title: g.querySelector(".gate-title")?.textContent.trim(), q: g.querySelector(".gate-q")?.textContent.trim(),
-			hasInput: !!g.querySelector(".gate-input"), btns: [...g.querySelectorAll("button")].map(b => b.textContent.trim())}
-	})()`)
-	check("③ 弹窗标题是「模型授权验证」", gate && gate.title === "模型授权验证", JSON.stringify(gate))
-	check("④ 题面是「Nori 写的诗第一句？（8 字）」", gate && /Nori 写的诗第一句/.test(gate.q || "") && /8 字/.test(gate.q || ""), JSON.stringify(gate && gate.q))
-	check("⑤ 有输入框 + 取消/验证并克隆", gate && gate.hasInput && (gate.btns || []).some(t => /取消/.test(t)) && (gate.btns || []).some(t => /验证/.test(t)), JSON.stringify(gate && gate.btns))
-
-	// 答错 → 不许克隆
-	await evalJs(`(() => { const i = document.querySelector(".gate-input"); i.value = "水母是月亮"; i.dispatchEvent(new Event("input", {bubbles: true})) })()`)
-	await sleep(200)
-	await evalJs(`[...document.querySelectorAll(".clone-gate button")].find(b => /验证/.test(b.textContent))?.click()`)
-	await sleep(600)
-	const wrong = await evalJs(`(() => ({calls: (window.__cloneCalls || []).length,
-		msg: document.querySelector(".clone-gate .hint")?.textContent.trim() || "",
-		stillOpen: !!document.querySelector(".clone-gate")}))()`)
-	check("⑥ 答错时明确报错", /不对|错误|再想/.test(wrong.msg), JSON.stringify(wrong))
-	check("⑦ **答错时一次都没调用克隆桥**", wrong.calls === 0, `calls=${wrong.calls}`)
-	check("⑧ 答错后弹窗不关（可以再试）", wrong.stillOpen === true)
-
-	// 答对（故意带空格和标点，验证归一化）
-	await evalJs(`(() => { const i = document.querySelector(".gate-input"); i.value = " 水母是水里的月亮。 "; i.dispatchEvent(new Event("input", {bubbles: true})) })()`)
-	await sleep(200)
-	await evalJs(`[...document.querySelectorAll(".clone-gate button")].find(b => /验证/.test(b.textContent))?.click()`)
-	await sleep(1200)
+	check("③ 直接创建音色，无答题弹窗", await evalJs(`!document.querySelector(".gate-mask, .gate-input")`))
+	check("④ 审核期间禁止重复创建", await evalJs(`[...document.querySelectorAll(".tts-page button")].some(b =>
+		/克隆预设音色/.test(b.textContent) && b.disabled)`))
 	const calls = await evalJs(`window.__cloneCalls || []`)
-	check("⑨ 答对后调用原生桥（带标点空格也能过）", calls.length === 1, JSON.stringify(calls))
+	check("⑨ 连点仅调用一次预设音色桥", calls.length === 1, JSON.stringify(calls))
 	check("⑩ 参数 = (千问 Key, 当前模型, 前缀)", calls[0] && calls[0][0] === "sk-cosy-probe" && calls[0][1] === "cosyvoice-v3.5-flash" && !!calls[0][2], JSON.stringify(calls[0]))
 	// 轮询是 5 秒一次，等它跑完一轮
 	await sleep(6500)
 	const saved = await evalJs(`(() => {
 		const s = (() => { try { return JSON.parse(window.NoriChat.readFile("settings.json") || "{}") } catch { return {} } })()
 		return {voice: s.cosyVoice || "", list: (s.cosyCloneVoices || []).map(v => v.id + "@" + v.model),
-			msg: document.querySelector(".clone-gate .hint")?.textContent.trim() || "", open: !!document.querySelector(".clone-gate")}
+			msg: document.querySelector(".tts-page")?.textContent.includes("审核通过")}
 	})()`)
 	check("⑪ 审核通过后音色被选为当前音色", saved.voice === "nori-probe-voice", JSON.stringify(saved))
 	check("⑫ 音色↔模型绑定被持久化（防跨模型用错音色）", (saved.list || []).some(x => x === "nori-probe-voice@cosyvoice-v3.5-flash"), JSON.stringify(saved.list))
-	check("⑬ 成功后给出反馈（提示或自动收起）", /通过|准备好|✅/.test(saved.msg) || saved.open === false, JSON.stringify(saved))
+	check("⑬ 审核结果在语音页展示", saved.msg === true, JSON.stringify(saved))
 
 	/* ---- 参考音频改为**联网下载**（2026-10-01 用户要求：不许打进包）---- */
 	check("⑯ 桥收到的参数只有 3 个（key/model/prefix，不再有 variant）", calls[0] && calls[0].length === 3, JSON.stringify(calls[0]))
@@ -158,17 +144,38 @@ try {
 		const sel = [...document.querySelectorAll(".tts-page select")].some(x => [...x.options].some(o => /原版保真/.test(o.textContent)))
 		const hint = [...document.querySelectorAll(".tts-page .hint")].map(h => h.textContent).join(" | ")
 		const btn = [...document.querySelectorAll(".tts-page button")].some(b => /一键克隆预设音色/.test(b.textContent))
-		return {hasRefSelect: sel, btn, netHint: /联网下载/.test(hint), magicHint: /魔法/.test(hint)}
+		return {hasRefSelect: sel, btn, netHint: /联网下载/.test(hint), uploadHint: /上传给千问/.test(hint)}
 	})()`)
 	check("⑰ 界面上不再有「参考音频」切换器（只剩单一预设源）", uiState.hasRefSelect === false, JSON.stringify(uiState))
-	check("⑱ 按钮与提示写明联网下载 + 可能需要魔法", uiState.btn === true && uiState.netHint === true && uiState.magicHint === true, JSON.stringify(uiState))
+	check("⑱ 按钮与提示写明联网下载和上传给千问", uiState.btn === true && uiState.netHint === true && uiState.uploadHint === true, JSON.stringify(uiState))
 	const goneAsset = await evalJs(`(() => { try { return window.NoriChat.readFile("assets/voice/nori-ref.wav") } catch (e) { return "err" } })()`)
 	check("⑲ 前端不再引用包内音频文件（读不到才对）", !goneAsset || goneAsset === "err" || goneAsset === "", String(goneAsset).slice(0, 40))
+	await evalJs(`(() => {
+		const select = document.querySelector('select[aria-label="千问语音模型"]')
+		select.value = "qwen-audio-4-tts"
+		select.dispatchEvent(new Event("change", {bubbles:true}))
+		window.NoriChat.createQwen4Voice = (base, key, prefix, preset) => {
+			window.__q4 = {base, preset, prefix}
+			window.__noriClonePresetRes(JSON.stringify({ok:true,voice_id:"qwen-audio-4-tts-myvoice-abc"}))
+		}
+		window.NoriChat.queryQwen4Voice = (base, key, id) => {
+			window.__q4.match = base === window.__q4.base && id === "qwen-audio-4-tts-myvoice-abc"
+			window.__noriCloneQueryRes(JSON.stringify({ok:true,status:"OK",target_model:"qwen-audio-4-tts"}))
+		}
+	})()`)
+	await clickVoiceButton("一键克隆预设音色")
+	await sleep(5500)
+	check("千问 4 在同一工作空间创建并审核音色，保存正确绑定", await evalJs(`(() => {
+		const saved = JSON.parse(window.NoriChat.readFile("settings.json"))
+		return window.__q4?.preset && window.__q4.match && saved.cosyVoice === "qwen-audio-4-tts-myvoice-abc" &&
+			saved.cosyCloneVoices.some(v=>v.id===saved.cosyVoice && v.model==="qwen-audio-4-tts")
+	})()`))
 	/* ================= B. 引导里的 Steam 愿望单 ================= */
 	await evalJs(`localStorage.removeItem("intro_seen_v1")`)
 	await send("Page.reload", {}, sessionId)
 	await sleep(4300)
 	await evalJs(FAKE)
+	await evalJs(`document.querySelector(".intro-body .choices button")?.click()`)
 	await evalJs(`document.querySelector(".intro-body summary")?.click()`)
 	const steamBtn = await evalJs(`(() => { const b = document.querySelector(".intro-steam"); return b ? b.textContent.trim() : null })()`)
 	check("⑭ 引导致谢有「加入 Steam 愿望单」", steamBtn !== null && /Steam/.test(steamBtn), String(steamBtn))
@@ -189,6 +196,7 @@ try {
 	const passed = results.filter(r => r.cond).length
 	console.log(`\n${passed}/${results.length} passed`)
 	if (passed !== results.length) process.exitCode = 1
+	replies.clear()
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
 }

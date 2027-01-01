@@ -31,7 +31,10 @@
 		</template>
 		<dialog ref="dialog" class="sea-detail" aria-labelledby="sea-detail-title" @close="selection = null" @click.self="closeBackdrop">
 			<div class="sea-detail-head"><strong id="sea-detail-title">{{ detailTitle }}</strong>
-				<button type="button" autofocus @click="dialog?.close()">关闭</button>
+				<div class="sea-detail-actions">
+					<button v-if="radioSeed" type="button" class="sea-radio-btn" @click="sendToRadio">做成电台</button>
+					<button type="button" autofocus @click="dialog?.close()">关闭</button>
+				</div>
 			</div>
 			<template v-if="selectedGroup">
 				<small>{{ dateLabel(selectedGroup.time) }}</small>
@@ -54,8 +57,10 @@ import MemoryGraph, {type MapStar} from "./MemoryGraph.vue"
 import {buildMemoryGroups, buildMemoryThemes} from "./memorySeaView"
 
 const props = defineProps<{blocks: MemoryBlockView[]; summaries: MemorySummary[]; memories: MemoryItem[]; unblocked: MemoryItem[]}>()
-defineEmits<{goals: []}>()
+const emit = defineEmits<{goals: []; radio: [payload: {title: string; summary: string}]}>()
 defineSlots<{entry(props: {item: MemoryItem}): unknown}>()
+const FRESH_WINDOW_MS = 72 * 60 * 60 * 1000
+const isFresh = (time: number) => time > 0 && Date.now() - time < FRESH_WINDOW_MS
 const groups = computed(() => buildMemoryGroups(props.blocks, props.summaries, props.memories))
 type Selection = {kind: "group" | "memory"; id: string} | {kind: "pinned" | "unblocked"}
 const ungrouped = computed(() => props.unblocked.filter(item => !item.tags?.includes("goal")))
@@ -65,7 +70,7 @@ const activeTheme = computed(() => themes.value.find(theme => theme.id === theme
 const backButton = ref<HTMLButtonElement>()
 let openedFrom: HTMLElement | undefined
 const topicStars = computed<MapStar[]>(() => themes.value.map(theme => ({
-	id: theme.id, title: theme.title, label: "主题，" + theme.title, kind: "topic",
+	id: theme.id, title: theme.title, label: "主题，" + theme.title, kind: "topic", fresh: isFresh(theme.time),
 })))
 const detailRecords = computed(() => {
 	const theme = activeTheme.value
@@ -80,13 +85,13 @@ const detailRecords = computed(() => {
 		}
 		return {star: {id, kind: "summary" as const,
 			title: theme.groups.length > 1 ? "总结 · " + dateLabel(group.time) : "历史总结",
-			label: "历史总结，" + dateLabel(group.time)},
+			label: "历史总结，" + dateLabel(group.time), fresh: isFresh(group.time)},
 		selection: {kind: "group" as const, id: group.id}}
 	})
 	const items = new Map([...theme.groups.flatMap(group => group.items), ...theme.items].map(item => [item.id, item]))
 	return [...summaryStars, ...[...items.values()].map(item => ({
 		star: {id: "memory/" + item.id, kind: "memory" as const, title: item.content, label: "长期记忆，" + item.content,
-			relatedSummaries: summariesByMember.get(item.id)},
+			fresh: isFresh(item.createdAt), relatedSummaries: summariesByMember.get(item.id)},
 		selection: {kind: "memory" as const, id: item.id},
 	}))]
 })
@@ -144,6 +149,23 @@ const detailTitle = computed(() => {
 		default: return "记忆详情"
 	}
 })
+const radioSeed = computed(() => {
+	if (selectedGroup.value) {
+		const summary = selectedGroup.value.summary || detailItems.value.map(item => item.content).join("；")
+		return summary ? {title: selectedGroup.value.title, summary: summary.slice(0, 560)} : null
+	}
+	if (selection.value?.kind === "memory" && detailItems.value[0]) {
+		const content = detailItems.value[0].content.trim()
+		return content ? {title: content.slice(0, 32), summary: content.slice(0, 560)} : null
+	}
+	return null
+})
+const sendToRadio = () => {
+	if (!radioSeed.value) return
+	const payload = radioSeed.value
+	dialog.value?.close()
+	emit("radio", payload)
+}
 const show = (selected: Selection) => {
 	selection.value = selected
 	dialog.value?.showModal()
@@ -178,6 +200,8 @@ const closeBackdrop = (event: MouseEvent) => {
 }
 .sea-detail::backdrop { background: #091724a8; }
 .sea-detail-head { position: sticky; top: 0; padding: 14px 0 10px; background: var(--px-panel); }
+.sea-detail-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.sea-radio-btn { border-color: var(--px-cyan) !important; color: var(--px-cyan) !important; }
 .sea-detail-head strong, .sea-summary { overflow-wrap: anywhere; }
 .sea-detail-head button { flex: none; }
 .sea-detail h4 { margin: 15px 0 6px; }

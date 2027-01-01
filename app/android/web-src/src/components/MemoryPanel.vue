@@ -4,14 +4,23 @@
 		<button v-for="tab in tabs" :key="tab.key" type="button" :aria-pressed="view === tab.key"
 			:data-memory-view="tab.key" @click="switchView(tab.key)">{{ tab.label }}</button>
 	</nav>
+	<div v-if="view === 'list'" class="mem-search-row">
+		<input v-model="memSearch" class="mem-search-input" placeholder="搜索记忆内容…" spellcheck="false" />
+		<select v-model="memFilter" class="mem-search-sel">
+			<option value="">全部类型</option>
+			<option value="goal">🎯 目标</option>
+			<option v-for="(lb, k) in TYPE_LABELS" :key="k" :value="k">{{ lb }}</option>
+			<option value="pinned">📌 已固定</option>
+		</select>
+	</div>
 	<MemorySea v-if="view === 'sea'" :blocks="model.memBlocks" :summaries="memView.summaries"
-		:memories="memView.memories" :unblocked="model.memUnblocked" @goals="openGoals">
+		:memories="memView.memories" :unblocked="model.memUnblocked" @goals="openGoals" @radio="emit('radio', $event)">
 		<template #entry="{ item }"><MemoryEntry :m="item" :actions="model" /></template>
 	</MemorySea>
 	<template v-else>
 	<!-- C: 顶部统计行 —— 一眼看到"有没有作废/收起/删除的条目"(用户两次没找到入口, 用这个解决可发现性) -->
 	<div class="mem-stats">
-		长期 {{ nonGoalMemories.length }} · 目标 {{ goals.length }} · 已作废 {{ invalidMems.length }} · 已收起 {{ fadedMems.length }} · 已删除 {{ deletedMems.length }}
+		长期 {{ nonGoalMemories.length }} · 目标 {{ goals.length }} · 历史 {{ invalidMems.length }} · 已收起 {{ fadedMems.length }} · 已删除 {{ deletedMems.length }}
 	</div>
 	<div v-if="view === 'list' && !memSearch && !memFilter">
 		<details class="mem-sec mem-profile">
@@ -23,7 +32,10 @@
 			<div v-if="!profileEntries.length" class="hint">暂无能核对来源的画像条目</div>
 			<div v-for="entry in profileEntries" :key="entry.memory.id" class="mem-item" :data-profile-id="entry.memory.id">
 				<span class="mem-text">{{ entry.memory.content }}</span>
-				<span class="mem-sub">{{ profileScopes[entry.scope] }} · {{ entry.source ? `聊天原话 · ${fmtTs(entry.source.ts)}` : entry.scope === "goal" ? "手动设置" : "手动修订" }}</span>
+				<span class="mem-sub">{{ profileScopes[entry.scope] }} ·
+					<template v-if="entry.source">{{ "archived" in entry.source ? "已归档原话片段" : "聊天原话" }} · {{ fmtTs(entry.source.ts) }}</template>
+					<template v-else>{{ entry.scope === "goal" ? "手动设置" : "手动修订" }}</template>
+				</span>
 				<button type="button" class="mem-op" @click="openProfileMemory(entry.memory.id)">查看原记忆</button>
 			</div>
 		</details>
@@ -57,15 +69,6 @@
 			</details>
 		</div>
 	</div>
-	<div v-if="view === 'list'" class="mem-search-row">
-		<input v-model="memSearch" class="mem-search-input" placeholder="搜索记忆内容…" spellcheck="false" />
-		<select v-model="memFilter" class="mem-search-sel">
-			<option value="">全部类型</option>
-			<option value="goal">🎯 目标</option>
-			<option v-for="(lb, k) in TYPE_LABELS" :key="k" :value="k">{{ lb }}</option>
-			<option value="pinned">📌 已固定</option>
-		</select>
-	</div>
 	<div v-if="view === 'list'" class="mem-count-hint">长期记忆 {{ filteredMems.length }} 条<template v-if="memSearch || memFilter">（筛选结果）</template></div>
 	<!-- 「待整理 N 条」(P4): 让"还没进记忆"这件事可见 —— 否则用户说完一句
 	     会以为没记住 (实时通道默认关之后尤其需要这个交代)。
@@ -95,21 +98,19 @@
 	</div>
 	</template>
 	<template v-else>
-	<!-- 已作废的记忆 (B1 记忆纠正): 被后来说的话取代的旧说法不再注入/召回,
-	     但留在库里存档, 点开就能还原 —— 判错的代价从"永久丢"降到"点一下"。
-	     C: 没有作废条时也留一行灰字提示, 让这个功能**可见** (否则用户找不到)。 -->
+	<!-- 已结束的目标和被纠正的旧说法共用历史记录。 -->
 	<details v-if="invalidMems.length && !memSearch && !memFilter" class="mem-sec mem-invalid">
-		<summary class="mem-sec-title">已作废（{{ invalidMems.length }}）</summary>
-		<div class="hint">这些旧说法已被你后来的话取代，Nori 不会再用；判错了就点「还原」</div>
+		<summary class="mem-sec-title">历史（{{ invalidMems.length }}）</summary>
+		<div class="hint">已结束的目标和作废的旧说法保留在这里。需要重新启用时，点「还原」。</div>
 		<div v-for="m in invalidMems" :key="m.id" class="mem-item">
 			<span class="mem-text">{{ m.content }}</span>
-			<span class="mem-sub">{{ m.goalOutcome === "completed" ? "目标完成于" : m.goalOutcome === "abandoned" ? "目标结束于" : "作废于" }} {{ fmtTs(m.invalidAt ?? 0) }}</span>
+			<span class="mem-sub">{{ goalHistoryLabel(m.goalOutcome) }} {{ fmtTs(m.invalidAt ?? 0) }}</span>
 			<button class="mem-op" @click="doRestoreInvalid(m)">还原</button>
 		</div>
 	</details>
 	<!-- C: 空态也留一行, 让"改口会进历史"这件事可见 -->
 	<div v-else-if="!memSearch && !memFilter" class="mem-invalid-empty">
-		已作废（0）· 你改口时旧说法会留在这里，随时能还原
+		历史（0）· 已结束的目标和作废的旧说法会留在这里，随时能还原
 	</div>
 	<!-- 已收起 (2026-09-28, 用户的"暂时收起"): 到期/太久没提的条目自动收在这里。
 	     与「已作废」的区别: 作废=被新说法取代; 收起=不再重要, 但它**可能还是真的**。
@@ -221,13 +222,14 @@
 
 <script setup lang="ts">
 import {nextTick, ref, toRefs} from "vue"
-import {MAX_DIAG_RECORDS} from "../services/memory"
+import {goalHistoryLabel, MAX_DIAG_RECORDS} from "../services/memory"
 import MemorySea from "./MemorySea.vue"
 import MemoryEntry from "./MemoryEntry.vue"
 import type {MemoryPanelModel} from "../composables/useMemoryPanel"
 import type {ProfileScope} from "../services/memory/profile"
 
 const props = defineProps<{model: MemoryPanelModel}>()
+const emit = defineEmits<{radio: [payload: {title: string; summary: string}]}>()
 const {
 	cfg, TYPE_LABELS, memView, profileEntries, setProfileInChat, memPending, summaryLabel, goals,
 	needsSummaryRewrite, repairableSummaryIds, repairingSummaryId, summaryRepairMessage, doRepairSummary,
@@ -243,9 +245,9 @@ const {
 	fmtTs, doExportAll, memPruneMsg,
 	memPruneMsgOk, doPruneMemories,
 } = toRefs(props.model)
-const tabs = [{key: "sea", label: "数据海"}, {key: "list", label: "列表"}, {key: "manage", label: "管理"}] as const
+const tabs = [{key: "list", label: "列表"}, {key: "sea", label: "数据海"}, {key: "manage", label: "管理"}] as const
 type View = typeof tabs[number]["key"]
-const view = ref<View>("sea")
+const view = ref<View>("list")
 const goalHeading = ref<HTMLElement>()
 const profileScopes: Record<ProfileScope, string> = {
 	address: "日常称呼",

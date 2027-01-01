@@ -17,6 +17,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.doOnLayout
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewFeature
@@ -24,12 +25,20 @@ import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
+    private var audioRoute: AudioRouteGuard? = null
     private lateinit var webView: WebView
     private lateinit var errorView: TextView
     private lateinit var assetLoader: WebViewAssetLoader
     private val modelBridge by lazy { ModelBridge(applicationContext) }
     private val chatBridge by lazy { ChatBridge(this) }
     private val sharedText by lazy { SharedTextInbox(this) }
+    private val resourceBridge by lazy { ResourceBridge(applicationContext, webView, chatBridge::cachePresetVoice) }
+    private val lookBridge by lazy { LookBridge(this, webView, chatBridge) }
+    private val radioControl by lazy {
+        FloatRadioControl(webView) { isResumed && !isDestroyed && !isFinishing && chatBridge.shouldStartFloatOnExit() }
+    }
+    private val transferBridge by lazy { TransferBridge(this, webView) }
+    private val feedBridge by lazy { FeedBridge(webView) }
     /** 是否处于前台 (onPause 延迟判断悬浮窗是否要启动) */
     private var isResumed = false
     /** "离开前台"的世代号: onPause 排的延迟任务只在自己这一代仍然有效时才动手 */
@@ -55,6 +64,7 @@ class MainActivity : AppCompatActivity() {
         errorView = findViewById(R.id.errorView)
 
         assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/scene-local/", StudySceneHandler(filesDir))
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
             .addPathHandler("/bgm-local/", BgmPathHandler(java.io.File(filesDir, "bgm")))
             // 音效与 BGM 同一套本地供流: 页面播放 /sfx-local/<文件名>, 文件由 ChatBridge
@@ -62,16 +72,29 @@ class MainActivity : AppCompatActivity() {
             .addPathHandler("/sfx-local/", BgmPathHandler(java.io.File(filesDir, "sfx")))
             .build()
 
+        audioRoute = AudioRouteGuard(webView).also { webView.addJavascriptInterface(it, "NoriAudioFocus") }
         webView.addJavascriptInterface(modelBridge, "NoriBridge")
         webView.addJavascriptInterface(chatBridge, "NoriChat")
         webView.addJavascriptInterface(sharedText, "NoriShare")
-        if (savedInstanceState == null) sharedText.receive(intent)
+        webView.addJavascriptInterface(feedBridge, "NoriFeed")
+        webView.addJavascriptInterface(resourceBridge, "NoriResources")
+        webView.addJavascriptInterface(radioControl, "NoriRadioControl")
+        webView.addJavascriptInterface(lookBridge, "NoriLook")
+        webView.addJavascriptInterface(transferBridge, "NoriTransfer")
+        if (savedInstanceState == null) {
+            sharedText.receive(intent)
+            lookBridge.receive(intent)
+        }
         chatBridge.attach(webView)
         modelBridge.attach(webView)
 
         setupImmersive()
         setupWebView()
-        loadPage()
+        // A cold start may move to a different display before the first layout.
+        // Start navigation only once, after WebView has a window and a viewport.
+        webView.doOnLayout {
+            if (!isFinishing && !isDestroyed) loadPage()
+        }
     }
 
     private fun setupImmersive() {
@@ -140,6 +163,7 @@ class MainActivity : AppCompatActivity() {
                     Log.w(TAG, "blocked page start to $url")
                     return
                 }
+                radioControl.clear()
                 super.onPageStarted(view, url, favicon)
             }
 
@@ -196,6 +220,7 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
                 notifyPagePaused(!isResumed)
                 errorView.visibility = View.GONE
+                redrawVisiblePage()
             }
         }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
@@ -206,6 +231,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        lookBridge.receive(intent)
         if (sharedText.receive(intent)) {
             webView.evaluateJavascript("window.dispatchEvent(new Event('nori-shared-text'))", null)
         }
@@ -226,7 +252,21 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) setupImmersive()
+        if (hasFocus) {
+            setupImmersive()
+            redrawVisiblePage()
+        }
+    }
+
+    // Request a frame on the current surface without reloading chat or resuming a paused page.
+    private fun redrawVisiblePage() {
+        if (!isResumed || !webView.isAttachedToWindow || !webView.hasWindowFocus() || webView.url == null) return
+        webView.postVisualStateCallback(pauseGeneration.toLong(), object : WebView.VisualStateCallback() {
+            override fun onComplete(requestId: Long) {
+                if (requestId == pauseGeneration.toLong() && isResumed && !isDestroyed &&
+                    webView.isAttachedToWindow && webView.hasWindowFocus()) webView.postInvalidateOnAnimation()
+            }
+        })
     }
 
     /**
@@ -283,6 +323,8 @@ class MainActivity : AppCompatActivity() {
             "onPause",
             "gen=$generation changingConfig=${isChangingConfigurations} finishing=${isFinishing}"
         )
+        radioControl.clear()
+        lookBridge.pause()
         notifyPagePaused(true)
         webView.onPause()
         // 应用离开前台: 悬浮窗马上要留在桌面上了 → 先让它**恢复**渲染 (与 onResume 里的暂停成对)
@@ -328,7 +370,7 @@ class MainActivity : AppCompatActivity() {
         // 主 App 回到前台时隐藏悬浮窗 (延迟一下, 避免退出时 onResume 误杀刚启动的 Service)
         try {
             webView.postDelayed({
-                if (!isResumed || generation != pauseGeneration || isDestroyed) return@postDelayed
+                if (!isResumed || generation != pauseGeneration || isDestroyed || lookBridge.pointing) return@postDelayed
                 stopService(Intent(this, FloatService::class.java))
             }, 400)
         } catch (_: Exception) { /* 忽略 */ }
@@ -372,12 +414,22 @@ class MainActivity : AppCompatActivity() {
      * 唯一保留的区分: **配置重建时不要启动悬浮窗** (那只是系统在换配置, 不是用户退出)。
      */
     override fun onDestroy() {
+        audioRoute?.close()
         val changing = isChangingConfigurations
         LifecycleLog.record(
             this,
             "onDestroy",
             "changingConfig=$changing finishing=$isFinishing"
         )
+        resourceBridge.close()
+        radioControl.clear()
+        webView.removeJavascriptInterface("NoriRadioControl")
+        lookBridge.close()
+        transferBridge.close()
+        webView.removeJavascriptInterface("NoriResources")
+        webView.removeJavascriptInterface("NoriLook")
+        webView.removeJavascriptInterface("NoriTransfer")
+        feedBridge.close()
         destroyNoriWebView(webView)
         // 退出应用时: 若开启了悬浮窗且有权, 启动悬浮窗服务 (Nori 留在屏幕)。
         // 配置重建不算退出 → 该分支不启 (avoid 换配置时桌面突然冒出 Nori)。
@@ -398,11 +450,25 @@ class MainActivity : AppCompatActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (lookBridge.result(requestCode, resultCode, data)) return
+        if (transferBridge.result(requestCode, resultCode, data)) return
         chatBridge.handlePickResult(requestCode, resultCode, data)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        webView.evaluateJavascript(
+            "(typeof window.__noriLookBack === 'function' && window.__noriLookBack()) || " +
+                "(typeof window.__noriStudyBack === 'function' && window.__noriStudyBack()) || " +
+                "(typeof window.__noriRadioBack === 'function' && window.__noriRadioBack()) || " +
+                "(typeof window.__noriSettingsBack === 'function' && window.__noriSettingsBack()) || " +
+                "(typeof window.__noriChatBack === 'function' && window.__noriChatBack())"
+        ) { result ->
+            if (result != "true" && !isFinishing && !isDestroyed) backFromWebView()
+        }
+    }
+
+    private fun backFromWebView() {
         if (webView.canGoBack()) webView.goBack()
         else super.onBackPressed()
     }

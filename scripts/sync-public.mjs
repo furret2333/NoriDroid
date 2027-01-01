@@ -42,7 +42,7 @@ const PUBLIC_REMOTE = "https://github.com/furret2333/NoriDroid.git"
 const COMMIT_IDENTITY = {name: "HuiOVO", email: "317002734+furret2333@users.noreply.github.com"}
 
 /** 根级只保留这些（其余根级条目一律排除，并逐条打印原因） */
-const ROOT_KEEP_FILES = [".gitignore", ".gitattributes", "AGENTS.md", "MAINTENANCE.md", "MAINTENANCE_CHECKS.md", "README.md", "LICENSE", "SETUP.md", "THIRD-PARTY.md", "RELEASE_NOTES_v2.1.0.md", "RELEASE_NOTES_v2.4.0.md", "RELEASE_NOTES_v2.5.0.md", "RELEASE_NOTES_v2.5.1.md", "RELEASE_NOTES_v2.5.2.md", "RELEASE_NOTES_v2.5.3.md"]
+const ROOT_KEEP_FILES = [".gitignore", ".gitattributes", "AGENTS.md", "MAINTENANCE.md", "MAINTENANCE_CHECKS.md", "README.md", "LICENSE", "SETUP.md", "THIRD-PARTY.md", "RELEASE_NOTES_v2.1.0.md", "RELEASE_NOTES_v2.4.0.md", "RELEASE_NOTES_v2.5.0.md", "RELEASE_NOTES_v2.5.1.md", "RELEASE_NOTES_v2.5.2.md", "RELEASE_NOTES_v2.5.3.md", "RELEASE_NOTES_v3.0.0.md"]
 const ROOT_KEEP_DIRS = [".github", ".githooks", "app", "scripts", "services"]
 // Only these two general maintenance guides are published; dated acceptance
 // records and the rest of docs/ remain private. Public snapshots can re-export.
@@ -402,7 +402,10 @@ let scannedText = 0
 				}
 				if (r.passwordField) {
 					const tail = line.slice(m.index + m[0].length, m.index + m[0].length + 200)
-					if (SAFE_PASSWORD_VALUE.test(tail)) { scanAllowed.push({rel, line: i + 1, id: r.id, snippet: tail.trim()}); continue }
+					// The smoke verifier reads Gradle's debug identity. Match the entire read, never an assignment.
+					const debugRead = rel === "app/android/app/build.gradle" &&
+						line.trim() === "def store = java.security.KeyStore.getInstance(debugIdentity.storeFile, debugIdentity.storePassword.toCharArray())"
+					if (debugRead || SAFE_PASSWORD_VALUE.test(tail)) { scanAllowed.push({rel, line: i + 1, id: r.id, snippet: tail.trim()}); continue }
 				}
 				if (r.literalGroup) {
 					const v = m[r.literalGroup]

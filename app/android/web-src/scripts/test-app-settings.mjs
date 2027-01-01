@@ -27,6 +27,24 @@ try {
 	let pomo = {...DEFAULT_POMO}
 	const make = () => useAppSettings({nativeDpr: () => 2.5, pomo: () => pomo})
 	const first = make()
+	const deepseek = "https://api.deepseek.com"
+	const oldDefault = "https://api.openai.com/v1"
+	assert.equal(first.cfg.baseUrl, deepseek)
+	assert.equal(loadSettings().baseUrl, deepseek)
+	for (const [saved, expected] of [
+		[{}, deepseek], [{baseUrl: "  "}, deepseek], [{baseUrl: oldDefault, apiKey: "", model: ""}, deepseek],
+		[{baseUrl: oldDefault, apiKey: "fixture"}, oldDefault], [{baseUrl: oldDefault, model: "existing"}, oldDefault],
+		[{apiKey: "fixture"}, oldDefault], [{baseUrl: "https://custom.test/v1"}, "https://custom.test/v1"],
+	]) {
+		disk = JSON.stringify(saved)
+		const config = make()
+		assert.equal(loadSettings().baseUrl, expected)
+		config.hydrateSettings(loadSettings())
+		assert.equal(config.cfg.baseUrl, expected)
+		assert.equal(config.persistSettings(), "ok")
+		assert.equal(loadSettings().baseUrl, expected)
+	}
+	console.log("PASS DeepSeek defaults and preconfigured service addresses survive reload")
 	assert.equal(first.cfg.lipSyncEnabled, false)
 	assert.equal(first.cfg.presenceEnabled, true)
 	assert.equal(first.cfg.memoryRealtimeExtract, false)
@@ -114,7 +132,7 @@ try {
 	disk = "{broken"
 	const unreadable = make()
 	unreadable.hydrateSettings(loadSettings())
-	assert.equal(unreadable.cfg.baseUrl, "https://api.openai.com/v1")
+	assert.equal(unreadable.cfg.baseUrl, "https://api.deepseek.com")
 	assert.equal(unreadable.cfg.presenceEnabled, true)
 	writeResult = "err:insert"
 	assert.equal(unreadable.persistSettings(), "err:insert")
@@ -122,7 +140,7 @@ try {
 	writeError = new Error("mock-denied")
 	assert.equal(unreadable.persistSettings(), "err:throw:mock-denied")
 	console.log("PASS corrupt reads keep defaults and failed writes preserve the raw failure reason")
-	console.log("6/6 groups passed")
+	console.log("7/7 groups passed")
 } finally {
 	if (priorWindow === undefined) delete globalThis.window
 	else globalThis.window = priorWindow

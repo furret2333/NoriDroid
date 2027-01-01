@@ -57,7 +57,7 @@ export const useChatLayout = ({panel, scrollElement}: ChatLayoutOptions) => {
 		const widthChanged = Math.abs(width - layoutWidth) > 2
 		const physicalViewport = physicalViewportAvailable()
 		const fullHeight = physicalViewport ? window.screen.height : (widthChanged ? window.innerHeight : layoutFullHeight)
-		const inputFocused = !!document.activeElement?.matches(".chat-input input")
+		const inputFocused = !!document.activeElement?.matches(".chat-input textarea")
 		const keyboard = height < fullHeight * 0.78 && (inputFocused || keyboardOpen.value) && (!widthChanged || physicalViewport)
 		keyboardOpen.value = keyboard
 		keyboardInset.value = keyboard ? Math.max(0, window.innerHeight - height - (viewport?.offsetTop ?? 0)) : 0
@@ -79,7 +79,7 @@ export const useChatLayout = ({panel, scrollElement}: ChatLayoutOptions) => {
 	}
 	watch(chatOpen, (open) => { if (!open) imageMenu.value = false })
 	watch(panel, () => { sideRailOpen.value = false; imageMenu.value = false })
-	watch(portraitLayout, () => { sideRailOpen.value = false; imageMenu.value = false; scrollChatBottom() })
+	watch(portraitLayout, () => { sideRailOpen.value = false; imageMenu.value = false; followChatBottom() })
 
 	const bindChatViewport = (): void => {
 		window.visualViewport?.addEventListener("resize", syncChatLayout)

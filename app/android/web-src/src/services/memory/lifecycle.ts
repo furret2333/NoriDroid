@@ -1,7 +1,8 @@
-import {isActiveMemory, memoryActionBlocked, memoryContentKey, normalizeForCompare, withoutGenericSummaryLines,
+import {isActiveMemory, memoryActionBlocked, memoryContentKey, memoryContentKeys, normalizeForCompare, withoutGenericSummaryLines,
 	type MemoryContentAction, type MemoryItem, type MemoryStoreData, type MemorySummary, type SummaryEvidence} from "./core"
+import {mergeFactSources} from "./evidence"
+import {factAssertions, factSentences, quotedPreferenceKey} from "./factText"
 
-const sentences = (text: string): string[] => text.match(/[^。！？!?；;\n]+[。！？!?；;]?/g) ?? []
 const normalizedValue = (text: string): string => normalizeForCompare(text).replace(/猫咪/g, "猫").replace(/狗狗/g, "狗")
 const chineseNumber = (s: string): number => {
 	if (/^\d+$/.test(s)) return Number(s)
@@ -21,14 +22,18 @@ export const summaryFactKeys = (text: string): string[] => {
 		const norm = normalizedValue(value)
 		if (norm) out.add(memoryContentKey(`${family}:${norm}`))
 	}
-	for (const sentence of sentences(text)) {
+	for (const sentence of factSentences(text)) {
 		const clean = sentence.trim().replace(/^〔[^〕]*〕/, "").replace(/^[\s\-*•\d.、]+/, "")
 		// 倒装、指代只认明确的用户主体，避免把朋友的偏好套给用户。
 		const reverse = clean.match(/^(.+?)是(?:用户|主人|我)(?:最)?(?:喜欢|喜爱|爱)的(?:动物|东西|事物)[。！!]?$/)
 		if (reverse) add("self:like:yes", reverse[1])
 		const refer = clean.match(/^(?:用户|主人|我)(?:曾)?谈起(.+?)[，,]\s*说它是(?:最)?(?:喜欢|喜爱|爱)的(?:动物|东西|事物)/)
 		if (refer) add("self:like:yes", refer[1])
-		for (const clause of clean.split(/[，,]/)) {
+		for (const clause of factAssertions(clean)) {
+			if (quotedPreferenceKey(clause)) {
+				out.add(memoryContentKey(clause))
+				continue
+			}
 			let body = clause.trim().replace(/[。！？!?；;]+$/, "")
 			const subject = body.match(/^(?:用户|主人|我|自己)/)
 			if (subject) body = body.slice(subject[0].length)
@@ -43,7 +48,7 @@ export const summaryFactKeys = (text: string): string[] => {
 			const name = body.match(/^(?:的)?(?:名(?:字)?(?:是|叫)|姓名(?:是|叫)|叫)([\p{L}\p{N}·]{1,24})$/u) ??
 				body.match(/^用(.+?)这个(?:称谓|名字|称呼)$/)
 			if (name && subject) add("self:name", name[1])
-			const home = body.match(/^(?:住在|居住在|定居(?:在)?|居住地是)([\p{L}\p{N}·]{2,30})$/u)
+			const home = body.match(/^(?:住在?|居住在|定居(?:在)?|居住地是)([\p{L}\p{N}·]{2,30})$/u)
 			if (home && subject) add("self:home", home[1])
 			const date = body.match(/([\d零一二三四五六七八九十两]+)月([\d零一二三四五六七八九十两]+)[日号]/)
 			if (subject && /生日/.test(body) && date) {
@@ -64,9 +69,8 @@ export const setContentAction = (store: MemoryStoreData, item: MemoryItem, state
 	const prev = list.find(x => x.id === item.id)
 	const summaryKeys = [...new Set([...(prev?.summaryKeys ?? []), ...summaryFactKeys(item.content)])]
 	const at = Math.max(Date.now(), (prev?.at ?? 0) + 1, (item.updatedAt ?? 0) + 1)
-	const sources = new Map([...(prev?.sourceMessages ?? []), ...(item.sourceMessages ?? [])].map(source => [source.id, {...source}]))
 	store.contentActions = [...list.filter(x => x.id !== item.id),
-		{id: item.id, key, state, at, summaryKeys, sourceMessages: [...sources.values()]}]
+		{id: item.id, key, state, at, summaryKeys, sourceMessages: mergeFactSources(prev?.sourceMessages, item.sourceMessages)}]
 }
 
 export const deletedAction = (action: MemoryContentAction): boolean => action.state === "deleted" || action.state === "purged"
@@ -80,14 +84,15 @@ export const memoryBlocked = (store: MemoryStoreData, item: MemoryItem): boolean
 
 export const contentBlocked = (store: MemoryStoreData, content: string): boolean => {
 	const keys = new Set(summaryFactKeys(content))
+	const contentKeys = memoryContentKeys(content)
 	return (store.contentActions ?? []).some(x => deletedAction(x) &&
-		(x.key === memoryContentKey(content) || (x.summaryKeys ?? []).some(k => keys.has(k)))) ||
+		(contentKeys.includes(x.key) || (x.summaryKeys ?? []).some(k => keys.has(k)))) ||
 		(store.deletedBin ?? []).some(x => textMentionsMemory(content, x))
 }
 
 export const textMentionsMemory = (text: string, item: MemoryItem): boolean => {
 	const keys = new Set(summaryFactKeys(item.content))
-	return summaryFactKeys(text).some(k => keys.has(k)) || sentences(text).some(s =>
+	return summaryFactKeys(text).some(k => keys.has(k)) || factSentences(text).some(s =>
 		memoryContentKey(s) === memoryContentKey(item.content))
 }
 
@@ -98,10 +103,10 @@ export const filterSummaryText = (store: MemoryStoreData, text: string, historic
 	const actions = (store.contentActions ?? []).filter(deletedAction)
 	const exact = new Set([...blocked.map(m => memoryContentKey(m.content)), ...actions.map(x => x.key)])
 	const semantic = new Set([...blocked.flatMap(m => summaryFactKeys(m.content)), ...actions.flatMap(x => x.summaryKeys ?? [])])
-	const excluded = (s: string): boolean => exact.has(memoryContentKey(s)) || summaryFactKeys(s).some(k => semantic.has(k))
-	return sentences(text).flatMap(s => {
+	const excluded = (s: string): boolean => memoryContentKeys(s).some(k => exact.has(k)) || summaryFactKeys(s).some(k => semantic.has(k))
+	return factSentences(text).flatMap(s => {
 		if (!excluded(s)) return [s]
-		const clauses = s.split(/[，,]/).map(c => c.trim()).filter(Boolean)
+		const clauses = factAssertions(s)
 		// 只有能独立定位被删事实时才分句；保留带明确主语的其他事实，不拼接代词残句。
 		if (!clauses.some(excluded)) return []
 		return clauses.filter(c => !excluded(c) && /^(?:用户|主人|我|自己|同事|朋友|他|她)/.test(c))
@@ -113,7 +118,7 @@ export const filterSummaryText = (store: MemoryStoreData, text: string, historic
 /** 写入只清除已删除事实。收起的原文保留，新证据仍可恢复自动收起条目。 */
 export const filterDeletedText = (store: MemoryStoreData, text: string): string => filterSummaryText(store, text, false, false)
 
-const summarySentenceText = (text: string): string => sentences(text).map(sentence => sentence.trim()).filter(Boolean).join("\n")
+const summarySentenceText = (text: string): string => factSentences(text).map(sentence => sentence.trim()).filter(Boolean).join("\n")
 
 export const deletedTextUnchanged = (store: MemoryStoreData, text: string): boolean =>
 	filterDeletedText(store, text) === summarySentenceText(text)

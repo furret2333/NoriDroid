@@ -7,6 +7,7 @@
  * 走原生桥 (WebView fetch 有 CORS), 回调与 Fish 共用 __noriTtsChunk/Done/Error.
  */
 import {cleanSpeechText} from "./fishaudio"
+import {labelVoiceTask} from "./transportQueue"
 
 export interface CosyConfig {
 	apiKey: string
@@ -23,13 +24,13 @@ export interface CosyConfig {
 export {COSY_MODELS, cosyModelFromVoiceId, pickVoiceModel, normalizeCloneVoices, type CosyCloneVoice} from "./cosy-models"
 
 /** 音色留空时的统一文案 (设置页提示与合成前拦截共用, 避免两处说法不一致) */
-export const COSY_NO_VOICE_ERROR = "未设置音色：本项目不使用系统音色，请先在下方「声音克隆」创建专属音色，或填入已有的克隆音色 id"
+export const COSY_NO_VOICE_ERROR = "请选择当前模型的音色，或填入对应的复刻音色 ID"
 
 /** 音色与当前模型不匹配时的文案 (仅用于**设置页提示**)。
  *  音色名是分模型的 (v3-flash 是 longxiaochun_v3, v2 是 longxiaochun_v2, qwen-audio 系是 longanhuan_v3.1),
  *  官方明确不能跨模型混用, 混用会返回 InvalidParameter。切换模型后继续用旧克隆是最容易踩的一种。 */
 export const cosyVoiceModelError = (voice: string, voiceModel: string, model: string): string =>
-	`音色与模型不匹配：音色 ${voice} 是为 ${voiceModel} 克隆的，当前模型是 ${model}。音色不能跨模型使用 —— 请把模型切回 ${voiceModel}，或为 ${model} 重新克隆一个音色`
+	`音色与模型不匹配：音色 ${voice} 属于 ${voiceModel}，当前模型是 ${model}。音色不能跨模型使用 —— 请把模型切回 ${voiceModel}，或选择 ${model} 的音色`
 
 export interface CosyStreamResult {
 	ok: boolean
@@ -44,6 +45,7 @@ export const streamCosyTTS = async (
 	cfg: CosyConfig,
 	onChunk: (bytes: Uint8Array) => void,
 	signal?: AbortSignal,
+	task?: string,
 ): Promise<CosyStreamResult> => {
 	if (!cfg.apiKey.trim()) return {ok: false, error: "未配置千问 API Key"}
 	// 音色留空 → 本地拦下。这条是**确定**的失败: 清单里每个模型的系统音色名都各不相同
@@ -110,6 +112,7 @@ export const streamCosyTTS = async (
 				finish({ok: false, error: "原生桥不支持 CosyVoice (请升级应用)"})
 				return
 			}
+			labelVoiceTask(task)
 			nori.cosyTtsStream(
 				cfg.baseUrl.trim().replace(/\/+$/, "") || "https://dashscope.aliyuncs.com",
 				cfg.apiKey.trim(),
@@ -166,19 +169,25 @@ export interface CloneCreateResult {
 }
 
 /** 创建克隆音色 (Kotlin 内部完成上传+创建) */
-export const createCloneVoice = (apiKey: string, targetModel: string, prefix: string): Promise<CloneCreateResult> =>
+export const createCloneVoice = (apiKey: string, targetModel: string, prefix: string, workspace?: string): Promise<CloneCreateResult> =>
 	new Promise((resolve) => {
 		const W = window as unknown as {__noriCloneCreateRes?: (json: string) => void}
 		W.__noriCloneCreateRes = (json) => {
 			delete W.__noriCloneCreateRes
 			try { resolve(JSON.parse(json) as CloneCreateResult) } catch { resolve({ok: false, message: "创建结果解析失败"}) }
 		}
-		const nori = (window as unknown as {NoriChat?: {createCloneVoice?: (a: string, b: string, c: string) => void}}).NoriChat
-		if (!nori || typeof nori.createCloneVoice !== "function") {
+		const nori = (window as unknown as {NoriChat?: {
+			createQwen4Voice?: (...args: (string | boolean)[]) => void
+			createCloneVoice?: (a: string, b: string, c: string) => void
+		}}).NoriChat
+		if (!nori || !(workspace ? nori.createQwen4Voice : nori.createCloneVoice)) {
 			resolve({ok: false, message: "原生桥不支持声音克隆 (请升级应用)"})
 			return
 		}
-		try { nori.createCloneVoice(apiKey, targetModel, prefix) } catch (e) { resolve({ok: false, message: `发起创建失败: ${String(e)}`}) }
+		try {
+			if (workspace) nori.createQwen4Voice!(workspace, apiKey, prefix, false)
+			else nori.createCloneVoice!(apiKey, targetModel, prefix)
+		} catch (e) { resolve({ok: false, message: `发起创建失败: ${String(e)}`}) }
 	})
 
 /**
@@ -187,19 +196,25 @@ export const createCloneVoice = (apiKey: string, targetModel: string, prefix: st
  * 回调名 `__noriClonePresetRes`（与手动流程的 `__noriCloneCreateRes` 分开）。
  * ⚠ 那个下载地址在国内可能直连不了（新手引导里已注明"下载音频与模型可能需要魔法"）。
  */
-export const createPresetCloneVoice = (apiKey: string, targetModel: string, prefix: string): Promise<CloneCreateResult> =>
+export const createPresetCloneVoice = (apiKey: string, targetModel: string, prefix: string, workspace?: string): Promise<CloneCreateResult> =>
 	new Promise((resolve) => {
 		const W = window as unknown as {__noriClonePresetRes?: (json: string) => void}
 		W.__noriClonePresetRes = (json) => {
 			delete W.__noriClonePresetRes
 			try { resolve(JSON.parse(json) as CloneCreateResult) } catch { resolve({ok: false, message: "创建结果解析失败"}) }
 		}
-		const nori = (window as unknown as {NoriChat?: {createPresetCloneVoice?: (a: string, b: string, c: string) => void}}).NoriChat
-		if (!nori || typeof nori.createPresetCloneVoice !== "function") {
+		const nori = (window as unknown as {NoriChat?: {
+			createQwen4Voice?: (...args: (string | boolean)[]) => void
+			createPresetCloneVoice?: (a: string, b: string, c: string) => void
+		}}).NoriChat
+		if (!nori || !(workspace ? nori.createQwen4Voice : nori.createPresetCloneVoice)) {
 			resolve({ok: false, message: "原生桥不支持一键克隆 (请升级应用)"})
 			return
 		}
-		try { nori.createPresetCloneVoice(apiKey, targetModel, prefix) } catch (e) { resolve({ok: false, message: `发起创建失败: ${String(e)}`}) }
+		try {
+			if (workspace) nori.createQwen4Voice!(workspace, apiKey, prefix, true)
+			else nori.createPresetCloneVoice!(apiKey, targetModel, prefix)
+		} catch (e) { resolve({ok: false, message: `发起创建失败: ${String(e)}`}) }
 	})
 
 export interface CloneQueryResult {
@@ -211,17 +226,23 @@ export interface CloneQueryResult {
 }
 
 /** 查询克隆音色状态 */
-export const queryCloneVoice = (apiKey: string, voiceId: string): Promise<CloneQueryResult> =>
+export const queryCloneVoice = (apiKey: string, voiceId: string, workspace?: string): Promise<CloneQueryResult> =>
 	new Promise((resolve) => {
 		const W = window as unknown as {__noriCloneQueryRes?: (json: string) => void}
 		W.__noriCloneQueryRes = (json) => {
 			delete W.__noriCloneQueryRes
 			try { resolve(JSON.parse(json) as CloneQueryResult) } catch { resolve({ok: false, message: "查询结果解析失败"}) }
 		}
-		const nori = (window as unknown as {NoriChat?: {queryCloneVoice?: (a: string, b: string) => void}}).NoriChat
-		if (!nori || typeof nori.queryCloneVoice !== "function") {
+		const nori = (window as unknown as {NoriChat?: {
+			queryQwen4Voice?: (...args: (string | boolean)[]) => void
+			queryCloneVoice?: (a: string, b: string) => void
+		}}).NoriChat
+		if (!nori || !(workspace ? nori.queryQwen4Voice : nori.queryCloneVoice)) {
 			resolve({ok: false, message: "原生桥不支持声音克隆 (请升级应用)"})
 			return
 		}
-		try { nori.queryCloneVoice(apiKey, voiceId) } catch (e) { resolve({ok: false, message: `发起查询失败: ${String(e)}`}) }
+		try {
+			if (workspace) nori.queryQwen4Voice!(workspace, apiKey, voiceId)
+			else nori.queryCloneVoice!(apiKey, voiceId)
+		} catch (e) { resolve({ok: false, message: `发起查询失败: ${String(e)}`}) }
 	})

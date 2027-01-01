@@ -8,12 +8,12 @@ const viteRequire = createRequire(require.resolve("vite/package.json"))
 const {build} = viteRequire("esbuild")
 const compiled = await build({
 	stdin: {
-		contents: 'export {createRenderPauseState} from "./src/services/renderPause"; export {installFrameCap, setRenderPaused} from "./src/services/live2d/frameCap"',
+		contents: 'export {createStudyPose} from "./src/services/live2d/studyPose"; export {createRenderPauseState} from "./src/services/renderPause"; export {installFrameCap, setRenderPaused} from "./src/services/live2d/frameCap"',
 		resolveDir: root,
 	},
 	bundle: true, write: false, platform: "node", format: "esm",
 })
-const {createRenderPauseState, installFrameCap, setRenderPaused} = await import(
+const {createStudyPose, createRenderPauseState, installFrameCap, setRenderPaused} = await import(
 	`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`
 )
 
@@ -107,3 +107,28 @@ const model = () => {
 }
 
 console.log("PASS render lifecycle: native/browser pause arbitration, startup and 100 chat round trips")
+
+{
+	const reader = createStudyPose(() => 0)
+	let now = 0, pose = reader.frame(now)
+	const advance = ms => {
+		for (let i = 0; i < ms; i += 50) pose = reader.frame(now += 50)
+		return pose
+	}
+	const start = pose
+	assert.ok(start.ParamAngleY < -25 && start.ParamEyeBallY < -.7)
+	assert.ok(advance(1700).ParamEyeBallX > start.ParamEyeBallX + .45)
+	assert.ok(advance(500).ParamEyeBallX === start.ParamEyeBallX && pose.ParamEyeBallY < start.ParamEyeBallY)
+	advance(45800)
+	assert.ok(advance(200).ParamEyeBallY > -.4 && pose.ParamAngleY < -25, "eyes lead head")
+	assert.ok(advance(1400).ParamAngleY > 5)
+	reader.tap()
+	assert.ok(advance(200).ParamEyeBallY < .1 && pose.ParamAngleY > 5)
+	assert.ok(advance(950).ParamMouthForm > .9 && Math.abs(pose.ParamAngleY) < 1)
+	reader.tap()
+	now += 600000
+	assert.ok(advance(50).ParamMouthForm > .9, "no catch-up after a long pause")
+	assert.ok(advance(1900).ParamAngleY < -25 && pose.ParamEyeBallY < -.7, "no queued tap or second glance")
+	assert.ok(advance(1000).ParamEyeBallX > start.ParamEyeBallX, "reading resumes")
+	console.log("PASS ARGNori reading, line return, window glance, interrupted glance, repeated tap and pause")
+}

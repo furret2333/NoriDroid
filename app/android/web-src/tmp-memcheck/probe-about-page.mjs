@@ -13,13 +13,15 @@
  *
  * 运行: node tmp-memcheck/probe-about-page.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
+import {createCdpReplies} from "../scripts/testing/cdp-replies.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, readFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 import {fileURLToPath} from "node:url"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9456
 const REPO = "https://github.com/furret2333/NoriDroid"
 const EULA = "https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html"
@@ -28,15 +30,12 @@ const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `
 	"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 let id = 0
-const pending = new Map()
+const replies = createCdpReplies(25000)
 let ws
 const send = (method, params = {}, sid) => {
 	const m = ++id
 	ws.send(JSON.stringify({id: m, method, params, ...(sid ? {sessionId: sid} : {})}))
-	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
-	})
+	return replies.wait(m, method)
 }
 const results = []
 const check = (name, cond, detail = "") => {
@@ -88,7 +87,7 @@ try {
 	ws.onmessage = (ev) => {
 		const m = JSON.parse(ev.data)
 		if (m.method === "Runtime.exceptionThrown") jsErrors.push(m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || "?")
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+		replies.receive(m)
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
 	const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true})
@@ -240,20 +239,27 @@ try {
 		/不随包分发[\s\S]*人设[\s\S]*音效[\s\S]*参考音频[\s\S]*模型/)
 	miss("㉗ 指向仓库根 THIRD-PARTY.md", /THIRD-PARTY\.md/)
 
-	/* 字体许可全文（2026-10-16）: OFL 1.1 要求再分发字体时**附带许可**，
-	   所以两份 OFL 全文要以原文打进包、并且能在页面上就地展开 —— 只写"许可在仓库里"不够。 */
-	const licenseBlocks = await evalJs(`(() => {
-		const ds = [...document.querySelectorAll(".about-license")]
-		return {n: ds.length, texts: ds.map(d => (d.querySelector(".about-license-text")?.textContent || "").slice(0, 4000))}
-	})()`)
-	check("㉘ 页面里有 2 份字体许可全文（霞鹜文楷 / 站酷快乐体）",
-		licenseBlocks.n === 2, JSON.stringify({n: licenseBlocks.n}))
-	check("㉙ 霞鹜文楷那份是 OFL 1.1 原文（含 LXGW + SIL Open Font License）",
-		/LXGW/i.test(licenseBlocks.texts[0] || "") && /SIL Open Font License/i.test(licenseBlocks.texts[0] || ""),
-		JSON.stringify((licenseBlocks.texts[0] || "").slice(0, 120)))
-	check("㉚ 站酷快乐体那份是 OFL 1.1 原文（含 ZCOOL + SIL Open Font License）",
-		/ZCOOL/i.test(licenseBlocks.texts[1] || "") && /SIL Open Font License/i.test(licenseBlocks.texts[1] || ""),
-		JSON.stringify((licenseBlocks.texts[1] || "").slice(0, 120)))
+	/* 按展开项标题核对随包许可，避免新增非字体许可改变字体在页面中的位置。 */
+	const licenses = await evalJs(`[...document.querySelectorAll("details.about-license")].map(d => ({
+		title: d.querySelector("summary")?.textContent.trim() || "",
+		text: d.querySelector(".about-license-text")?.textContent || ""
+	}))`)
+	const fontCount = licenses.filter(row => /SIL OFL 1\.1/.test(row.title)).length
+	check("页面里有 2 份字体许可全文（霞鹜文楷 / 站酷快乐体）", fontCount === 2, String(fontCount))
+	for (const [title, file, signature] of [
+		["霞鹜文楷 LXGW WenKai · SIL OFL 1.1", "fonts/OFL-LXGWWenKai.txt", /LXGW/i],
+		["站酷快乐体 ZCOOL KuaiLe · SIL OFL 1.1", "fonts/OFL-ZCOOLKuaiLe.txt", /ZCOOL/i],
+		["jsoup · MIT", "jsoup-LICENSE.txt", /The MIT License/],
+		["OkHttp / Okio · Apache 2.0", "Apache-2.0.txt", /Apache License/],
+	]) {
+		const matches = licenses.filter(row => row.title === title + " 许可全文")
+		const text = matches[0]?.text || ""
+		const expected = readFileSync(new URL("../src/assets/" + file, import.meta.url), "utf8")
+		const normalize = value => value.replace(/\r\n/g, "\n").trim()
+		check(title + " 许可可展开且与原文一致", matches.length === 1 && signature.test(text) &&
+			(!file.startsWith("fonts/") || /SIL Open Font License/i.test(text)) &&
+			normalize(text) === normalize(expected), JSON.stringify({matches: matches.length, file}))
+	}
 
 	/* 反馈渠道 */
 	miss("㉘ 含反馈 QQ 群 471419518", /471419518/)
@@ -279,6 +285,7 @@ try {
 	const passed = results.filter(r => r.cond).length
 	console.log(`\n${passed}/${results.length} passed`)
 	if (passed !== results.length) process.exitCode = 1
+	replies.clear()
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
 }

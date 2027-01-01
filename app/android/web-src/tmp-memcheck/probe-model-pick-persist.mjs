@@ -1,27 +1,16 @@
-/* 探针: **Live2D 模型选择必须被记住**（用户 2026-09-30 报的小 bug）
- *
- * 症状：换模型后重启，回到"已装列表第一个"（选 nori，重启还是 nori）。
- * 根因（定位）：pick() 只改内存不落盘；Settings.model 是 LLM 模型名，没有字段存 Live2D 模型；
- *              启动写死 currentModelId = installed[0].id。
- *
- * 本探针验三件事（都在真实浏览器里跑，看 UI 实际表现）：
- *   ① 首启没有保存值时：用已装列表第一个（这是**有意**的默认，别改坏）
- *   ② 点另一只 → settings.json 里必须出现 live2dModel = 点的那只      ← 修前应为红
- *   ③ "重启"（用刚写下的 settings.json 重新开页）→ 仍是点的那只        ← 修前应为红
- *   ④ 守卫：保存的模型**已经不在已装列表里**（卸载/换机）→ 回落第一只，不许卡死
- *
- * 注：假桥的 readFile/writeFile 是**页面内存**，刷新即丢 —— 真实设备上是原生写文件。
- *     所以"重启"这一步用**刚写下的 settings.json 作为 ?seed=** 重新开页，等价于真机的写-读回路。
- *
- * 运行: node tmp-memcheck/probe-model-pick-persist.mjs   (需 harness 在 8123)
- */
+// Exercise the production model selectors and renderer adapter with a synthetic Live2D library.
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
-import {join} from "node:path"
+import {join, resolve} from "node:path"
+import {createServer} from "vite"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9449
+const WEB_PORT = 5199
+const origin = `http://127.0.0.1:${WEB_PORT}`
+const root = resolve(import.meta.dirname, "..")
 const profile = mkdtempSync(join(tmpdir(), "nori-modelpick-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
 	"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
@@ -31,10 +20,10 @@ const pending = new Map()
 let ws
 const send = (method, params = {}, sid) => {
 	const m = ++id
-	ws.send(JSON.stringify({id: m, method, params, ...(sid ? {sessionId: sid} : {})}))
 	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
+		const timer = setTimeout(() => { pending.delete(m); rej(new Error("超时 " + method)) }, 25000)
+		pending.set(m, {res, rej, timer})
+		ws.send(JSON.stringify({id: m, method, params, ...(sid ? {sessionId: sid} : {})}))
 	})
 }
 const results = []
@@ -50,36 +39,93 @@ async function wsUrl() {
 	throw new Error("Edge CDP 未就绪")
 }
 
-/* 在页面任何脚本之前挂上钩子：把 harness 写死的 listInstalled（只有 ARGNori）
-   换成"装了两只"。
-   注：不能用 download 调用当"加载了哪只"的证据 —— 两只都报已装时根本不会走下载。
-   改为看**网络请求**（Live2D 会去取 `<模型id>/xxx.model3.json` 等文件），那才是真的去加载哪只。 */
+// Keep native storage page-local and seed the next page with exactly what was written.
 const HOOK = `(() => {
-	let _v;
-	Object.defineProperty(window, "NoriBridge", {
-		configurable: true,
-		get() { return _v },
-		set(v) {
-			_v = v;
-			if (!v || typeof v !== "object") return;
-			v.listInstalled = () => JSON.stringify([{id: "Nori", entryBase: "Nori"}, {id: "ARGNori", entryBase: "ARGNori"}]);
-		},
-	});
-})();`
+	if (location.protocol !== "http:") return;
+	localStorage.setItem("intro_seen_v1", "1");
+	localStorage.setItem("storage_asked", "1");
+	const seed = new URLSearchParams(location.search).get("seed");
+	const files = {"settings.json": new TextDecoder().decode(Uint8Array.from(atob(seed), x => x.charCodeAt(0)))};
+	window.NoriBridge = {
+		listInstalled: () => JSON.stringify([{id: "Nori", entryBase: "Nori"}, {id: "ARGNori", entryBase: "ARGNori"}]),
+	};
+	window.NoriChat = {
+		readFile: name => files[name] ?? "",
+		writeFile: (name, value) => { files[name] = value; return "ok"; },
+		isStorageReady: () => true,
+		hasAllFilesAccess: () => true,
+	};
+	const realFetch = window.fetch.bind(window);
+	window.fetch = (input, options) => {
+		const url = new URL(input instanceof Request ? input.url : input, location.href);
+		if (url.origin !== location.origin) return Promise.resolve(Response.json({list: [], data: []}));
+		return realFetch(input, options);
+	};
+})();`;
 
-const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url")
+// The adapter passes the same model directory and basename here as it does to Cubism.
+const fakeLibrary = `
+export async function load({resourcesPath, modelDir}) {
+	const response = await fetch(resourcesPath + modelDir + "/" + modelDir + ".model3.json");
+	if (!response.ok) throw new Error("Missing fixture manifest: " + response.url);
+	document.body.appendChild(document.createElement("canvas"));
+}
+export const getAllMotionsInfo = async () => [];
+export const playExpression = () => {};
+export const playMotion = () => {};
+export const reSetAngle = () => {};
+export const setAngleXY = () => {};
+export const setLipSync = () => {};
+export const stop = () => {};
+export const stopExpression = () => {};
+`;
+const fixture = {
+	name: "model-persistence-fixture",
+	enforce: "pre",
+	resolveId(id) { if (id === "live2d-easy-control") return "\0model-persistence-library" },
+	load(id) { if (id === "\0model-persistence-library") return fakeLibrary },
+	configureServer(server) {
+		server.middlewares.use((req, res, next) => {
+			if (!/^\/live2d\/(Nori|ARGNori)\/(?:\1\/)?\1\.model3\.json$/.test(req.url ?? "")) return next()
+			res.setHeader("content-type", "application/json")
+			res.end(JSON.stringify({FileReferences: {Motions: {}, Expressions: []}}))
+		})
+	},
+}
+const waitFor = async (ready) => {
+	const deadline = Date.now() + 8000
+	while (Date.now() < deadline) {
+		if (await ready()) return
+		await sleep(75)
+	}
+}
 
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64")
+
+let server
 try {
+	server = await createServer({
+		root, optimizeDeps: {exclude: ["live2d-easy-control"]},
+		server: {host: "127.0.0.1", port: WEB_PORT, strictPort: true}, plugins: [fixture],
+	})
+	await server.listen()
 	ws = new WebSocket(await wsUrl())
 	await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
 	/* 记下每次"取模型文件"的请求 URL —— 用来证明**真的去加载了哪只**（而不是只改了高亮） */
 	let modelReqs = []
 	ws.onmessage = (ev) => {
 		const m = JSON.parse(ev.data)
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result); return }
+		const request = pending.get(m.id)
+		if (request) {
+			clearTimeout(request.timer)
+			pending.delete(m.id)
+			if (m.error) request.rej(new Error(JSON.stringify(m.error)))
+			else request.res(m.result)
+			return
+		}
 		if (m.method === "Network.requestWillBeSent") {
 			const u = String(m.params?.request?.url || "")
-			if (/Nori|ARGNori/.test(u) && /\.(model3\.json|moc3|json|png|webp)/i.test(u)) modelReqs.push(u)
+			if (u.startsWith(origin + "/live2d/") && u.endsWith(".model3.json")) modelReqs.push(u)
 		}
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
@@ -93,43 +139,37 @@ try {
 		if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
 		return r.result.value
 	}
-	/** 开页 + 等模型层稳定；seed = 当次 settings.json 的内容 */
-	const openApp = async (settings) => {
+	const navigate = async (page, settings, modelId) => {
 		modelReqs = []
-		await send("Page.navigate", {url: `http://127.0.0.1:8123/assets/web/index.html?seed=${b64(settings)}`}, sessionId)
-		await sleep(4200)
-		await evalJs(`localStorage.setItem("intro_seen_v1","1"); localStorage.setItem("storage_asked","1");
-			document.querySelector(".intro-mask")?.remove()`)
-		await sleep(800)
+		await send("Page.navigate", {url: `${origin}/${page}?seed=${encodeURIComponent(b64(settings))}`}, sessionId)
+		await waitFor(() => loadedIds().includes(modelId))
+		// The network event can precede Vue mounting the new page's model tag.
+		if (page === "index.html") await waitFor(async () => {
+			const name = await currentName()
+			return name !== "" && name !== "—"
+		})
 	}
-	/** 当前"选中的是哪只"：顶栏 tag 显示 currentModel?.name */
-const currentName = () => evalJs(`(document.querySelector(".tag > span:first-child")?.textContent || "").trim()`)
-	/** 已落盘的 settings.json（假桥：页面内存 + seed 兜底） */
-	const savedSettings = () => evalJs(`(() => { try { return JSON.parse(window.NoriChat.readFile("settings.json") || "{}") } catch { return {} } })()`)
-	/** 真的去加载了哪只（看模型文件请求） */
-	const loadedIds = () => {
-		const hit = new Set()
-		for (const u of modelReqs) { if (u.includes("ARGNori")) hit.add("ARGNori"); if (/\/Nori\b|\/Nori\//.test(u)) hit.add("Nori") }
-		return [...hit]
-	}
+	const currentName = () => evalJs(`(document.querySelector(".tag > span:first-child")?.textContent || "").trim()`)
+	const savedSettings = () => evalJs(`JSON.parse(window.NoriChat.readFile("settings.json") || "{}")`)
+	const loadedIds = () => [...new Set(modelReqs.map(url => new URL(url).pathname.split("/")[2]))]
 
 	/* ---------- 场景 A：首启没有保存值 → 用已装列表第一个（有意默认） ---------- */
-	await openApp({apiKey: "sk-probe", baseUrl: "https://api.probe.test", model: "m"})
+	await navigate("index.html", {apiKey: "sk-probe", baseUrl: "https://api.probe.test", model: "m", backgroundMode: "off"}, "Nori")
 	const aName = await currentName()
 	check("① 首启无保存值 → 用已装列表第一个 (Nori)", aName === "Nori", `tag=${JSON.stringify(aName)}`)
 	check("① 且真的去加载的是 Nori", loadedIds().includes("Nori"), JSON.stringify({reqs: modelReqs.slice(0, 4), loaded: loadedIds()}))
 
 	/* ---------- 场景 B：点另一只 → 必须落盘 ---------- */
-	const clicked = await evalJs(`(() => {
+	await evalJs(`(() => {
 		const b = [...document.querySelectorAll(".fab")].find(x => /模型/.test(x.textContent));
 		if (b) b.click();
 		return !!b;
 	})()`)
-	await sleep(1000)
+	await waitFor(() => evalJs('document.querySelectorAll(".mc").length === 2'))
 	const cards = await evalJs(`[...document.querySelectorAll(".mc")].map(c => c.querySelector(".mname")?.textContent?.trim())`)
 	check("②-0 模型面板列出两只", Array.isArray(cards) && cards.includes("ARGNori") && cards.includes("Nori"), JSON.stringify(cards))
 	await evalJs(`(() => { const c = [...document.querySelectorAll(".mc")].find(x => /ARGNori/.test(x.textContent)); if (c) c.click(); return !!c })()`)
-	await sleep(2000)
+	await waitFor(() => loadedIds().includes("ARGNori"))
 	const saved1 = await savedSettings()
 	check("② 点 ARGNori 后 settings.json 里有 live2dModel=ARGNori", saved1.live2dModel === "ARGNori", JSON.stringify(saved1.live2dModel))
 	const bName = await currentName()
@@ -137,21 +177,19 @@ const currentName = () => evalJs(`(document.querySelector(".tag > span:first-chi
 	check("② 且真的去加载了 ARGNori", loadedIds().includes("ARGNori"), JSON.stringify(loadedIds()))
 
 	/* ---------- 场景 C："重启"（把刚写下的设置当种子重开）→ 仍是 ARGNori ---------- */
-	await openApp(saved1)
+	await navigate("index.html", saved1, "ARGNori")
 	const cName = await currentName()
 	check("③ 重开后仍是 ARGNori（记住了上次选的）", cName === "ARGNori", `tag=${JSON.stringify(cName)}`)
 	check("③ 重开后真的去加载的是 ARGNori（不是只改了显示）", loadedIds().includes("ARGNori"), JSON.stringify({reqs: modelReqs.slice(0, 4), loaded: loadedIds()}))
 
 	/* ---------- 场景 D：保存的模型已不在已装列表里 → 回落第一只，不许卡死 ---------- */
-	await openApp({...saved1, live2dModel: "GhostModel"})
+	await navigate("index.html", {...saved1, live2dModel: "GhostModel"}, "Nori")
 	const dName = await currentName()
 	check("④ 保存的模型不存在 → 回落已装列表第一个 (Nori)", dName === "Nori", `tag=${JSON.stringify(dName)}`)
-	check("④ 且没有去加载那个不存在的模型", !loadedIds().includes("GhostModel"), JSON.stringify(loadedIds()))
+	check("④ 且没有去加载那个不存在的模型", loadedIds().length === 1 && loadedIds()[0] === "Nori", JSON.stringify(loadedIds()))
 
 	/* ---------- 场景 E：悬浮窗要跟主 App 显示**同一只** ---------- */
-	modelReqs = []
-	await send("Page.navigate", {url: `http://127.0.0.1:8123/assets/web/float.html?shim=1&seed=${b64(saved1)}`}, sessionId)
-	await sleep(4500)
+	await navigate("float.html", saved1, "ARGNori")
 	check("⑤ 悬浮窗也按主 App 保存的模型加载 (ARGNori)", loadedIds().includes("ARGNori"),
 		JSON.stringify({reqs: modelReqs.slice(0, 4), loaded: loadedIds()}))
 } catch (e) {
@@ -160,8 +198,10 @@ const currentName = () => evalJs(`(document.querySelector(".tag > span:first-chi
 	const passed = results.filter(r => r.cond).length
 	console.log(`\n${passed}/${results.length} passed`)
 	if (passed !== results.length) process.exitCode = 1
+	for (const {timer} of pending.values()) clearTimeout(timer)
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
+	await server?.close()
 	await sleep(300)
 	try { rmSync(profile, {recursive: true, force: true}) } catch { /* 忽略 */ }
 }

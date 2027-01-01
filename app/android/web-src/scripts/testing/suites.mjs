@@ -13,10 +13,11 @@ export const fastSuites = [
 	unit("run-render-lifecycle-tests", ["stage", "lifecycle"]),
 	unit("run-tests", ["core", "memory"]),
 	moduleTest("test-memory-v363", ["memory", "chat"]),
+	moduleTest("test-memory-stories", ["memory", "chat"]),
 	moduleTest("test-memory-deletion-identity", ["memory", "chat"]),
 	unit("run-memory-lifecycle-tests", ["memory", "lifecycle"]),
 	unit("run-memory-recall-tests", ["memory", "chat"]),
-	unit("probe-recall-summary-quality", ["memory", "chat"], ["--guards"]),
+	unit("probe-recall-summary-quality", ["memory", "chat"], ["--strict"]),
 	unit("run-memory-collapse-tests", ["memory"]),
 	unit("run-lipsync-tests", ["audio", "stage"]),
 	unit("audit-memory", ["memory"]),
@@ -43,13 +44,20 @@ export const fastSuites = [
 	moduleTest("test-app-visibility", ["lifecycle", "audio", "chat", "float", "storage"]),
 	moduleTest("test-diary", ["diary", "storage"]),
 	moduleTest("test-pomodoro", ["pomodoro", "audio"]),
+	moduleTest("test-chat-controls", ["chat", "storage", "persona", "radio"]),
+	moduleTest("test-resource-center", ["settings", "resources"]),
+	moduleTest("test-data-transfer", ["storage", "radio", "memory"]),
+	moduleTest("test-usage-look", ["settings", "audio", "vision"]),
+	moduleTest("test-radio-feed", ["radio"]),
+	moduleTest("test-radio-catalog", ["radio", "storage"]),
+	moduleTest("test-radio-reading", ["radio", "storage"]),
 	moduleTest("test-regression-runner", ["tooling"]),
 	moduleTest("test-staged-check", ["tooling"]),
 ]
 
 // Browser suites run serially. The ports include each suite's own Vite/CDP listeners.
 export const uiSuites = [
-	ui("probe-model-pick-persist", ["stage", "float", "settings"], [9449]),
+	ui("probe-model-pick-persist", ["stage", "float", "settings"], [5199, 9449], false),
 	ui("probe-model-download-gate", ["stage", "settings"], [9470]),
 	ui("test-chat-session", ["chat", "memory", "audio"], [5197, 9497], false),
 	ui("test-stage-interaction", ["stage", "chat"], [5196, 9496], false),
@@ -68,9 +76,9 @@ export const uiSuites = [
 	ui("e2e-tts-hint", ["audio", "settings"], [9377]),
 	ui("probe-clone-gate", ["audio", "settings"], [9454]),
 	ui("e2e-mem-menu", ["memory", "settings"], [9403]),
-	ui("e2e-mem-gate", ["memory", "audio", "settings"], [9410]),
+	ui("e2e-mem-gate", ["memory", "audio", "settings"], [Number(process.env.NORI_MEM_GATE_PORT || 9410)]),
 	ui("e2e-pixel-ui", ["appearance", "settings"], [9408]),
-	ui("test-app-resume", ["lifecycle", "float", "storage", "chat", "audio"], [5198, 9498], false),
+	ui("test-app-resume", ["lifecycle", "float", "storage", "chat", "audio", "radio"], [5198, 9498], false),
 ]
 
 export const groups = [...new Set([...fastSuites, ...uiSuites].flatMap(suite => suite.groups))].sort()

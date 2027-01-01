@@ -25,6 +25,12 @@ import android.webkit.WebViewClient
 /** 普通 Activity 聊天窗口：独立拖动把手，只点击输入框才弹出键盘。 */
 class FloatBubbleActivity : Activity() {
 
+    private var look: LookBridge? = null
+    private var captureLease: String? = null
+    private var captureNumber = 0L
+    private val resetGaze = Runnable { modelHostToken?.let { FloatService.followBubble(it, null, null) } }
+    private var chatFrame: FloatingFrame? = null
+    private var audioRoute: AudioRouteGuard? = null
     private var webView: WebView? = null
     /** 当前窗口尺寸 */
     private var winW = 260
@@ -44,6 +50,7 @@ class FloatBubbleActivity : Activity() {
     @Volatile private var locked = false
     private var modelHostToken: android.os.IBinder? = null
     private var modelHostActive = false
+    private var webPaused = true
     private var closeRequested = false
     private var closeCompleted = false
     private val closeTimeout = Runnable { completeClose() }
@@ -62,6 +69,7 @@ class FloatBubbleActivity : Activity() {
 
     companion object {
         private const val TAG = "FloatBubble"
+        const val EXTRA_LOOK = "lookOnce"
         const val EXTRA_X = "x"
         const val EXTRA_Y = "y"
         const val EXTRA_W = "w"
@@ -216,9 +224,15 @@ class FloatBubbleActivity : Activity() {
         }
 
         // 对话/记忆/TTS/设置桥: 复用主 App 同一份数据
+        audioRoute = AudioRouteGuard(wv).also { wv.addJavascriptInterface(it, "NoriAudioFocus") }
         val chatBridge = ChatBridge(this)
         wv.addJavascriptInterface(chatBridge, "NoriChat")
         chatBridge.attach(wv)
+        look = LookBridge(this, wv, chatBridge).also {
+            wv.addJavascriptInterface(it, "NoriLook")
+            if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_LOOK, false)) it.openBubble()
+        }
+        intent.removeExtra(EXTRA_LOOK)
         // 窗口控制桥: JS 上报把手区域 + 锁定状态
         wv.addJavascriptInterface(BubbleWindowControl(), "BubbleWindow")
         // 原生触摸: 把手拖动 + 双指缩放 (rawX/rawY 屏幕绝对坐标, 窗口移动不受影响)
@@ -266,6 +280,7 @@ class FloatBubbleActivity : Activity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 Log.d(TAG, "page finished: $url")
                 super.onPageFinished(view, url)
+                notifyWebPause(webPaused)
             }
         }
         wv.webChromeClient = object : WebChromeClient() {
@@ -283,6 +298,49 @@ class FloatBubbleActivity : Activity() {
         wv.requestApplyInsets()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_LOOK, false)) look?.openBubble()
+        intent.removeExtra(EXTRA_LOOK)
+    }
+
+    @Deprecated("Activity result for system projection consent")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (look?.result(requestCode, resultCode, data) != true) super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    @androidx.annotation.RequiresApi(34)
+    internal fun captureBehind(lease: String, take: (() -> Unit) -> Unit) {
+        if (captureLease != null || webPaused || isFinishing || isDestroyed) return
+        captureLease = lease
+        val number = ++captureNumber
+        // A stopped projection or a destroyed service must never strand a transparent window.
+        window.decorView.postDelayed({
+            if (captureLease == lease && captureNumber == number) { restoreCapture(); look?.stop() }
+        }, 6500)
+        window.insetsController?.hide(WindowInsets.Type.ime())
+        window.attributes = window.attributes.apply { alpha = 0f }
+        FloatService.hideForLook(true)
+        // Wait for the IME, consent sheet and both windows to leave the compositor.
+        window.decorView.postDelayed({
+            if (captureLease != lease || captureNumber != number) return@postDelayed
+            if (webPaused || !hasWindowFocus() || !LookService.valid(lease) ||
+                window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true) {
+                restoreCapture()
+                look?.stop()
+                return@postDelayed
+            }
+            take { if (captureLease == lease && captureNumber == number) restoreCapture() }
+        }, 400)
+    }
+
+    private fun restoreCapture() {
+        if (captureLease == null) return
+        captureLease = null
+        FloatService.hideForLook(false)
+        if (!isDestroyed) window.attributes = window.attributes.apply { alpha = 1f }
+    }
+
     /** JS 桥: 上报拖动把手区域 + 锁定状态 (窗口移动/缩放由原生触摸处理) */
     inner class BubbleWindowControl {
         @android.webkit.JavascriptInterface
@@ -297,6 +355,33 @@ class FloatBubbleActivity : Activity() {
 
         @android.webkit.JavascriptInterface
         fun isLocked(): Boolean = locked
+
+        @android.webkit.JavascriptInterface
+        fun followPreview(x: Double, y: Double) = runOnUiThread {
+            val token = modelHostToken ?: return@runOnUiThread
+            val view = webView ?: return@runOnUiThread
+            if (chatFrame == null || webPaused || x !in 0.0..1.0 || y !in 0.0..1.0) return@runOnUiThread
+            val origin = IntArray(2)
+            view.getLocationOnScreen(origin)
+            FloatService.followBubble(token, origin[0] + view.width * x, origin[1] + view.height * y)
+            view.removeCallbacks(resetGaze)
+            view.postDelayed(resetGaze, 1800)
+        }
+
+        @android.webkit.JavascriptInterface
+        fun setLookPanel(show: Boolean) = runOnUiThread {
+            if (!show) { webView?.removeCallbacks(resetGaze); resetGaze.run() }
+            if (isDestroyed || isFinishing || show == (chatFrame != null)) return@runOnUiThread
+            val a = window.attributes
+            val frame = chatFrame ?: frameBeforeIme ?: FloatingFrame(a.x, a.y, winW, winH)
+            chatFrame = if (show) frame else null
+            val height = if (show) maxOf(dp(540), frame.height) else frame.height
+            val desired = fitFloatingWindow(frame.x, frame.y, frame.width, height,
+                FloatingBounds(ux, uy, ux + uw, screenBottom))
+            if (frameBeforeIme != null) frameBeforeIme = desired
+            applyFrame(fitFloatingWindow(desired.x, desired.y, desired.width, desired.height,
+                FloatingBounds(ux, uy, ux + uw, usableBottom)))
+        }
     }
 
     /** 触摸处理: 把手拖动 + 双指缩放 (rawX/rawY 屏幕绝对坐标, 窗口移动不影响) */
@@ -382,6 +467,7 @@ class FloatBubbleActivity : Activity() {
     }
 
     private fun saveWindowState() {
+        if (chatFrame != null) return
         try {
             val a = window.attributes
             getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -430,12 +516,18 @@ class FloatBubbleActivity : Activity() {
     }
 
     override fun onBackPressed() {
-        finish()
+        val page = webView ?: return finish()
+        page.evaluateJavascript("typeof window.__noriChatBack === 'function' && window.__noriChatBack()") {
+            if (it != "true" && !isDestroyed && !isFinishing) finish()
+        }
     }
 
     override fun finish() {
         if (closeRequested) return
         closeRequested = true
+        look?.stop()
+        restoreCapture()
+        notifyWebPause(true)
         val token = modelHostToken
         if (token == null || Build.VERSION.SDK_INT < 34) { completeClose(); return }
         // Copy before onStop: retaining an Activity child window beyond that point is unsafe.
@@ -451,6 +543,9 @@ class FloatBubbleActivity : Activity() {
     }
 
     override fun onDestroy() {
+        look?.close()
+        restoreCapture()
+        audioRoute?.close()
         window.decorView.removeCallbacks(closeTimeout)
         releaseModelWindow()
         try { webView?.let { destroyNoriWebView(it) } } catch (_: Exception) { /* 忽略 */ }
@@ -511,7 +606,7 @@ class FloatBubbleActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         val a = window.attributes
-        val frame = frameBeforeIme ?: FloatingFrame(a.x, a.y, winW, winH)
+        val frame = chatFrame ?: frameBeforeIme ?: FloatingFrame(a.x, a.y, winW, winH)
         outState.putInt(KEY_X, frame.x); outState.putInt(KEY_Y, frame.y)
         outState.putInt(KEY_W, frame.width); outState.putInt(KEY_H, frame.height)
         outState.putBoolean("locked", locked)
@@ -520,6 +615,7 @@ class FloatBubbleActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        notifyWebPause(closeRequested)
         isOpen = true
         modelHostActive = true
         // onResume 时 DecorView 可能尚未加到 WindowManager，等父窗口 token 可用再附着模型。
@@ -535,6 +631,21 @@ class FloatBubbleActivity : Activity() {
         isOpen = false
         releaseModelWindow()
         super.onStop()
+    }
+
+    override fun onPause() {
+        webView?.removeCallbacks(resetGaze)
+        if (chatFrame != null) resetGaze.run()
+        look?.pause()
+        restoreCapture()
+        notifyWebPause(true)
+        super.onPause()
+    }
+
+    private fun notifyWebPause(paused: Boolean) {
+        webPaused = paused
+        val event = if (paused) "nori-app-pause" else "nori-app-resume"
+        webView?.evaluateJavascript("window.__noriAppPaused = $paused; window.dispatchEvent(new Event('$event'))", null)
     }
 
     private fun releaseModelWindow() {

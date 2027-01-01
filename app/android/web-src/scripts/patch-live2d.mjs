@@ -552,6 +552,10 @@ patch("参数相加/读回", "param-add-get", [[PART_PROBE_ANCHOR, PARAM_API + P
 	patch("修正 __noriSetParam", "set-param-fix", [[SETPARAM_OLD, SETPARAM_NEW, "one"]])
 }
 
+// 阅读姿态需进入发丝和蝴蝶结的物理计算。保留原有的顶点前眨眼时序。
+const PHYSICS = "this._physics != null && this._physics.evaluate(this._model, t)"
+patch("物理计算前姿态", "before-physics", [[PHYSICS,
+	`window.__noriBeforePhysics && window.__noriBeforePhysics(), ${M("before-physics")} ${PHYSICS}`, "one"]])
 patch("参数注入点(顶点前)", "param-inject", [[PARAM_INJECT_OLD, PARAM_INJECT_NEW, "one"]])
 patch("渲染可见边界", "visible-canvas-bounds", [[PART_PROBE_ANCHOR, VISIBLE_BOUNDS_API + PART_PROBE_ANCHOR, "one"]])
 const VISIBLE_CONTEXT_OLD = `${M("visible-canvas-bounds")} window.__noriVisibleBounds = () => { try {`
@@ -585,6 +589,7 @@ if (!failures.length) {
 		["部位几何探针", "part-bounds-probe"],
 		["参数相加/读回", "param-add-get"],
 		["参数注入点(顶点前)", "param-inject"],
+		["物理计算前姿态", "before-physics"],
 		["渲染可见边界", "visible-canvas-bounds"],
 		["模型卸载回调去重", "single-unload-handler"],
 		["边界上下文丢失保护", "visible-bounds-context-guard"],

@@ -1,13 +1,18 @@
 import {normalizeForCompare, selfFact, type MemoryDecision, type MemoryItem} from "./core"
+import {mergeFactSources} from "./evidence"
+import {factAssertions, hasQuotation, quotedPreferenceKey} from "./factText"
 
 /** A frozen version of exactly the records shown to this request, never the whole pool. */
 export const decisionVersion = (item: MemoryItem): string => JSON.stringify([
 	item.content, item.type, item.updatedAt, item.invalidAt, item.fadedAt, item.fadedReason,
 	item.deletedAt, item.tags, item.decayDays, item.retentionBeforePin, item.sourceTs,
-	item.sourceKind, item.sourceFromTs, item.supersededBy,
+	item.sourceKind, item.sourceFromTs, item.supersededBy, item.goalOutcome,
 ])
 
 export const sameDecisionFact = (a: string, b: string): boolean => {
+	const titleA = quotedPreferenceKey(a), titleB = quotedPreferenceKey(b)
+	if (titleA || titleB) return titleA === titleB
+	if (hasQuotation(a) || hasQuotation(b)) return a.trim() === b.trim()
 	if (normalizeForCompare(a) === normalizeForCompare(b)) return true
 	if (/[，,。；;\n].+/.test(a) || /[，,。；;\n].+/.test(b)) return false
 	const x = selfFact(a), y = selfFact(b)
@@ -16,6 +21,9 @@ export const sameDecisionFact = (a: string, b: string): boolean => {
 
 // Multiple positive interests coexist. A new hobby alone cannot retract an old one.
 const positiveInterest = (text: string): boolean => /^(?:我|主人|用户)?(?:现在|目前|一直|最近)?(?:最)?(?:喜欢|喜爱|偏爱|热爱|钟爱|爱好).+/.test(text.trim())
+
+const retainsFact = (text: string, assertions: readonly string[], fact: string): boolean =>
+	sameDecisionFact(text, fact) || assertions.some(s => sameDecisionFact(s, fact))
 
 /** Validation is deterministic here; factIds are associations, not semantic evidence. */
 export const planMemoryDecisions = (
@@ -47,37 +55,38 @@ export const planMemoryDecisions = (
 		if (!linked.length) continue
 		if (d.event === "DELETE") {
 			// Explicit same-object reversals are handled by the deterministic write path.
-			if (!positiveInterest(old.content)) invalidIds.add(d.id)
+			if (!quotedPreferenceKey(old.content) && !positiveInterest(old.content)) invalidIds.add(d.id)
 			continue
 		}
 		if (d.event === "NONE") {
-			const retained = old.content.split(/[，,。；;\n]+/).map(s => s.trim()).filter(Boolean)
+			const retained = factAssertions(old.content)
 			for (const i of linked) {
-				if (sameDecisionFact(old.content, facts[i].content) ||
-					retained.some(s => sameDecisionFact(s, facts[i].content))) absorbed.add(i)
+				if (retainsFact(old.content, retained, facts[i].content)) absorbed.add(i)
 			}
 			continue
 		}
 		if (!d.text) continue
 		// Each assertion in an UPDATE must already be present in a linked input fact or
 		// the old record. An unrelated identity cannot ride along in a valid rewrite.
-		const assertions = d.text.split(/[，,。；;\n]+/).map(s => s.trim()).filter(Boolean)
-		if (!assertions.length || !assertions.every(s => sameDecisionFact(s, old.content) ||
+		const assertions = factAssertions(d.text)
+		const oldAssertions = factAssertions(old.content)
+		if (assertions.length > 1 && assertions.some(quotedPreferenceKey)) continue
+		if (!assertions.length || !assertions.every(s => retainsFact(old.content, oldAssertions, s) ||
 			linked.some(i => sameDecisionFact(s, facts[i].content)))) continue
 		const before = selfFact(old.content), after = selfFact(d.text)
 		if (before && after && (before.key !== after.key || before.value !== after.value)) continue
-		const willPatch = d.text.length >= old.content.length
-		if (willPatch) patches.set(d.id, {text: d.text,
-			sourceTs: Math.max(...linked.map(i => facts[i].sourceTs ?? facts[i].createdAt)),
-			sourceMessages: linked.flatMap(i => facts[i].sourceMessages ?? [])})
+		const used = linked.filter(i => retainsFact(d.text, assertions, facts[i].content))
+		const willPatch = d.text !== old.content && d.text.length >= old.content.length && used.length > 0
+		if (willPatch) {
+			const retained = used.map(i => facts[i])
+			if (oldAssertions.every(s => retainsFact(d.text, assertions, s))) retained.push(old)
+			patches.set(d.id, {text: d.text,
+				sourceTs: Math.max(...retained.map(fact => fact.sourceTs ?? fact.createdAt)),
+				sourceMessages: mergeFactSources(retained.flatMap(fact => fact.sourceMessages ?? []))})
+		}
 		// Only assertions retained in the store can consume input facts. A rejected
 		// shorter rewrite or unchanged old text must not silently drop new evidence.
-		const retained = willPatch ? d.text : old.content
-		const retainedAssertions = retained.split(/[，,。；;\n]+/).map(s => s.trim()).filter(Boolean)
-		for (const i of linked) {
-			if (sameDecisionFact(retained, facts[i].content) ||
-				retainedAssertions.some(s => sameDecisionFact(s, facts[i].content))) absorbed.add(i)
-		}
+		for (const i of willPatch ? used : linked.filter(i => retainsFact(old.content, oldAssertions, facts[i].content))) absorbed.add(i)
 	}
 	return {patches, invalidIds, absorbed}
 }

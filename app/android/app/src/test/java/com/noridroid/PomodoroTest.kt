@@ -7,6 +7,86 @@ import org.junit.Test
 import java.util.TimeZone
 
 class PomodoroTest {
+    @Test fun studyOnlyStartsFromCurrentIdleAndOrdinaryCycleIsPreserved() {
+        val idle = timer("idle").copy(rounds = 3, goal = "原计划", autoFocus = true, cycleEnabled = true)
+        assertFalse(idle.acceptsAction("start", "", 2, 3))
+        assertFalse(idle.acceptsAction("start", "old", 3, 3))
+        assertTrue(idle.acceptsAction("start", "", 3, 3))
+        for (phase in listOf("focus", "countUp", "break")) {
+            for (paused in listOf(false, true)) {
+                val occupied = idle.copy(phase = phase, paused = paused)
+                assertFalse(occupied.acceptsAction("start", "", 3, 3))
+                assertTrue(runCatching { occupied.startStudy(c(0)) }.isFailure)
+            }
+        }
+        val study = idle.startStudy(c(0))
+        assertTrue(study.study)
+        assertEquals(300000L, study.duration)
+        assertFalse(study.autoFocus || study.autoBreak || study.cycleEnabled)
+        assertEquals("", study.goal)
+        assertNotEquals(idle.sessionId, study.sessionId)
+        assertFalse(study.acceptsAction("start", "", 3, 4))
+        assertEquals("原计划", idle.goal)
+        val after = study.nextAfterCompletion(c(5), true)
+        assertEquals("idle", after.phase)
+        assertFalse(after.study)
+        assertEquals(3, after.rounds)
+        assertEquals(3, study.stopped().rounds)
+        assertFalse(study.stopped().study)
+        val next = timer("focus").copy(rounds = after.rounds, cycleEnabled = true)
+        assertTrue(next.nextAfterCompletion(c(30), true).isLongBreak)
+    }
+
+    @Test fun staleControlsNeverActOnPausedOrReplacementSessions() {
+        val study = timer("idle").startStudy(c(0))
+        val id = study.sessionId
+        assertTrue(study.acceptsAction("pause", id, 1, 1))
+        study.pause(c(2))
+        assertFalse(study.acceptsAction("pause", id, 2, 2))
+        assertFalse(study.acceptsAction("stop", id, 1, 2))
+        assertFalse(study.acceptsAction("resume", "another", 2, 2))
+        assertTrue(study.acceptsAction("resume", id, 2, 2))
+        val fortySeconds = 40000L
+        study.resume(c(2).copy(wall = c(2).wall + fortySeconds, mono = c(2).mono + fortySeconds))
+        study.checkpoint(c(3).copy(wall = c(3).wall + fortySeconds, mono = c(3).mono + fortySeconds))
+        assertEquals(180000L, study.accumulated)
+        assertEquals(180000L, study.days.values.sum())
+        assertTrue(study.acceptsAction("stop", id, 3, 3))
+        val idle = study.stopped()
+        val next = idle.startStudy(c(4))
+        for (action in listOf("pause", "resume", "stop")) {
+            assertFalse(idle.acceptsAction(action, id, 4, 4))
+            assertFalse(next.acceptsAction(action, id, 5, 5))
+        }
+        val due = study.nextAfterCompletion(c(6), true)
+        assertFalse(due.acceptsAction("stop", id, 3, 4))
+        assertFalse(due.acceptsAction("start", "", 3, 4))
+    }
+
+    @Test fun studyTimeOnlyCountsActiveMillisecondsOnceWithoutChangingRegularCounts() {
+        val events = JSONArray()
+            .put(e(1, "focus", "complete", 1500000))
+            .put(e(2, "focus", "complete", 300000,
+                JSONObject().put("2026-10-06", 60000).put("2026-10-07", 240000)).put("study", true))
+            .put(e(3, "focus", "stop", 42000).put("study", true))
+            .put(e(4, "focus", "switch", 12000).put("study", true))
+        val stats = PomodoroLedger.apply(JSONObject(), events)
+        PomodoroLedger.apply(stats, events)
+        val days = stats.getJSONObject("days")
+        assertEquals(60000L, days.getJSONObject("2026-10-06").getLong("focusMs"))
+        val day = days.getJSONObject("2026-10-07")
+        assertEquals(1794000L, day.getLong("focusMs"))
+        assertEquals(1, day.getInt("done"))
+        assertEquals(1, day.getInt("completedCount"))
+        assertEquals(25.0, day.getDouble("completedFocusMin"), 0.00001)
+        assertEquals(0, day.getInt("abort"))
+        assertEquals(0, day.optInt("stopped"))
+        assertEquals(0, day.optInt("switched"))
+        assertEquals(1, stats.getJSONObject("total").getInt("done"))
+        assertEquals(30.9, stats.getJSONObject("total").getDouble("focusMin"), 0.00001)
+        assertEquals(4, stats.getInt("lastEventSeq"))
+    }
+
     @Test fun rebootCompletionWithinGraceIsNeverFreshEvenAfterCheckpoint() {
         val t = timer("focus").copy(autoFocus = true)
         val completion = t.completion(c(25, 2))

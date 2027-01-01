@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import {readdirSync} from "node:fs"
+import {readFileSync, readdirSync} from "node:fs"
 import {mkdtemp, rm} from "node:fs/promises"
 import {tmpdir} from "node:os"
 import path from "node:path"
@@ -30,7 +30,10 @@ try {
   stdin: {contents: 'export {useDiaryScheduler} from "./src/composables/useDiaryScheduler"; export {ref, nextTick, effectScope} from "vue"', resolveDir: root},
   outfile, bundle: true, format: "esm", platform: "node",
   plugins: [{name: "diary-io-fixture", setup(b) {
-   b.onResolve({filter: /^\.\.\/services\/(chat|nori-diary)$/}, args => ({path: args.path, namespace: "diary-test"}))
+   b.onResolve({filter: /^\.\.\/services\/nori-diary$/}, args => ({path: args.path, namespace: "diary-test"}))
+   b.onResolve({filter: /^\.\/index$/}, args => {
+    if (path.basename(args.importer) === "diaryRequest.ts") return {path: "../services/chat", namespace: "diary-test"}
+   })
    b.onLoad({filter: /.*/, namespace: "diary-test"}, args => ({contents: stubs[args.path], loader: "js"}))
   }}],
  })
@@ -56,7 +59,7 @@ try {
   const h = {runs: [], requests: [], events: [], errors: [], mode: "done", result: {ok: true, content: "diary"}}
   globalThis.__noriDiaryTest = h
   globalThis.window = {__noriAppPaused: false, dispatchEvent: event => h.events.push(event.type)}
-  globalThis.document = {hidden: false}
+  globalThis.document = {hidden: false, createElement: () => ({})}
   const cfg = {baseUrl: "base", apiKey: "key", model: "model"}
   const chat = ref(false), touch = ref(false), scope = effectScope()
   const f = scope.run(() => {
@@ -138,6 +141,112 @@ try {
   assert.equal(h.errors[0]?.message, "ensure-failed"); assert.equal(h.requests.length, 0)
   h.mode = "done"; f.scheduleDiary(); await advance(1800); assert.equal(h.requests.length, 1)
  })
+ // Exercise both entry points through the actual diary service, chat queue and in-memory bridge.
+ const integration = path.join(dir, "diary-dispatch.mjs")
+ await build({
+  stdin: {contents: `
+   export {useDiary} from "./src/composables/useDiary"
+   export {useDiaryScheduler} from "./src/composables/useDiaryScheduler"
+   export {listDiary, pendingDiaryDraft} from "./src/services/nori-diary"
+   export {sendChat} from "./src/services/chat"
+   export {deleteMemory, flushMemoryPersist} from "./src/services/memory"
+   export {createRenderer} from "vue"
+  `, resolveDir: root},
+  outfile: integration, bundle: true, format: "esm", platform: "node",
+  plugins: [{name: "raw", setup(b) {
+   b.onResolve({filter: /\?raw$/}, args => ({path: path.resolve(args.resolveDir, args.path.slice(0, -4)), namespace: "raw"}))
+   b.onLoad({filter: /.*/, namespace: "raw"}, args => ({contents: readFileSync(args.path, "utf8"), loader: "text"}))
+  }}],
+ })
+ for (const mode of ["manual", "automatic"]) for (const phase of ["queued", "dispatch", "unreadable", "legacy"]) {
+  await test(`${mode} diary dispatch with ${phase} memory snapshot`, async ({cfg, chat, touch}) => {
+   const m = await import(`${pathToFileURL(integration)}?${mode}-${phase}`)
+   const at = Date.now()
+   const messages = [
+    {id: "home", role: "user", content: "我住在杭州", ts: at},
+    {id: "music", role: "user", content: "我喜欢爵士乐", ts: at},
+   ]
+   const files = new Map([
+    ["chat.json", JSON.stringify(messages)],
+    ["memory.json", JSON.stringify({schemaVersion: 2, memories: [
+     {id: "A", content: "我住在杭州", type: "fact", createdAt: at, updatedAt: at, sourceMessages: [{id: "home", ts: at}]},
+    ], summaries: [], blocks: [], deletedBin: [], tombstones: []})],
+   ])
+   const initial = files.get("memory.json")
+   const token = () => files.get("memory.json") === initial ? "before" : "after"
+   const transmitted = [], checked = []
+   let release, nativeRequest
+   const respond = (requestId, ok) => window.__noriChatRes(JSON.stringify({requestId, ok,
+    content: ok ? '{"content":"聊到音乐。","mood":"开心"}' : "", message: ok ? "" : "记忆已更新"}))
+   const bridge = window.NoriChat = {
+    readFile: name => files.get(name) ?? "",
+    writeFile(name, content) { files.set(name, content); return "ok" },
+    writeFileIfUnchanged(name, expected, value) {
+     return (files.get(name) ?? "") === expected ? this.writeFile(name, value) : "conflict"
+    },
+    chatRequest(id, base, key, model, payload) {
+     if (JSON.parse(payload)[0].content === "hold") { release = () => respond(id, true); return }
+     nativeRequest = dispatch(id, payload)
+    },
+   }
+   const dispatch = async (id, payload, expected) => {
+    if (phase === "dispatch") {
+     m.deleteMemory("A")
+     await m.flushMemoryPersist()
+    }
+    const allowed = expected === undefined || expected === token()
+    if (allowed) transmitted.push(payload)
+    respond(id, allowed)
+   }
+   if (phase !== "legacy") {
+    bridge.memoryDispatchToken = () => phase === "unreadable" ? "" : token()
+    bridge.chatRequestWithMemory = (id, base, key, model, payload, thinking, expected) => {
+     checked.push(expected)
+     nativeRequest = dispatch(id, payload, expected)
+    }
+   }
+   const first = m.sendChat(cfg.baseUrl, cfg.apiKey, cfg.model, [{role: "user", content: "hold", ts: at}])
+   await settle()
+   assert.equal(typeof release, "function")
+   let app, pending
+   if (mode === "manual") {
+    const renderer = m.createRenderer({createComment: () => ({}), insert() {}, remove() {}})
+    app = renderer.createApp({setup() {
+     const panel = m.useDiary(() => cfg, () => false)
+     pending = panel.generate()
+     return () => null
+    }})
+    app.mount({})
+   } else {
+    const scheduler = m.useDiaryScheduler({settings: () => cfg, chatStreaming: chat, touchStreaming: touch})
+    scheduler.scheduleDiary()
+    const [timer, task] = [...timers].find(([, t]) => t.at === 1800)
+    timers.delete(timer)
+    pending = task.callback()
+   }
+   try {
+    if (phase === "queued" || phase === "legacy") {
+     assert.ok(m.deleteMemory("A"))
+     assert.ok(await m.flushMemoryPersist())
+    }
+    release()
+    await first
+    await pending
+    await nativeRequest
+    assert.equal(files.get("chat.json"), JSON.stringify(messages))
+    const safe = phase === "queued" || phase === "legacy"
+    assert.equal(transmitted.length, safe ? 1 : 0)
+    assert.deepEqual(checked, phase === "dispatch" ? ["before"] : phase === "queued" ? ["after"] : [])
+    if (phase === "dispatch") assert.equal(token(), "after")
+    if (safe) {
+     assert.match(transmitted[0], /爵士乐/)
+     assert.doesNotMatch(transmitted[0], /杭州/)
+    }
+    assert.equal(m.listDiary().length, safe ? 1 : 0)
+    assert.equal(m.pendingDiaryDraft().draft, null)
+   } finally { app?.unmount() }
+  })
+ }
  console.log(`\n${passed}/${passed + failures.length} diary scheduler groups passed`)
  if (failures.length) process.exitCode = 1
 } finally {

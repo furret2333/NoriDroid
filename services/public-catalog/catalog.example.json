@@ -1,0 +1,6 @@
+{
+  "items": [
+    {"id":"persona","kind":"persona","version":"local","minVersionCode":10,"status":"import","license":"仅限获得许可的个人资料","notes":"设置 → 人设与语音 → 导入文件","dependencies":[]},
+    {"id":"voice","kind":"voice","version":"local","minVersionCode":10,"status":"import","license":"只使用本人或已获许可的声音","notes":"语音合成 → 选择音频文件","dependencies":[]}
+  ]
+}

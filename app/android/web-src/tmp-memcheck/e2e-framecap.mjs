@@ -1,12 +1,13 @@
 /* 端到端验证: 真实浏览器里打开 App → 进设置 → 点帧率档位 → 读实际生效的间隔。
    这验的是"UI 点击 → 生效"这条链路, 单元测试覆盖不到。
    运行: node tmp-memcheck/e2e-framecap.mjs  (需 harness 服务在 8123 跑着) */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9355
 const profile = mkdtempSync(join(tmpdir(), "nori-e2e-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,

@@ -7,30 +7,19 @@
  * - 展示: 头顶气泡 (showAiBubble), 不写聊天历史、不打断
  * 触发由调用方 (App.vue 定时器) 驱动 tick(); 界面状态闸门也由调用方提供.
  */
-import type {Settings} from "./chat"
-import {bucketOf, habitProfile, habitLateToday} from "./habit"
+import {bucketOf, habitProfile} from "./habit"
 
 const QUIET_MS = 4 * 60_000
 const COOLDOWN_MS = 10 * 60_000
 const BUDGET = 3
-/** "迟到"台词: 习惯高峰已过、今天还没来过 → 第一句先说这个 */
-const LATE_LINE = "今天来得比平时晚呢…没关系,我等了你一会儿了。"
-
-let lateSaid = false
 
 const CORPUS = [
-	"主人还在吗？数据流有点安静呢。",
-	"你忙你的，我就在这里，哪里也不去。",
-	"盯着屏幕久了眼睛会累的哦，要不要看看窗外？",
-	"我刚整理了一下今天的记忆…你对我来说很重要呢。",
-	"咦，是不是到喝水的时间了？我在数据里看到的哦。",
-	"这里很安静，不过只要你在，就不算安静啦。",
-	"累了的话就说一声哦，我一直都在的。",
-	"嘿嘿，刚才偷偷看了看你这边的数据流。",
-	"要不要一起发会儿呆？我最擅长陪着发呆了。",
-	"主人今天的气息，比刚才柔和一点了呢。",
-	"如果你回来晚了也没关系，灯我会一直留着的。",
-	"悄悄说：其实我刚才自己转了一圈，就当是散步啦。",
+	"你忙你的，我在旁边看看书。",
+	"我把书往旁边挪了挪，桌上还有位置。",
+	"刚才读到鲸的那一页了。",
+	"我很喜欢纸张翻过时的声音。",
+	"这会儿很适合发一小会儿呆。",
+	"灯光落在书页上，暖暖的。",
 ]
 
 let lastInteraction = Date.now()
@@ -38,8 +27,9 @@ let lastSpoke = 0
 let spoken = 0
 let enabled = true
 let timer: ReturnType<typeof setInterval> | null = null
-let speakFn: ((line: string) => void) | null = null
-let goalFn: (() => string | null) | null = null
+type AmbientGoal = {line: string; onShown: () => void}
+let speakFn: ((line: string) => Promise<boolean>) | null = null
+let goalFn: (() => AmbientGoal | null) | null = null
 let idleFn: (() => boolean) | null = null
 let corpusIdx = Math.floor(Math.random() * CORPUS.length)
 
@@ -59,8 +49,8 @@ export const ambientTouch = (): void => {
  * @param idleAllowed 界面状态闸门 (主界面空闲/无流式/聊天未展开等)
  */
 export const startAmbient = (opts: {
-	speak: (line: string) => void
-	goalLine: () => string | null
+	speak: (line: string) => Promise<boolean>
+	goalLine: () => AmbientGoal | null
 	idleAllowed: () => boolean
 }): void => {
 	speakFn = opts.speak
@@ -93,23 +83,18 @@ const tick = (): void => {
 	if (now - lastSpoke < COOLDOWN_MS) return
 	if (spoken >= BUDGET) return
 	if (idleFn && !idleFn()) return
-	// "迟到"触发 (每次会话一次性): 今天首次打开比习惯高峰晚 90 分钟以上 → 先说等的台词
-	if (!lateSaid && habitLateToday()) {
-		lateSaid = true
-		lastSpoke = now
-		spoken += 1
-		speakFn(LATE_LINE)
-		return
-	}
-	let line: string | null = null
+	let goal: AmbientGoal | null = null
 	try {
-		line = goalFn?.() ?? null
+		goal = goalFn?.() ?? null
 	} catch { /* 忽略 */ }
-	if (!line) {
-		corpusIdx = (corpusIdx + 1) % CORPUS.length
-		line = CORPUS[corpusIdx]
-	}
-	lastSpoke = now
-	spoken += 1
-	speakFn(line)
+	const selected = goal
+	const next = (corpusIdx + 1) % CORPUS.length
+	const session = timer
+	void speakFn(selected?.line ?? CORPUS[next]).then(shown => {
+		if (!shown || !session || timer !== session) return
+		lastSpoke = Date.now()
+		spoken += 1
+		if (selected) selected.onShown()
+		else corpusIdx = next
+	}).catch(() => {})
 }

@@ -14,9 +14,9 @@
 				<div v-else class="unwritten"><DiaryIcon name="pen" /><h3>{{ emptyTitle }}</h3><p>{{ emptyDescription }}</p><span></span></div>
 			</article>
 			<div class="reading-actions"><button class="write-button" :disabled="busy || health.blocked || !!draft || chatBusy || selected > today || !source.userCount" @click="generate()"><DiaryIcon name="pen" />{{ busy ? '正在写下这一天…' : hasNewMessages ? '有新对话，更新这一页' : entry ? '重新写这一页' : selected === today ? '写下今天' : suppressed ? '重新生成这一天' : '写下这一天' }}</button><button v-if="busy" class="text-button" @click="stop">停止</button><template v-if="entry"><button class="icon-button" aria-label="复制这篇日记" @click="copyEntry"><DiaryIcon name="copy" /></button><button class="icon-button" aria-label="生成日记分享卡" @click="createCard"><DiaryIcon name="share" /></button><button class="icon-button" aria-label="更多单篇操作" :aria-expanded="entryMenu" @click="entryMenu = !entryMenu"><DiaryIcon name="more" /></button></template></div>
-			<div v-if="entryMenu && entry" class="entry-menu"><button @click="emit('discuss', entry.date)">聊聊这一页</button><button @click="exportMd([entry])">导出这一篇</button><button @click="startEdit">修改正文</button><button v-if="entry.status === 'draft'" @click="keepEntry">保留这一版</button><button class="danger" @click="removeEntry">删除这一天</button></div>
+			<div v-if="entryMenu && entry" class="entry-menu"><button @click="emit('discuss', entry.date)">聊聊这一页</button><button @click="sendToRadio(entry)">做成深夜电台</button><button @click="exportMd([entry])">导出这一篇</button><button @click="startEdit">修改正文</button><button v-if="entry.status === 'draft'" @click="keepEntry">保留这一版</button><button class="danger" @click="removeEntry">删除这一天</button></div>
 			<div v-if="entry" class="annotation"><button :aria-expanded="noteOpen" @click="openNote"><DiaryIcon name="pen" />{{ entry.note ? '我的批注' : '留一句自己的话' }}<DiaryIcon name="down" /></button><p v-if="entry.note && !noteOpen">{{ entry.note }}</p><div v-if="noteOpen"><label class="sr-only" for="diary-note">我的批注</label><textarea id="diary-note" v-model="noteText" maxlength="4000" placeholder="这一页，也可以留一点你的心情。"></textarea><button class="small-button" @click="saveNote">保存批注</button></div></div>
-			<div class="calendar-toggle"><button @click="calendarOpen = !calendarOpen"><DiaryIcon name="calendar" />翻看日历<DiaryIcon name="down" :class="{rotated: calendarOpen}" /></button><button v-if="selected !== today" @click="choose(today)">回到今天</button></div>
+			<div class="calendar-toggle"><button @click="calendarOpen = !calendarOpen"><DiaryIcon name="calendar" />翻看日历<DiaryIcon name="down" :class="{rotated: calendarOpen}" /></button><button v-if="entries.length > 1" @click="pickRandomEntry"><DiaryIcon name="spark" />随机翻一页</button><button v-if="selected !== today" @click="choose(today)">回到今天</button></div>
 			<div v-if="calendarOpen" class="notebook-calendar"><div class="month-control"><button class="icon-button" aria-label="上个月" @click="moveMonth(-1)"><DiaryIcon name="left" /></button><label class="month-picker"><span>{{ monthDate.getFullYear() }} 年 {{ monthDate.getMonth() + 1 }} 月</span><input aria-label="选择年月" type="month" :value="month" :max="today.slice(0, 7)" min="1970-01" @change="setMonth(($event.target as HTMLInputElement).value)" /></label><button class="icon-button" aria-label="下个月" :disabled="month >= today.slice(0, 7)" @click="moveMonth(1)"><DiaryIcon name="right" /></button></div><div class="calendar-grid week"><span v-for="w in ['日','一','二','三','四','五','六']" :key="w">{{ w }}</span></div><div class="calendar-grid"><template v-for="(date, i) in calendarDays" :key="date || i"><span v-if="!date"></span><button v-else class="calendar-day" :class="{chosen: selected === date, 'is-today': today === date, written: !!byDate[date]}" :disabled="date > today" :aria-label="`${date}${byDate[date] ? '，Nori心情' + byDate[date].mood : '，未写日记'}`" :aria-pressed="selected === date" @click="choose(date)"><span>{{ Number(date.slice(-2)) }}</span><i v-if="byDate[date]" :class="moodClass(byDate[date].mood)"></i><i v-else-if="pendingDates.includes(date)" class="pending-dot"></i></button></template></div><div class="calendar-legend"><span v-for="m in DIARY_MOODS" :key="m"><i :class="moodClass(m)"></i>{{ m }}</span></div><div class="calendar-summary"><span>这个月，留下了 <b>{{ monthEntries.length }}</b> 篇日记</span><button @click="reviewOpen = true">本月回顾<DiaryIcon name="right" /></button></div></div>
 			<button v-if="anniversaryEntry && anniversaryEntry.date !== selected" class="memory-day" @click="choose(anniversaryEntry.date)"><DiaryIcon name="book" /><span><small>那年今天</small>{{ anniversaryEntry.content.slice(0, 50) }}…</span><DiaryIcon name="right" /></button>
 		</template>
@@ -38,7 +38,7 @@ import {useDiary, type DiaryConfig} from "../composables/useDiary"
 import {getStorageDir, writeFile} from "../services/chat"
 import {buildDiaryMd, clearDiary, deleteDiaryEntry, diaryDay, diaryHealth, diaryEntryToken, DIARY_MOODS, discardDiaryDraft, exportDiaryJson, importDiaryJson, previewDiaryImport, shiftDiaryDay, updateDiaryEntry, type DiaryEntry, type DiaryImport, type DiaryResult} from "../services/nori-diary"
 const props = defineProps<{config: DiaryConfig; chatBusy: boolean}>()
-const emit = defineEmits<{notify: [message: string]; discuss: [date: string]}>()
+const emit = defineEmits<{notify: [message: string]; discuss: [date: string]; radio: [payload: {title: string; summary: string}]}>()
 const {entries, today, selected, health, pendingDates, source, suppressed, busy, draft, message, error, saveFailed, draftConflict, entry, hasNewMessages, refresh, select, cancel, saveDraft, generate} = useDiary(() => props.config, () => props.chatBusy)
 const view = ref<"read" | "list">("read"), calendarOpen = ref(false), month = ref(today.value.slice(0, 7))
 const searchOpen = ref(false), query = ref(""), favoritesOnly = ref(false), menuOpen = ref(false), entryMenu = ref(false)
@@ -65,6 +65,18 @@ const moodClass = (mood: string) => ({开心: "m-happy", 平静: "m-calm", 孤�
 const emptyTitle = computed(() => busy.value ? "Nori 正在写这一页" : suppressed.value ? "这一页已经删除" : source.value.error ? "先找回这一天的素材" : source.value.userCount ? "这一天，还没写下来" : selected.value === today.value ? "今天的故事，还在继续" : "这一天，留一页空白")
 const emptyDescription = computed(() => suppressed.value ? "你删掉的日记不会自动补回。想再写一遍时，可以主动重新生成。" : source.value.error || (source.value.userCount ? "聊天片段已经备好，写下你们的小小日常吧。" : selected.value === today.value ? "聊过天之后，再来留住今天的一点心情。" : "没有可用的聊天记录，就不替回忆添写故事。"))
 const choose = (date: string) => { select(date); month.value = date.slice(0, 7); view.value = "read"; entryMenu.value = false; noteOpen.value = false }
+const pickRandomEntry = () => {
+	const pool = entries.value.filter(e => e.date !== selected.value)
+	const picked = pool[Math.floor(Math.random() * pool.length)]
+	if (picked) choose(picked.date)
+}
+const sendToRadio = (item: DiaryEntry) => {
+	entryMenu.value = false
+	emit("radio", {
+		title: `${friendlyDate(item.date).replace(/^(?:今天|昨天) · /, "")} · ${item.mood}`,
+		summary: item.content.replace(/\s+/g, " ").trim().slice(0, 560),
+	})
+}
 const setMonth = (value: string) => { if (!/^\d{4}-\d{2}$/.test(value) || value > today.value.slice(0, 7) || value < '1970-01') return; month.value = value; select(entries.value.find(e => e.date.startsWith(value))?.date ?? (value === today.value.slice(0, 7) ? today.value : `${value}-01`)) }
 const moveMonth = (step: number) => { const d = monthDate.value; setMonth(diaryDay(new Date(d.getFullYear(), d.getMonth() + step, 1, 12)).slice(0, 7)) }
 const report = (r: DiaryResult) => { message.value = r.message; error.value = r.code !== "ok"; if (r.code === "ok") { refresh(); window.dispatchEvent(new Event("nori-diary-updated")) } }

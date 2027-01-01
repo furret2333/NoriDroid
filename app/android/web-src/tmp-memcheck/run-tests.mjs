@@ -78,13 +78,6 @@ await build({
 	bundle: true, platform: "neutral", format: "esm", logLevel: "silent",
 	outfile: path.join(root, "tmp-memcheck/framecap-bundle.mjs"),
 })
-// 一键克隆的答题门 (2026-10-01): 判卷规则是纯函数, 必须能单测"容忍标点空格但不许差不多就对"
-await build({
-	absWorkingDir: root,
-	entryPoints: [path.join(root, "src/services/tts/clone-gate.ts")],
-	bundle: true, platform: "neutral", format: "esm", logLevel: "silent",
-	outfile: path.join(root, "tmp-memcheck/clone-gate-bundle.mjs"),
-})
 // 背景音乐 (2026-10-02 用户报「已下载过、重启又显示下载按钮」): "已下载"必须以**磁盘状态**为准,
 // 用假 NoriChat 桥 (bgmStatus/bgmDownload) 就能在 Node 里把这条判据钉死
 await build({
@@ -128,7 +121,8 @@ const chatSvc = await import(pathToFileURL(path.join(root, "tmp-memcheck/chat-bu
 let dispatchSeq = 0
 const dispatch = selection => {
 	const ready = mem.materializeRecall(selection)
-	mem.commitRecall(selection, `legacy-test-${dispatchSeq++}`, ready.ids)
+	mem.recordRecallExposure(selection, ready.ids)
+	mem.reinforceRecall(selection, `legacy-test-${dispatchSeq++}`, ready.ids)
 	return ready.text
 }
 const dispatchedRecall = query => dispatch(mem.selectRecall(query))
@@ -855,22 +849,6 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	restoreNoriChatBridge()
 }
 
-/* ============ T20b 一键克隆答题门 (2026-10-01) ============
- * 判卷是**纯函数**且**只认全等**（先归一化掉空格/标点/全角）—— 这道题是内置音色的解锁条件，
- * 判宽了等于没锁。UI 侧（点开弹窗、答错不许克隆、答对才调桥）由 probe-clone-gate.mjs 在浏览器里验。
- */
-{
-	const cg = await import(pathToFileURL(path.join(root, "tmp-memcheck/clone-gate-bundle.mjs")).href)
-	check("授权题: 正确答案（原样）通过", cg.checkCloneAnswer("水母是水里的月亮") === true)
-	check("授权题: 带空格/句号/书名号也放行", cg.checkCloneAnswer(" 「水母是水里的月亮。」 ") === true)
-	check("授权题: 换行也放行", cg.checkCloneAnswer("水母是水里的\n月亮") === true)
-	check("授权题: 少字/多字一律不通过", cg.checkCloneAnswer("水母是月亮") === false && cg.checkCloneAnswer("水母是水里的月亮呀") === false)
-	check("授权题: 空输入不通过", cg.checkCloneAnswer("") === false && cg.checkCloneAnswer("   ") === false)
-	check("授权题: 近似答案不通过（不许模糊匹配）", cg.checkCloneAnswer("水母是海里的月亮") === false)
-	check("授权题: 题面里写明 8 字", /8 字/.test(cg.CLONE_GATE_QUESTION))
-	check("授权题: 答案正好 8 字（与题面对得上）", cg.normalizeCloneAnswer("水母是水里的月亮").length === 8)
-}
-
 /* ============ T20 专注统计: 汇总计算 + Nori 注入的三个闸门 ============
  * 这是本次唯一能脱离 App.vue 单测的部分 (面板模板与注入调用点测不到)。
  * 重点钉住: 闸门顺序、里程碑只庆祝一次、以及"不该提时绝不提"。
@@ -1167,9 +1145,10 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 
 	/* --- 时间标记只使用原始对话时间，兼容旧摘要 --- */
 	{
-		const fromTs = new Date(2026, 9, 6, 23, 0).getTime()
-		const toTs = new Date(2026, 9, 7, 0, 10).getTime()
-		const known = core.makeSummary("昨晚聊过睡觉。", 2, "known", {fromTs, toTs})
+		const fromTs = Date.parse("2026-10-06T23:00:00+05:30")
+		const toTs = Date.parse("2026-10-07T00:10:00+05:30")
+		const known = core.makeSummary("昨晚聊过睡觉。", 2, "known",
+			{fromTs, toTs, fromUtcOffsetMinutes: 330, toUtcOffsetMinutes: 330})
 		const old = core.makeSummary("以前的对话。", 2, "sum-2-26")
 		const marked = core.buildSummaryBlock([known, old], {timeAware: true})
 		check("T22: 摘要注入保留真实原对话时间范围", marked.includes("2026-10-06 23:00") && marked.includes("2026-10-07 00:10") && marked.includes("原对话发送时间"))
@@ -1182,7 +1161,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		check("T22: 归档中有未知时间时不伪造完整范围", partial.fromTs === undefined && core.buildSummaryBlock([], {metas: [partial], timeAware: true}).includes("原对话时间未记录"))
 		const invalid = {...known, fromTs: NaN, toTs: Infinity}
 		check("T22: 无效摘要时间安全降级", core.buildSummaryBlock([invalid], {timeAware: true}).includes("原对话时间未记录"))
-		const prompt = core.buildSummaryPrompt([{role: "user", content: "明天要出门", ts: fromTs}])
+		const prompt = core.buildSummaryPrompt([{role: "user", content: "明天要出门", ts: fromTs, utcOffsetMinutes: 330}])
 		check("T22: 摘要输入保留发送时间并禁止用它猜测事件时间", prompt.includes("2026-10-06 23:00") && prompt.includes("不代表文中事件发生时间"))
 	}
 
@@ -1752,9 +1731,10 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	mem.reloadMemory()
 	check("T29-A: 前置 — 纠正前旧说法确实会被注入", dispatchedOpening("").includes("小明"),
 		dispatchedOpening(""))
+	const correction = t29fact("我叫小刚")
 	const aRes = await mem.applyLlmMemoryDecision(
-		[t29fact("我叫小刚")],
-		async () => JSON.stringify({memory: [{id: "nm1", text: "我叫小明", event: "DELETE"}]}),
+		[correction],
+		async () => JSON.stringify({memory: [{id: "nm1", text: "我叫小明", event: "DELETE", factIds: [correction.id]}]}),
 	)
 	check("T29-A: 决策 DELETE 被计为 invalidated (不是 deleted)",
 		aRes.invalidated === 1 && aRes.deleted === 0, JSON.stringify(aRes))
@@ -1952,7 +1932,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		createdAt: Date.now() - 30 * DAY, updatedAt: Date.now() - 30 * DAY,
 	})])
 	mem.reloadMemory()
-	check("T29-G: 前置 — 到期目标会被关心", mem.goalCarePrompt().includes("考雅思"))
+	check("T29-G: 前置 — 到期目标会被关心", mem.selectGoalCare()?.prompt.includes("考雅思"))
 	clearTestDisk()
 	seedDisk([mkMem("g29", "考雅思 7 分", {
 		type: "project", importance: 0.85, tags: ["goal"], decayDays: null,
@@ -1961,7 +1941,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 	mem.reloadMemory()
 	mem.invalidateMemory("g29")
 	check("T29-G: 作废的目标不在目标列表里", mem.listGoals().length === 0)
-	check("T29-G: 作废的目标不再触发关心", mem.goalCarePrompt() === "", mem.goalCarePrompt())
+	check("T29-G: 作废的目标不再触发关心", mem.selectGoalCare() === null, mem.selectGoalCare())
 }
 
 /* ============ T30 确定性改口消解 (2026-09-27 实机反馈: 「我想养猫」→「我不想养猫了」两条并存) ============
@@ -1984,11 +1964,12 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		["我想养猫", "我不打算养猫了", "换说法"],
 		["我要去北京", "我不去北京了", "否定词通用性 (第一版就漏了这个)"],
 		["我想学日语", "我不想学日语了", "想学"],
-		["我不想养猫了", "我又想养猫了", "反向回摆"],
+		["我不想养猫了", "我决定养猫了", "明确决定改变长期计划"],
 		["喜欢下雨天", "我不喜欢下雨天了", "偏好族 (原有能力)"],
 		["我喜欢猫", "我讨厌猫", "偏好族"],
 	]
 	const negCases = [
+		["我不想养猫了", "我又想养猫了", "无日期临时改口不作废长期记录，期限见 test-memory-v363"],
 		["我想养猫", "我想养猫了", "同方向 → 交给 merge 合并, 绝不作废"],
 		["我想养猫", "我不想养狗", "宾语不同"],
 		["我想买手机", "我不想买手机壳了", "★ 包含关系不算同一件事 (手机 ⊂ 手机壳)"],
@@ -2563,8 +2544,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		}
 		const call = async (prompt) => {
 			const tss = [...prompt.matchAll(/第(\d+)句/g)].map(m => Number(m[1]))
-			return `[1] 话题：第${tss[0]}句\n===MEM===\n${JSON.stringify({topic: "段",
-				items: [{content: `覆盖 ${Math.min(...tss)}-${Math.max(...tss)}`, type: "fact", importance: 0.5}]})}`
+			return `[1] 话题：第${tss[0]}句\n===MEM===\n${JSON.stringify({topic: "段", items: []})}`
 		}
 		for (let r = 0; r < rounds; r += 1) {
 			push(perRound)
@@ -2579,7 +2559,7 @@ const diskMemories = () => { try { return JSON.parse(files.get("memory.json") ||
 		}
 		await mem.flushMemoryPersist()
 		const disk = JSON.parse(files.get("memory.json") || "{}")
-		const ranges = (disk.blocks ?? []).map(b => [b.fromTs, b.toTs]).sort((x, y) => x[0] - y[0])
+		const ranges = (disk.summaries ?? []).map(b => [b.fromTs, b.toTs]).sort((x, y) => x[0] - y[0])
 		const allTs = []
 		for (let t = ts - rounds * perRound * 1000; t < ts; t += 1000) allTs.push(t)
 		const rawStart = arr.length > 20 ? arr[arr.length - 20].ts : (arr[0]?.ts ?? 0)

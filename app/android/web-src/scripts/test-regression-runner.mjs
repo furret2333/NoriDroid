@@ -8,6 +8,10 @@ import {
 } from "node:fs"
 import {tmpdir} from "node:os"
 import path from "node:path"
+import {appDisplay, captureDisplay, parseArguments, smokeReceipt, stopAvoSmoke} from "./testing/android-device.mjs"
+import {androidJourney} from "./testing/android-ui.mjs"
+import {mainPage} from "./testing/android-webview.mjs"
+import {createCdpReplies} from "./testing/cdp-replies.mjs"
 
 const runner = path.join(import.meta.dirname, "run-regression.mjs")
 const parent = path.resolve(tmpdir())
@@ -15,24 +19,26 @@ const fixtures = []
 const artifactNames = ["chat-bundle-for-tests.mjs", "chat-bundle.mjs", "stage-bundle.mjs", "cosy-models-bundle.mjs", "pomodoro-ui/focus-mobile.png"]
 let passed = 0
 
-function fixture(source = 'console.log("PASS fixture")', timeout) {
+function fixture(source = 'console.log("PASS fixture")', timeout, browser = false) {
 	const root = mkdtempSync(path.join(parent, "nori-regression-selftest-"))
 	assert.equal(path.dirname(root), parent)
 	fixtures.push(root)
 	mkdirSync(path.join(root, "scripts/testing"), {recursive: true})
 	writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n')
 	copyFileSync(runner, path.join(root, "scripts/run-regression.mjs"))
+	copyFileSync(path.join(import.meta.dirname, "testing/edge-path.mjs"), path.join(root, "scripts/testing/edge-path.mjs"))
 	writeFileSync(path.join(root, "scripts/fixture.mjs"), source)
 	const job = {name: "fixture", file: "scripts/fixture.mjs", groups: ["fixture"], ...(timeout ? {timeout} : {})}
-	writeFileSync(path.join(root, "scripts/testing/suites.mjs"), `export const fastSuites=${JSON.stringify([job])};export const uiSuites=[];export const groups=["fixture","unused"];\n`)
+	const browserJobs = browser ? [{...job, browser: true, ports: []}] : []
+	writeFileSync(path.join(root, "scripts/testing/suites.mjs"), `export const fastSuites=${JSON.stringify([job])};export const uiSuites=${JSON.stringify(browserJobs)};export const groups=["fixture","unused"];\n`)
 	return root
 }
 
-function run(root, args = ["--fast"]) {
+function run(root, args = ["--fast"], env = process.env) {
 	const mem = path.join(root, "tmp-memcheck")
 	const before = new Set(existsSync(mem) ? readdirSync(mem) : [])
 	const child = spawnSync(process.execPath, [path.join(root, "scripts/run-regression.mjs"), ...args], {
-		cwd: root, encoding: "utf8", windowsHide: true, timeout: 15000,
+		cwd: root, env, encoding: "utf8", windowsHide: true, timeout: 15000,
 	})
 	if (child.error) throw child.error
 	const files = existsSync(mem) ? readdirSync(mem).filter(name => name.endsWith("-results.txt") && !before.has(name)) : []
@@ -68,6 +74,109 @@ const failed = result => {
 }
 
 try {
+	check("release and WebView smoke targets cannot be interchanged", () => {
+		const args = ["--isolated", "--serial=127.0.0.1:5555", "--apk=" + path.resolve("fixture.apk")]
+		assert.equal(parseArguments(args).webview, false)
+		assert.equal(parseArguments([...args, "--webview", "--reuse"]).reuse, true)
+		assert.throws(() => parseArguments([...args, "--reuse"]), /arguments/)
+		assert.throws(() => parseArguments(["--webview", ...args.slice(1)]), /arguments/)
+		assert.throws(() => parseArguments([args[0], "--serial=unselected", args[2], "--webview"]), /local-virtual/)
+		const smoke = "mCurrentFocus=Window{f u0 com.noridroid.smoke/com.noridroid.MainActivity}"
+		assert.equal(appDisplay(smoke, true), "0")
+		assert.throws(() => appDisplay(smoke), /outside-app/)
+		assert.throws(() => appDisplay(smoke.replace(".smoke/", "/"), true), /outside-app/)
+	})
+	check("smoke reuse needs proof of this exact runner installation", () => {
+		const root = fixture()
+		const verify = (serial = "device", apk = "installed", digest = "first") =>
+			smokeReceipt(root, serial, apk, digest, true)
+		assert.throws(() => verify(), /unknown-smoke-install/)
+		smokeReceipt(root, "device", "installed", "first", false)
+		verify()
+		assert.throws(() => verify("another"), /unknown-smoke-install/)
+		assert.throws(() => verify("device", "reinstalled"), /unknown-smoke-install/)
+		assert.throws(() => verify("device", "installed", "changed"), /unknown-smoke-install/)
+	})
+	// A sequence of system UI observations, including the one immediately
+	// after capture. A re-read before tapping would consume the wrong frame.
+	const tree = (...labels) => labels.map((text, i) =>
+		`<node package="com.noridroid" clickable="true" enabled="true" text="${text}" bounds="[${i * 20},0][${i * 20 + 20},20]"/>`
+	).join("")
+	const feed = "来源状态 · 5 个栏目"
+	const frames = [tree("电台"), tree("关闭电台", "逛逛"), tree("关闭电台", feed), tree(feed, "关闭电台")]
+	const taps = [], captures = []
+	const system = androidJourney({
+		dump() { assert.ok(frames.length); return frames.shift() },
+		tap(x, y) { taps.push([x, y]) },
+		capture() { return "image" },
+	}, new AbortController().signal, (name, image) => captures.push([name, image]))
+	const radio = await system.radio()
+	check("system radio verifies both sides of capture and taps only the latest location", () => {
+		assert.deepEqual(radio, {reportedChannels: 5})
+		assert.deepEqual(taps, [[10, 10], [30, 10], [30, 10]])
+		assert.deepEqual(captures, [["radio", "image"]])
+		assert.equal(frames.length, 0)
+	})
+	frames.push(tree("稍后再说", "稍后再说", "配置文字聊天"))
+	await assert.rejects(system.intro(), /ambiguous-control/)
+	frames.push(tree("稍后再说", "配置文字聊天").replace("<node ", '<node password="true" '))
+	await assert.rejects(system.intro(), /unexpected-private-input/)
+	check("system tests refuse duplicate controls and nonempty private fields before tapping", () => {
+		assert.equal(taps.length, 3)
+	})
+	check("WebView only connects to the main document and the allocated loopback socket", () => {
+		const origin = "https://appassets.androidplatform.net/assets/web/"
+		const page = {type: "page", id: "c10d", url: origin + "index.html", webSocketDebuggerUrl: "ws://localhost:50010/devtools/page/c10d"}
+		const other = {...page, url: origin + "bubble.html"}
+		assert.equal(mainPage([other], 50010), undefined)
+		assert.equal(mainPage([other, page], 50010), "ws://127.0.0.1:50010/devtools/page/c10d")
+		assert.throws(() => mainPage([page, page], 50010), /ambiguous-webview/)
+		assert.throws(() => mainPage([page], 50011), /unexpected-webview-address/)
+		for (const url of ["ws://example.invalid:50010/devtools/page/c10d", "ws://localhost:50010/devtools/page/else",
+			"wss://localhost:50010/devtools/page/c10d", "ws://localhost:50010/devtools/page/c10d?query"]) {
+			assert.throws(() => mainPage([{...page, webSocketDebuggerUrl: url}], 50010), /unexpected-webview-address/)
+		}
+	})
+	const replies = createCdpReplies(2000)
+	const pending = replies.wait(1, "one"), second = replies.wait(2, "two")
+	replies.receive({id: 2, result: 42})
+	replies.receive({id: 2, result: 0})
+	assert.equal(await second, 42)
+	replies.clear(new Error("closed"))
+	await assert.rejects(pending, /closed/)
+	const mainDisplay = "Display: mDisplayId=0 (organized)"
+	const oldDisplay = mainDisplay + "\n  Display: mDisplayId=2 (organized)"
+	const restartFrames = [oldDisplay + "\n  mCurrentFocus=Window{123 u0 com.noridroid.smoke/com.noridroid.MainActivity}", oldDisplay, mainDisplay]
+	const stopped = []
+	await stopAvoSmoke(async (...args) => {
+		if (args[0] === "am") return stopped.push(args)
+		assert.ok(restartFrames.length)
+		return restartFrames.shift()
+	}, new AbortController().signal)
+	check("Avo reuse waits for the old display even after its window loses focus", () => {
+		assert.deepEqual(stopped, [["am", "force-stop", "com.noridroid.smoke"]])
+		assert.equal(restartFrames.length, 0)
+	})
+	check("Android runner binds input and screenshots to the focused Avo display", () => {
+		const windows = [
+			"  Display: mDisplayId=0 (organized)",
+			"  mCurrentFocus=null",
+			"  Display: mDisplayId=2 (organized)",
+			"  mCurrentFocus=Window{123 u0 com.noridroid/com.noridroid.MainActivity}",
+			"  mTopFocusedDisplayId=2",
+		].join("\n")
+		const physical = "4619827551948147201"
+		const info = "mDisplayId=0\nmPrimaryDisplayDevice=Main(local:1)\n" +
+			"mDisplayId=2\nmPrimaryDisplayDevice=Built-in Screen(local:" + physical + ")"
+		assert.equal(appDisplay("mCurrentFocus=Window{123 u0 com.noridroid/.MainActivity}"), "0")
+		assert.equal(appDisplay(windows), "2")
+		assert.equal(captureDisplay(info, appDisplay(windows)), physical)
+		assert.throws(() => appDisplay(windows.replace("FocusedDisplayId=2", "FocusedDisplayId=0")), /outside-app-or-locked/)
+		assert.throws(() => appDisplay(windows.replace("com.noridroid/", "com.android.permissioncontroller/")), /permission-dialog/)
+		assert.throws(() => appDisplay(windows.split("mTopFocused")[0]), /ambiguous-display/)
+		assert.throws(() => captureDisplay(info, "3"), /unknown-capture-display/)
+		assert.throws(() => captureDisplay(info + "\n" + info, "2"), /unknown-capture-display/)
+	})
 	check("list performs no writes and does not acquire a lock", () => {
 		const root = fixture()
 		const result = run(root, ["--fast", "--list"])
@@ -75,6 +184,16 @@ try {
 		assert.match(result.output, /fixture/)
 		assert.equal(existsSync(path.join(root, "tmp-memcheck")), false)
 		assert.equal(result.report, undefined)
+	})
+	check("browser preflight reports a bad EDGE_BIN while listing and fast checks still work", () => {
+		const root = fixture(undefined, undefined, true)
+		const env = {...process.env, EDGE_BIN: path.join(root, "absent browser")}
+		assert.equal(run(root, ["--ui", "--list"], env).status, 0)
+		assert.equal(run(root, ["--fast"], env).status, 0)
+		const result = run(root, ["--ui"], env)
+		failed(result)
+		assert.match(result.output, /EDGE_BIN is not an executable file/)
+		unlocked(root)
 	})
 	for (const [name, args, message] of [
 		["unknown suite", ["--fast", "--suite=missing"], /Unknown suite/],

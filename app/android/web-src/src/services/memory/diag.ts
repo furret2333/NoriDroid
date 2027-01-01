@@ -151,6 +151,7 @@ export interface MemInjectRecord {
 	/** 失败 / 降级原因（空串 = 正常） */
 	note: string
 	recall?: RecallMetrics & {injected: number}
+	goalIncluded?: boolean
 }
 
 const injectRing: MemInjectRecord[] = []

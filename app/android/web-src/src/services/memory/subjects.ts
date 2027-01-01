@@ -7,7 +7,7 @@ const RELATIONS: [string, RegExp][] = [
 	["cat", /猫咪|猫/], ["dog", /狗狗|狗/],
 	["company", /公司/],
 ]
-const PREDICATE = /(?:最)?(?:喜欢|不喜欢|讨厌|爱喝|爱吃|对|叫|名字|姓名|住|生日|过敏|在做|在开发|正在|负责|习惯|每天|喝|吃|养|有|是什么)/
+const PREDICATE = /(?:最)?(?:喜欢|不喜欢|讨厌|爱喝|爱吃|对|叫|名字|姓名|住|生日|过敏|在做|在开发|正在|负责|习惯|每天|喝|吃|养|有(?!趣|意思)|是什么)/
 export interface SubjectHints {self: boolean; roles: string[]; names: string[]}
 
 export const subjectHints = (text: string): SubjectHints => {
@@ -21,7 +21,7 @@ export const subjectHints = (text: string): SubjectHints => {
 	const latin = !/^(?:我|主人|用户|自己)/.test(head) || roles.length ? head.match(/[A-Za-z][A-Za-z0-9_-]{2,}/g) ?? [] : []
 	const names = latin.length ? latin : !/^(?:我|主人|用户|自己)(?!的?(?:朋友|同事))/.test(head) &&
 		(end >= 0 || roles.includes("friend") || roles.includes("colleague")) && /^[\p{L}·]{2,4}$/u.test(named) &&
-		!/(?:什么|怎么|哪里|那个|这个|事情|以前|现在|最近|电影|影片|天气|宠物|名字|姓名|考试|快|要|想|帮|请|能|会|需要)/.test(named) ? [named] : []
+		!/(?:什么|怎么|哪里|那个|这个|事情|以前|现在|最近|电影|影片|游戏|手游|网游|天气|宠物|名字|姓名|考试|快|要|想|帮|请|能|会|需要)/.test(named) ? [named] : []
 	const possessive = /(?:我|主人|用户)(?:的|家)/.test(head)
 	const coordinated = /(?:我|主人|用户)(?:和|与|以及)/.test(head)
 	const self = coordinated || (!roles.length && !names.length && /我|主人|用户|自己/.test(head)) ||
@@ -46,5 +46,6 @@ export const selfQueryFactKey = (query: string): string | null => {
 	if (/^(?:我(?:的)?(?:名字|姓名|称呼)|我(?:叫(?:什么|啥)|是谁)|(?:主人|用户)(?:的)?(?:名字|姓名|称呼|叫什么))/.test(q)) return "self:name"
 	if (/^(?:我(?:的)?(?:家|居住地)(?:在|是|哪|住)|我(?:住哪|住在|居住)|(?:主人|用户)(?:住哪|住在|的居住地))/.test(q) && !/(?:猫|狗|朋友|妈妈|爸爸)/.test(q)) return "self:home"
 	if (/^(?:我(?:的)?生日|(?:主人|用户)(?:的)?生日)/.test(q)) return "self:birthday"
+	if (/^(?:我|主人|用户)(?:的)?最喜欢的?(?:那部)?(?:电影|影片)/.test(q)) return "self:favorite-film"
 	return null
 }

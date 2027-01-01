@@ -1,25 +1,26 @@
 <template>
 	<div class="tts-page">
 		<div class="tts-top">
-			<span class="tts-title">{{ guided ? '新手教程 · 配置语音' : '语音合成' }}</span>
-			<button class="x" @click="emit('close')">✕</button>
+			<span class="tts-title">语音服务</span>
+			<button class="x" aria-label="返回" @click="emit('close')">‹</button>
 		</div>
 		<div class="tts-body">
+			<p v-if="saveFailed" class="hint bad" role="alert">偏好保存失败。<button class="mini" @click="emit('persist')">重试保存</button></p>
 			<div class="tts-sec">
 				<div class="tts-sec-title">开关</div>
 				<div class="field row-inline">
 					<label>启用语音朗读</label>
-					<input type="checkbox" v-model="cfg.ttsEnabled" />
+					<input type="checkbox" v-model="cfg.ttsEnabled" @change="emit('persist')" />
 				</div>
 				<div class="field">
 					<label>提供商</label>
 					<div class="voice-pick">
-						<select v-model="cfg.ttsProvider">
+						<select v-model="cfg.ttsProvider" @change="emit('persist')">
 							<option value="fish">Fish Audio</option>
-							<option value="cosyvoice">千问 CosyVoice</option>
+							<option value="cosyvoice">千问语音 / CosyVoice</option>
 						</select>
 					</div>
-					<div class="hint">切换后各自配置独立保存, 互不影响</div>
+					<div class="hint">偏好自动保存。请单独保存地址和密钥，试听将使用当前填写的连接，可能计费。</div>
 				</div>
 				<div class="field">
 					<label>朗读音量 {{ Math.round((Number(cfg.ttsVolume) || 0) * 100) }}%（应用内，不影响系统音量）</label>
@@ -34,11 +35,11 @@
 				<div class="tts-sec-title">账户配置</div>
 				<div class="field">
 					<label>Fish Audio API Key</label>
-					<input v-model="cfg.ttsApiKey" type="text" autocomplete="off" spellcheck="false" placeholder="在 fish.audio 控制台获取 (sk-...)" />
+					<SecretInput v-model="model.connection.ttsApiKey" label="Fish Audio API Key" placeholder="在 fish.audio 控制台获取 (sk-...)" />
 				</div>
 				<div class="field">
 					<label>API Base URL</label>
-					<input v-model="cfg.ttsBaseUrl" type="text" autocomplete="off" spellcheck="false" />
+					<input v-model="model.connection.ttsBaseUrl" type="text" autocomplete="off" spellcheck="false" />
 				</div>
 			</div>
 
@@ -58,25 +59,25 @@
 				</div>
 				<div class="field">
 					<label>模型</label>
-					<select v-model="cfg.ttsModel">
+					<select v-model="cfg.ttsModel" @change="emit('persist')">
 						<option v-for="md in FISH_MODELS" :key="md" :value="md">{{ md }}</option>
 					</select>
 				</div>
 				<div class="field">
 					<label>音频格式</label>
-					<select v-model="cfg.ttsFormat">
+					<select v-model="cfg.ttsFormat" @change="emit('persist')">
 						<option v-for="f in FISH_FORMATS" :key="f" :value="f">{{ f }}</option>
 					</select>
 					<div class="hint">mp3 兼容性最好; pcm 延迟最低</div>
 				</div>
 				<div class="field">
 					<label>分块长度 {{ cfg.ttsChunkLength }}</label>
-					<input type="range" min="100" max="500" step="50" v-model.number="cfg.ttsChunkLength" />
+					<input type="range" min="100" max="500" step="50" v-model.number="cfg.ttsChunkLength" @change="emit('persist')" />
 					<div class="hint">越小首音越快、块数越多</div>
 				</div>
 				<div class="field">
 					<label>延迟模式</label>
-					<select v-model="cfg.ttsLatency">
+					<select v-model="cfg.ttsLatency" @change="emit('persist')">
 						<option v-for="l in FISH_LATENCIES" :key="l" :value="l">{{ l }}</option>
 					</select>
 				</div>
@@ -85,35 +86,39 @@
 
 			<template v-else>
 			<div class="tts-sec">
-				<div class="tts-sec-title">千问 CosyVoice 配置</div>
+				<div class="tts-sec-title">千问语音 / CosyVoice 配置</div>
 				<div class="field">
 					<label>千问/百炼 API Key</label>
-					<input v-model="cfg.cosyApiKey" type="text" autocomplete="off" spellcheck="false" placeholder="在百炼控制台获取 (sk-...)" />
+					<SecretInput v-model="model.connection.cosyApiKey" label="千问 API Key" placeholder="在百炼控制台获取 (sk-...)" />
 				</div>
 				<div class="field">
 					<label>API Base URL</label>
-					<input v-model="cfg.cosyBaseUrl" type="text" autocomplete="off" spellcheck="false" placeholder="https://dashscope.aliyuncs.com 或北京专属域名" />
+					<input v-model="model.connection.cosyBaseUrl" type="text" autocomplete="off" spellcheck="false" placeholder="https://dashscope.aliyuncs.com 或北京专属域名" />
 				</div>
 				<div class="field">
 					<label>模型</label>
-					<select v-model="cfg.cosyModel">
-						<option v-for="md in COSY_MODELS" :key="md" :value="md">{{ md }}</option>
+					<select aria-label="千问语音模型" :value="cfg.cosyModel" @change="model.selectCosyModel(($event.target as HTMLSelectElement).value)">
+						<option v-for="md in COSY_MODELS" :key="md" :value="md">{{ md === QWEN4 ? "千问 4 · " + md : md }}</option>
 					</select>
 				</div>
 				<div class="field">
 					<label>音色</label>
 					<div class="voice-pick">
-						<select v-model="cfg.cosyVoice">
-							<option v-if="!cfg.cosyCloneVoices.length" value="">暂无克隆音色，先克隆一个</option>
-							<option v-for="v in cfg.cosyCloneVoices" :key="v.id" :value="v.id">{{ v.model ? `${v.model} · ${v.id}` : v.id }}{{ v.model && v.model !== cfg.cosyModel ? "（当前模型不可用）" : "" }}</option>
+						<select v-model="cfg.cosyVoice" aria-label="千问音色">
+							<optgroup v-if="cfg.cosyModel === QWEN4" label="千问 4 · 系统音色">
+								<option v-for="(name, id) in QWEN4_VOICES" :key="id" :value="id">{{ name }}</option>
+							</optgroup>
+							<option v-else-if="!cfg.cosyCloneVoices.length" value="">暂无克隆音色，先克隆一个</option>
+							<option v-for="v in cfg.cosyCloneVoices" :key="v.id" :value="v.id" :disabled="!!v.model && v.model !== cfg.cosyModel">{{ v.model ? `${v.model} · ${v.id}` : v.id }}{{ v.model && v.model !== cfg.cosyModel ? "（当前模型不可用）" : "" }}</option>
 						</select>
 					</div>
 					<input v-model="cfg.cosyVoice" type="text" autocomplete="off" spellcheck="false" placeholder="或手动输入音色 id" />
+					<div v-if="cfg.cosyModel === QWEN4" class="hint">使用百炼北京地域的密钥和服务地址。系统音色可直接试听，也可使用为千问 4 复刻的音色。</div>
 					<div v-if="model.cosyVoiceHint" class="hint bad">{{ model.cosyVoiceHint }}</div>
 				</div>
 				<div class="field">
 					<label>语速 {{ Number(cfg.cosyRate).toFixed(1) }}x</label>
-					<input type="range" min="0.5" max="2" step="0.1" v-model.number="cfg.cosyRate" />
+					<input type="range" min="0.5" max="2" step="0.1" v-model.number="cfg.cosyRate" @change="emit('persist')" />
 				</div>
 				<div class="tts-sec-title">声音克隆</div>
 				<div class="field">
@@ -123,14 +128,14 @@
 				<!-- 一键克隆（2026-10-01）: 参考音频**联网下载**（不再打进 APK），省掉"自己找一段 10~20 秒干音"这一步 -->
 				<div class="field">
 					<label>一键克隆（预设参考音频）</label>
-					<button class="btn ripple primary" :disabled="model.cloneCreating" @click="emit('openCloneGate')">
-						{{ model.cloneCreating ? "下载/创建中…" : "一键克隆预设音色" }}
+					<button class="btn ripple primary" :disabled="!!model.cloneCreating || model.clonePicking" @click="model.doCreateClone('preset')">
+						{{ model.cloneCreating === "preset" ? "正在克隆预设音色…" : "一键克隆预设音色" }}
 					</button>
-					<div class="hint">点按钮后会先**联网下载**一段 12.5 秒的参考音频（首次约 3.4MB，之后走本地缓存），再由千问创建音色；需先答对「模型授权验证」的问题。⚠ 下载源在国内可能直连不了，**可能需要魔法**。</div>
+					<div class="hint">首次使用会联网下载 12.5 秒的参考音频（约 3.4 MB），之后使用本地缓存。点击后会将参考音频上传给千问创建音色。</div>
 				</div>
 				<div class="btn-row">
-					<button class="btn ripple" :disabled="model.clonePicking" @click="model.doPickVoice">{{ model.clonePicking ? "选择中…" : (model.cloneFileName || "选择音频文件") }}</button>
-					<button class="btn ripple primary" :disabled="!model.cloneFileName || model.cloneCreating" @click="model.doCreateClone">{{ model.cloneCreating ? "创建中…" : "创建克隆音色" }}</button>
+					<button class="btn ripple" :disabled="model.clonePicking || !!model.cloneCreating" @click="model.doPickVoice">{{ model.clonePicking ? "选择中…" : (model.cloneFileName || "选择音频文件") }}</button>
+					<button class="btn ripple primary" :disabled="!model.cloneFileName || !!model.cloneCreating || model.clonePicking" @click="model.doCreateClone('file')">{{ model.cloneCreating === "file" ? "创建中…" : "创建克隆音色" }}</button>
 				</div>
 				<div class="hint">建议音频：10~20 秒，≤10MB，WAV/MP3/M4A，无背景音乐</div>
 				<div v-if="model.cloneFileName" class="hint">已选: {{ model.cloneFileName }}{{ model.cloneFileSize ? ` (${model.fmtSize(model.cloneFileSize)})` : "" }}</div>
@@ -139,7 +144,7 @@
 				<div class="tts-sec-title">余额查询</div>
 				<div class="bal-grid">
 					<div class="bal-item">
-						<div class="bal-name">千问 CosyVoice</div>
+						<div class="bal-name">千问语音 / CosyVoice</div>
 						<div class="bal-value" :class="{loading: model.balCosyLoading}">{{ model.balCosyLoading ? "查询中…" : (model.balCosy || "未查询") }}</div>
 					</div>
 					<div class="bal-item">
@@ -182,8 +187,8 @@
 					<button class="btn ripple" :disabled="model.ttsTesting" @click="model.doTestTTS">{{ model.ttsTesting ? "测试中…" : "测试并试听" }}</button>
 					<button class="btn ripple" v-if="speaking" @click="emit('stop')">停止朗读</button>
 				</div>
-				<p v-if="guideError" role="alert" class="hint bad">{{ guideError }}</p>
-				<button class="btn ripple primary" @click="emit('save')">{{ guided ? '保存语音并继续' : '保存设置' }}</button>
+				<div role="status" class="hint">{{ model.saveMessage || (model.dirty ? '已填写 · 语音连接尚未保存' : '') }}</div>
+				<button class="btn ripple primary" @click="model.save">{{ model.saveMessage === '✓ 已保存' ? model.saveMessage : '保存语音连接' }}</button>
 				<div v-if="model.ttsMsg" class="hint" :class="{ok: model.ttsMsgOk, bad: !model.ttsMsgOk}">{{ model.ttsMsg }}</div>
 			</div>
 		</div>
@@ -191,18 +196,17 @@
 </template>
 
 <script setup lang="ts">
+import SecretInput from "./SecretInput.vue"
 import type {AppSettings} from "../composables/useAppSettings"
 import type {VoiceSettingsModel} from "../composables/useVoiceSettings"
 import {FISH_MODELS, FISH_FORMATS, FISH_LATENCIES} from "../services/tts/fishaudio"
-import {COSY_MODELS} from "../services/tts/cosyvoice"
+import {COSY_MODELS, QWEN4, QWEN4_VOICES} from "../services/tts/cosy-models"
 
-defineProps<{cfg: AppSettings; model: VoiceSettingsModel; speaking: boolean; guided?: boolean; guideError?: string}>()
+defineProps<{cfg: AppSettings; model: VoiceSettingsModel; speaking: boolean; saveFailed: boolean}>()
 const emit = defineEmits<{
 	close: []
 	volumeChange: []
 	persist: []
-	openCloneGate: []
-	save: []
 	stop: []
 }>()
 </script>

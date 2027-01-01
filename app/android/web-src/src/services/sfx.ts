@@ -32,7 +32,7 @@ export const setSfxVolume = (v: number): void => {
 }
 
 /** 当前音效音量 (0~1)。给合成音 (petAudio) 复用同一套设置, 避免出现第二个"音效音量" */
-export const getSfxVolume = (): number => volume
+export const getSfxVolume = (): number => held ? 0 : volume
 
 export interface SfxStatus {
 	/** 原生桥回答了吗 (false = 桌面浏览器 / 老壳: 无从判断, 按"能放"处理) */
@@ -83,9 +83,15 @@ export const readSfxStatus = (): SfxStatus => {
 	return {known: false, ready: false, done: 0, total: SFX_TOTAL, missing: []}
 }
 
+let held = false
+export const setSfxHeld = (value: boolean): void => {
+	held = value
+	if (held) for (const audio of cache.values()) audio.pause()
+}
+
 /** 播放 /sfx-local/ 下的音效 (传绝对路径, 如 "/sfx-local/button_click.m4a") */
 export const playSfxFile = (path: string): void => {
-	if (volume <= 0) return
+	if (held || volume <= 0) return
 	const st = readSfxStatus()
 	if (st.known && !st.ready) {
 		// 未下载: 静默跳过。**不是错误** —— 只是还没下, 所以不给 error 级日志, 也不弹提示

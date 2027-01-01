@@ -8,7 +8,7 @@ const root = path.resolve(import.meta.dirname, "..")
 const output = mkdtempSync(path.join(root, "tmp-memcheck/_v363-"))
 const pkg = readdirSync(path.join(root, "node_modules/.pnpm")).find(x => x.startsWith("esbuild@"))
 const {build} = await import(pathToFileURL(path.join(root, "node_modules/.pnpm", pkg, "node_modules/esbuild/lib/main.js")))
-await build({stdin: {contents: 'export * from "./src/services/memory/index"; export * from "./src/services/memory/context"; export * from "./src/services/memory/core"; export * from "./src/services/memory/evidence"; export * from "./src/services/memory/lifecycle"; export * from "./src/services/memory/profile"; export * from "./src/services/chat";', resolveDir: root},
+await build({stdin: {contents: 'export * from "./src/services/memory/index"; export * from "./src/services/memory/context"; export * from "./src/services/memory/core"; export * from "./src/services/memory/evidence"; export * from "./src/services/memory/lifecycle"; export * from "./src/services/memory/profile"; export * from "./src/services/memory/goals"; export * from "./src/services/chat"; export * from "./src/services/chat/memoryWork"; export * from "./src/services/chat/organizeHistory";', resolveDir: root},
   outfile: path.join(output, "test.mjs"), bundle: true, platform: "neutral", format: "esm", plugins: [{name: "raw", setup(b) {
     b.onResolve({filter: /\?raw$/}, a => ({path: path.resolve(a.resolveDir, a.path.slice(0, -4)), namespace: "raw"}))
     b.onLoad({filter: /./, namespace: "raw"}, a => ({loader: "text", contents: readFileSync(a.path, "utf8")}))
@@ -29,6 +29,715 @@ async function test(name, fn) {
   catch (e) {failed++; console.error(`FAIL ${name}: ${e.stack}`)}
   finally {await m.flushMemoryPersist(); m.__resetMemorySessionForTest(); m.flushChatPersist()}
 }
+
+const atMidnight = async run => {
+  const previous = Date.now
+  let now = Date.parse("2026-12-13T23:57:00+08:00")
+  Date.now = () => now
+  const user = (content, id, delta = 0) => ({role: "user", id, ts: now + delta, utcOffsetMinutes: 480, content})
+  try {await run(user, ms => {now += ms})} finally {Date.now = previous}
+}
+
+for (const explicit of [false, true]) await test("overnight correction respects the user's time scope, explicit=" + explicit,
+  m => atMidnight(async (user, tick) => {
+    tick(-3 * 86400000) // Thursday, in the source timezone.
+    const old = user("我这周不想去游泳。", "week", -2000)
+    const change = user(explicit ? "我今天想去游泳了。" : "我改变主意了，我还是想去游泳了。", "change", -1000)
+    const q = "聊聊游泳吧"
+    const ask = () => user(q, "ask")
+    const sent = rows => m.memoryChatOptions(m.selectRecall(q, rows), [...rows, ask()], false)
+      .prepareMessages().map(row => row.content).join("\n")
+    const check = text => {
+      if (explicit) {
+        assert.match(text, /这周不想去游泳/)
+        assert.doesNotMatch(text, /今天想去游泳/)
+      } else {
+        assert.doesNotMatch(text, /不想去游泳/)
+        assert.match(text, /还是想去游泳/)
+      }
+    }
+    const rows = [old, change]
+    assert.doesNotMatch(sent(rows), /这周不想去游泳/)
+    tick(180000)
+    check(sent(rows))
+    m.addMemoriesFromText(old.content, old)
+    const queued = m.selectRecall(q)
+    check(sent(rows))
+    m.addMemoriesFromText(change.content, change)
+    await m.flushMemoryPersist()
+    m.__resetMemorySessionForTest()
+    m.reloadMemory()
+    check(m.recallForQuery(q))
+    check(m.openingMemoryBlock(q))
+    if (!explicit) assert.doesNotMatch(m.materializeRecall(queued).text, /不想去游泳/)
+    let inspected
+    await m.selectRecallSmart(q, async prompt => {inspected = prompt; return "[]"})
+    check(inspected)
+    tick(3 * 86400000)
+    assert.doesNotMatch(m.recallForQuery(q), /游泳/)
+  }))
+
+await test("budgeted recall uses the original window even when only the correction is stored", m => atMidnight(async (user, tick) => {
+  tick(-3 * 86400000)
+  const old = user("我这周不想去游泳。", "week", -2000)
+  const change = user("我还是想去游泳了。", "later", -1000)
+  m.addMemoriesFromText(change.content, change)
+  await m.flushMemoryPersist()
+  tick(180000)
+  const turns = [old, change, ...Array.from({length:6}, (_, i) => user("闲聊", "extra-" + i))]
+  const query = "聊聊游泳吧"
+  const local = await m.selectRecallWithinBudget(query, null, 500, undefined, turns)
+  assert.ok(local.ranked.some(r => r.item.content.includes("还是想去游泳")))
+  let inspected
+  await m.selectRecallWithinBudget(query, async prompt => {inspected = prompt; return "[]"}, 500, undefined, turns)
+  assert.match(inspected, /还是想去游泳/)
+  assert.doesNotMatch(inspected, /不想去游泳|闲聊/)
+}))
+
+await test("a revised journal turn can invalidate a queued wish without sending either version of the edit", m => atMidnight(async user => {
+  const first = user("我这周不想去游泳。", "week", -2000)
+  const original = user("我喜欢喝红茶。", "edited", -1000)
+  const ask = user("聊聊游泳吧", "ask")
+  m.addMemoriesFromText(first.content, first)
+  const request = m.memoryChatOptions(m.selectRecall(ask.content), [first, original, ask], false)
+  assert.ok(m.acceptChatMessage({...original, content: "我还是想去游泳了。", revision: 1}))
+  const sent = request.prepareMessages()
+  assert.equal(sent.at(-1), ask)
+  assert.doesNotMatch(JSON.stringify(sent), /不想去游泳|还是想去游泳|喝红茶/)
+}))
+
+await test("T30-A undated change without a prior deadline expires at source midnight and retains the lasting plan", m => atMidnight(async (user, tick) => {
+  const earlier = Date.now() - 86400000
+  const plan = item("cat-plan", "我不想养猫了", {createdAt: earlier, updatedAt: earlier})
+  seed([plan])
+  m.reloadMemory()
+  const wish = user("我又想养猫了。", "cat-wish")
+  assert.equal(m.addMemoriesFromText(wish.content, wish), 1)
+  const queued = m.selectRecall("养猫")
+  assert.match(m.materializeRecall(queued).text, /我又想养猫了/)
+  await m.flushMemoryPersist()
+  m.__resetMemorySessionForTest()
+  m.reloadMemory()
+  const planRetained = () => {
+    const active = m.listAll().memories.find(row => row.id === plan.id)
+    assert.equal(active?.content, plan.content)
+    assert.ok(!active.invalidAt && !active.fadedAt)
+  }
+  planRetained()
+  tick(179999) // 23:59:59.999 in the original +08:00 timezone.
+  assert.match(m.materializeRecall(queued).text, /我又想养猫了/)
+  tick(1)
+  assert.doesNotMatch(m.materializeRecall(queued).text, /我又想养猫了/)
+  const current = m.recallForQuery("养猫")
+  assert.doesNotMatch(current, /我又想养猫了/)
+  assert.match(current, /我不想养猫了/)
+  planRetained()
+}))
+
+await test("an undated correction follows the previous absolute deadline without restarting it", m => atMidnight(async (user, tick) => {
+  const q = "遛狗"
+  const earlier = user("我最近不想遛狗。", "earlier", -6 * 86400000)
+  const changed = user("我还是想遛狗了。", "changed", -100)
+  const rows = [earlier, changed]
+  const records = [...rows, ...Array.from({length:20}, (_, i) => m.createChatMessage("assistant", "最近的对话", Date.now() + i))]
+  assert.ok(await m.summarizeIfNeeded(records, async () => JSON.stringify({summary:[
+    {refs:[1], text:"用户近期不打算遛狗。"}, {refs:[2], text:"用户后来决定遛狗。"}], items:[]}), true, true))
+  await m.flushMemoryPersist()
+  m.reloadMemory()
+  tick(180000)
+  assert.match(m.summaryBlock(), /后来决定遛狗/)
+  assert.doesNotMatch(m.summaryBlock(), /不打算遛狗/)
+  assert.match(m.recallForQuery(q), /还是想遛狗/)
+  tick(86400000 - 180000)
+  assert.doesNotMatch(m.summaryBlock() + m.recallForQuery(q), /遛狗/)
+}))
+
+await test("a rolling deadline reached before midnight cannot reactivate a last-minute correction", m => atMidnight(async (user, tick) => {
+  tick(-12 * 3600000)
+  const rows = [user("我最近不想爬山。", "week", -7 * 86400000 + 30000), user("我还是想爬山了。", "later")]
+  for (const row of rows) m.addMemoriesFromText(row.content, row)
+  assert.match(m.recallForQuery("爬山"), /还是想爬山/)
+  tick(30000)
+  assert.deepEqual(m.prepareChatMemory(m.selectRecall("爬山"), rows, [], undefined, false, false).history, [])
+  assert.doesNotMatch(m.recallForQuery("爬山"), /爬山/)
+}))
+
+await test("summary-only citations retain an undated correction after the chat prefix is gone", m => atMidnight(async (user, tick) => {
+  tick(-3 * 86400000)
+  const history = [user("我这周不想去游泳。", "week", -100), user("我还是想去游泳。", "later"),
+    ...Array.from({length:20}, (_, i) => m.createChatMessage("assistant", "接着聊", Date.now() + i))]
+  assert.ok(await m.summarizeIfNeeded(history, async () => "[1] 用户这周不想去游泳。\n[2] 用户后来想去游泳。",
+    false, true))
+  await m.flushMemoryPersist()
+  m.__resetMemorySessionForTest()
+  m.reloadMemory()
+  assert.equal(m.listAll().memories.length, 0)
+  tick(180000)
+  assert.match(m.summaryBlock(), /后来想去游泳/)
+  assert.doesNotMatch(m.summaryBlock(), /不想去游泳/)
+  tick(3 * 86400000)
+  assert.doesNotMatch(m.summaryBlock(), /游泳/)
+}))
+
+await test("fatigue expires without removing an independent colloquial preference or reversing its polarity", m => atMidnight(async (user, tick) => {
+  const source = user("我今天很累。我不喜欢吃青椒呀。我喜欢《走呀》。", "mixed")
+  const history = [source, ...Array.from({length:20}, (_, i) => m.createChatMessage("assistant", "接着聊", Date.now() + i))]
+  const text = "用户今天很累。用户不喜欢吃青椒。用户喜欢吃青椒。用户喜欢《走》。用户喜欢《走呀》。"
+  assert.ok(await m.summarizeIfNeeded(history, async () => JSON.stringify({summary:[{refs:[1], text}], items:[]}), true, true))
+  await m.flushMemoryPersist()
+  m.reloadMemory()
+  assert.match(m.summaryBlock(), /今天很累/)
+  tick(180000)
+  assert.match(m.summaryBlock(), /不喜欢吃青椒/)
+  assert.match(m.summaryBlock(), /喜欢《走呀》/)
+  assert.doesNotMatch(m.summaryBlock(), /今天很累|用户喜欢吃青椒|喜欢《走》/)
+  for (const state of ["很累", "有点累", "好累", "累了", "很想散步"]) {
+    const rows = [{...source, content: "我今天" + state + "。"}]
+    assert.deepEqual(m.prepareChatMemory(m.selectRecall("近况"), rows, [], undefined, false, false).history, [], state)
+  }
+}))
+
+await test("a paraphrased preference must preserve polarity, object and speaker to outlive a mixed citation", m => atMidnight(async (user, tick) => {
+  const source = user("我今天不想喝咖啡。我喜欢练字。我不喜欢香菜。", "mixed")
+  const history = [source, ...Array.from({length:20}, (_, i) => m.createChatMessage("assistant", "接着聊", Date.now() + i))]
+  const text = "用户今天不想喝咖啡。用户平时喜欢练字。主人平常不喜欢香菜。用户喜欢香菜。朋友喜欢练字。用户喜欢练字帖。"
+  assert.ok(await m.summarizeIfNeeded(history, async () => JSON.stringify({summary:[{refs:[1], text}], items:[]}), true, true))
+  await m.flushMemoryPersist()
+  m.reloadMemory()
+  tick(180000)
+  assert.match(m.summaryBlock(), /用户平时喜欢练字/)
+  assert.match(m.summaryBlock(), /主人平常不喜欢香菜/)
+  assert.doesNotMatch(m.summaryBlock(), /咖啡|用户喜欢香菜|朋友|字帖/)
+  assert.equal(m.listAll().summaries[0].content, text)
+}))
+
+await test("a change of mind applies to pending requests, recent turns, smart candidates and opening", m => atMidnight(async (user, tick) => {
+  const q = "聊聊咖啡"
+  const save = async row => {m.addMemoriesFromText(row.content, row); await m.flushMemoryPersist()}
+  const before = user("我今天不想喝咖啡。", "before")
+  await save(user("我喜欢咖啡。", "taste", -100))
+  await save(before)
+  const queued = m.selectRecall(q)
+  assert.match(m.materializeRecall(queued).text, /不想喝咖啡/)
+  tick(100)
+  const later = user("我今天想喝咖啡了。", "later")
+  let rerank = ""
+  await m.selectRecallSmart(later.content, async prompt => {rerank = prompt; return "[]"})
+  assert.doesNotMatch(rerank, /我今天不想喝咖啡/)
+  const system = {role: "system", content: "测试", ts: 0}
+  const picture = {...later, parts: [{type: "text", text: later.content}]}
+  const sent = m.memoryChatOptions(queued, [system, before, picture], false).prepareMessages()
+  assert.equal(sent.at(-1), picture)
+  assert.equal(sent[0], system)
+  assert.doesNotMatch(JSON.stringify(sent), /不想喝咖啡/)
+  for (const content of ["朋友说我今天想喝咖啡了。", "“我今天想喝咖啡了。”", "我今天想喝咖啡吗？", "我今天想喝咖啡牛奶。"]) {
+    assert.match(m.materializeRecall(queued, 1800, [{...later, content}]).text, /不想喝咖啡/)
+  }
+  for (const extra of [{origin: "touch"}, {role: "assistant"}, {ts: Date.now() + 10}]) {
+    assert.match(m.materializeRecall(queued, 1800, [{...later, ...extra}]).text, /不想喝咖啡/)
+  }
+  await save(later)
+  m.reloadMemory()
+  assert.doesNotMatch(m.materializeRecall(queued).text, /不想喝咖啡/)
+  assert.doesNotMatch(m.openingMemoryBlock(q), /不想喝咖啡/)
+  assert.match(m.recallForQuery(q), /想喝咖啡了/)
+  let inspected
+  await m.selectRecallSmart(q, async prompt => {inspected = prompt; return "[]"})
+  assert.match(inspected, /想喝咖啡了/)
+  assert.doesNotMatch(inspected, /不想喝咖啡/)
+  tick(200)
+  await save(user(before.content, "again"))
+  assert.match(m.recallForQuery(q), /不想喝咖啡/)
+  assert.doesNotMatch(m.recallForQuery(q), /我今天想喝咖啡了/)
+  tick(180000)
+  assert.doesNotMatch(m.recallForQuery(q), /今天/)
+  assert.match(m.recallForQuery(q), /喜欢咖啡/)
+}))
+
+await test("same-source corrections follow clause order while distinct simultaneous claims stay uncertain", m => atMidnight(async (user, tick) => {
+  const q = "出门"
+  const single = user("我今天想出门。我今天不想出门。", "same")
+  m.addMemoriesFromText(single.content, single)
+  await m.flushMemoryPersist()
+  m.reloadMemory()
+  assert.match(m.recallForQuery(q), /今天不想出门/)
+  assert.doesNotMatch(m.recallForQuery(q), /今天想出门/)
+  const payload = [single, user(q, "ask")]
+  const sent = m.memoryChatOptions(m.selectRecall(q), payload, false).prepareMessages()
+  assert.doesNotMatch(JSON.stringify(sent), /今天想出门/)
+  tick(100)
+  for (const row of [user("我今天想出门。", "one"), user("我今天不想出门。", "two")]) {
+    m.addMemoriesFromText(row.content, row)
+  }
+  await m.flushMemoryPersist()
+  m.reloadMemory()
+  assert.doesNotMatch(m.recallForQuery(q), /今天/)
+}))
+
+await test("temporary wording keeps its full scope, with no factual entry for questions or recollections", m => atMidnight(async (user, tick) => {
+  for (const line of ["我今天想知道怎么做饭。", "我今天想问一下天气。", "我今天想起了童年。", "我最近想了想还是算了。"]) {
+    assert.deepEqual(m.extractMemories(line), [], line)
+  }
+  assert.ok(m.extractMemories("我最近喜欢上喝乌龙茶。").some(it => it.content.includes("乌龙茶")))
+  const row = user("这两天我不想出门。", "two-days")
+  m.addMemoriesFromText(row.content, row)
+  assert.match(m.recallForQuery("出门"), /这两天我不想出门/)
+  tick(86400000)
+  assert.match(m.recallForQuery("出门"), /这两天我不想出门/)
+  tick(180000)
+  assert.doesNotMatch(m.recallForQuery("出门"), /不想出门/)
+}))
+
+await test("expired context is removed from the dispatch copy only, including legacy summaries, archives and topics", m => atMidnight(async (user, tick) => {
+  const source = user("我今天不想喝咖啡。我喜欢看《海，岸》。", "mixed")
+  const range = {fromTs: source.ts, toTs: source.ts, fromUtcOffsetMinutes: 480, toUtcOffsetMinutes: 480, createdAt: source.ts, msgCount: 1}
+  const summary = {...range, id: "old-summary", content: "用户今天不想喝咖啡。用户喜欢看《海，岸》。"}
+  seed([], {summaries: [summary], meta: [{...summary, id: "meta-old", content: "〔摘要归档：旧〕主人这周不想爬山。用户喜欢画画。"}],
+    blocks: [{...range, id: "coffee", topic: "今天不想喝咖啡", summary: summary.content, itemIds: []}]})
+  tick(180000)
+  const q = user("聊点别的吧", "q")
+  const payload = [source, q]
+  for (const aware of [true, false]) {
+    const sent = m.memoryChatOptions(m.selectRecall(q.content), payload, aware).prepareMessages()
+    assert.doesNotMatch(JSON.stringify(sent), /不想喝咖啡|不想爬山/)
+    assert.match(sent.filter(x => x.role === "system").map(x => x.content).join(""), /喜欢看《海，岸》/)
+    assert.match(sent.filter(x => x.role === "user").map(x => x.content).join(""), /喜欢看《海，岸》/)
+  }
+  assert.match(source.content, /不想喝咖啡/)
+  assert.match(m.listAll().summaries[0].content, /不想喝咖啡/)
+}))
+
+await test("default history trimming and reload keep only current wishes in the final bridge payload", m => atMidnight(async (user, tick) => {
+  const settings = {...m.DEFAULT_SETTINGS, baseUrl: "https://example.invalid", apiKey: "fixture", model: "fixture"}
+  assert.deepEqual([settings.memoryRealtimeExtract, settings.memoryLlmExtract, settings.trimHistory], [false, true, true])
+  const lines = ["我今天不想喝咖啡。", "我喜欢练字。", "我今天想喝咖啡了。", "我这周不想出门。"]
+  const rows = Array.from({length: 45}, (_, i) => user(lines[i] ?? "聊天记录" + i, "row-" + i, i - 45))
+  for (const row of rows) assert.ok(m.acceptChatMessage(row))
+  const reply = JSON.stringify({summary: [
+    {refs:[1], text:"用户婉拒了咖啡。"}, {refs:[2], text:"用户喜欢练字。"},
+    {refs:[3], text:"用户又打算来杯咖啡。"}, {refs:[4], text:"用户希望留在家中。"},
+  ], topic:"拒绝咖啡", items:[]})
+  window.NoriChat.chat = () => window.__noriChatRes(JSON.stringify({ok:true, content:reply}))
+  assert.ok(await m.organizeChatHistory(() => settings, () => true))
+  m.__resetMemorySessionForTest()
+  m.reloadMemory()
+  const history = m.loadChat(false)
+  assert.equal(history.filter(row => !row.placeholder).length, 20)
+  const stored = m.listAll().summaries[0]
+  assert.match(stored.content, /婉拒/)
+  const ask = "聊聊咖啡和出门吧"
+  const selection = m.selectRecall(ask)
+  const request = async aware => {
+    const input = [...m.contextHistory(history), user(ask, "ask")]
+    let sent
+    window.NoriChat.chat = (_url, _key, _model, json) => {
+      sent = JSON.parse(json)
+      window.__noriChatRes(JSON.stringify({ok:true, content:"好。"}))
+    }
+    assert.ok((await m.sendChat(settings.baseUrl, settings.apiKey, settings.model, input, false,
+      m.memoryChatOptions(selection, input, aware))).ok)
+    return JSON.stringify(sent.slice(0, -1))
+  }
+  const sameDay = await request(true)
+  assert.doesNotMatch(sameDay, /婉拒|拒绝咖啡|不想喝咖啡/)
+  assert.match(sameDay, /又打算来杯咖啡/)
+  assert.match(sameDay, /留在家中/)
+  tick(180000)
+  for (const aware of [true, false]) {
+    const after = await request(aware)
+    assert.doesNotMatch(after, /咖啡|留在家中|不想出门/)
+    assert.match(after, /喜欢练字/)
+  }
+  assert.deepEqual(m.listAll().summaries[0], stored)
+}))
+
+await test("original offset and relative wording carry through model preparation and persisted summary", async m => {
+  const ts = Date.parse("2026-12-05T23:38:00Z")
+  const source = {id: "late-message", role: "user", ts, utcOffsetMinutes: 330, content: "我明天要练习小提琴。"}
+  const old = {...source, utcOffsetMinutes: undefined}
+  const prompt = m.buildLlmExtractPrompt(source.content, [], source)
+  assert.match(prompt, /2026-12-06 05:08（UTC\+05:30）/)
+  assert.match(prompt, /保留“明天”/)
+  assert.match(m.buildLlmExtractPrompt(old.content, [], old), /2026-12-05 23:38（UTC\+00:00，原时区未记录）/)
+  const history = [source, ...Array.from({length: 20}, (_, i) => ({role: "assistant", ts: ts + i + 1, content: "近期聊天"}))]
+  assert.equal(await m.summarizeIfNeeded(history, async sent => {
+    assert.match(sent, /2026-12-06 05:08（UTC\+05:30）/)
+    return '[1] 用户打算明天练习小提琴。\n===MEM===\n{"items":[]}'
+  }, true, true), true)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  assert.equal(m.listAll().summaries[0].fromUtcOffsetMinutes, 330)
+  assert.match(m.summaryBlock(true), /2026-12-06 05:08（UTC\+05:30）/)
+})
+
+await test("a partial organize retry requests only the missing result after reload", async m => {
+  const source = {id: "garden-source", role: "user", ts: Date.now(), content: "我喜欢种花。"}
+  const history = [source, ...Array.from({length: 20}, (_, i) => ({role: "assistant", ts: source.ts + i + 1, content: "近期聊天"}))]
+  const text = "[1] 用户说种花是自己的爱好。"
+  assert.equal(await m.summarizeIfNeeded(history, async () => text, true, true), false)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  const [summary] = m.listAll().summaries
+  assert.equal(m.safeTrimDrop(history.length), 0)
+  assert.equal(await m.summarizeIfNeeded(history, async prompt => {
+    assert.match(prompt, /只整理长期记忆/)
+    assert.doesNotMatch(prompt, /先写历史总结/)
+    return JSON.stringify({items: [{content: "我喜欢种花", type: "preference", importance: .9}]})
+  }, true, true), true)
+  assert.deepEqual(m.listAll().summaries, [summary])
+  assert.deepEqual(m.listAll().memories.map(item => item.content), ["我喜欢种花"])
+  assert.equal(m.safeTrimDrop(history.length), 1)
+})
+
+await test("a valid memory result is not sent again when only the summary needs repair", async m => {
+  const source = {id: "reading-source", role: "user", ts: Date.now(), content: "我喜欢阅读科幻小说。"}
+  const history = [source, ...Array.from({length: 20}, (_, i) => ({role: "assistant", ts: source.ts + i + 1, content: "近期聊天"}))]
+  const invalid = '[99] 聊到读书。\n===MEM===\n{"items":[{"content":"我喜欢阅读科幻小说","type":"preference","importance":0.9}]}'
+  assert.equal(await m.summarizeIfNeeded(history, async () => invalid, true, true), false)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  const [saved] = m.listAll().memories
+  assert.equal(saved.content, "我喜欢阅读科幻小说")
+  assert.equal(await m.summarizeIfNeeded(history, async prompt => {
+    assert.match(prompt, /只重新撰写这段对话的历史总结/)
+    assert.doesNotMatch(prompt, /===MEM===/)
+    return "[1] 用户喜欢阅读科幻小说。"
+  }, true, true), true)
+  assert.deepEqual(m.listAll().memories, [saved])
+})
+
+await test("food recall preserves a change of favorite and isolates category, direction and owner", async m => {
+  m.addMemoriesFromText("记住，我最喜欢吃抹茶千层蛋糕")
+  m.addMemoriesFromText("记住，我特别讨厌香菜")
+  m.addMemoriesFromText("我喜欢吃草莓蛋糕")
+  m.addMemoriesFromText("我现在不喜欢抹茶千层了，最喜欢吃提拉米苏")
+  await m.flushMemoryPersist()
+  m.reloadMemory()
+  const sent = q => m.memoryChatOptions(m.selectRecall(q), [{role: "user", content: q}], false)
+    .prepareMessages().slice(0, -1).map(row => row.content).join("\n")
+  const dessert = sent("我最喜欢吃什么甜品？")
+  assert.match(dessert, /最喜欢吃提拉米苏/)
+  assert.doesNotMatch(dessert, /香菜|抹茶|草莓/)
+  assert.match(sent("我喜欢吃什么甜点？"), /草莓蛋糕/)
+  assert.match(sent("有什么菜是我不喜欢吃的？"), /香菜/)
+  assert.doesNotMatch(sent("我喜欢吃什么菜？"), /香菜|蛋糕|提拉米苏/)
+  assert.match(sent("我还喜欢抹茶千层蛋糕吗？"), /不喜欢抹茶千层/)
+  assert.ok(m.listInvalidMemories().some(row => row.content.includes("抹茶千层蛋糕")))
+})
+
+await test("2.5.3 rule duplicates need the user's paired correction before either old like is retired", async m => {
+  const ts = Date.now() - 10000
+  const legacy = (id, content, offset) => item(id, content, {sourceKind: "rule", sourceTs: ts + offset, createdAt: ts + offset})
+  const rows = [legacy("old", "我最喜欢吃抹茶千层蛋糕", 0), legacy("copy", "喜欢吃抹茶千层蛋糕", 0),
+    legacy("next", "喜欢吃提拉米苏", 2001), legacy("also", "喜欢吃抹茶布丁", 50),
+    item("other", "我妈妈喜欢吃芒果蛋糕"), item("faded", "喜欢吃牛奶布丁", {fadedAt: ts})]
+  const content = "我现在不喜欢抹茶千层了，最喜欢吃提拉米苏"
+  seed(rows)
+  for (const turn of [null, {role: "assistant"}, {role: "user", origin: "touch"}, {role: "user", revision: 1}]) {
+    files.set("chat.json", JSON.stringify(turn ? [{...turn, ts: ts + 2000, content}] : []))
+    m.reloadMemory()
+    assert.equal(m.listInvalidMemories().length, 0)
+  }
+  files.set("chat.json", JSON.stringify([{role: "user", ts: ts + 2000, content}]))
+  m.reloadMemory()
+  await m.flushMemoryPersist()
+  files.delete("chat.json")
+  m.reloadMemory()
+  assert.deepEqual(m.listInvalidMemories().map(row => row.id).sort(), ["copy", "old"])
+  const favorite = m.recallForQuery("我最喜欢吃什么甜品？")
+  assert.match(favorite, /最喜欢吃提拉米苏/)
+  assert.doesNotMatch(favorite, /抹茶/)
+  const q = "我喜欢吃什么甜品？"
+  const dessert = m.recallForQuery(q)
+  assert.match(dessert, /提拉米苏/)
+  assert.match(dessert, /抹茶布丁/)
+  assert.doesNotMatch(dessert, /千层|芒果|牛奶/)
+  assert.doesNotMatch(m.recallForQuery("抹茶千层蛋糕"), /喜欢吃抹茶千层蛋糕/)
+  let inspected = ""
+  await m.selectRecallSmart(q, async prompt => { inspected = prompt; return "[]" })
+  assert.match(inspected, /提拉米苏/)
+  assert.doesNotMatch(inspected, /抹茶千层|牛奶布丁|芒果蛋糕/)
+})
+
+await test("a legacy favorite-film correction accepts genuinely new evidence and keeps ordinary likes", async m => {
+  const ts = Date.now() - 10000
+  const a = "我最喜欢的电影是星际穿越"
+  const b = "我最喜欢的电影是《天堂电影院》"
+  assert.deepEqual(m.extractMemories(a).map(memory => memory.content), [a])
+  const sameTime = [item("tie-a", a, {sourceKind: "manual", sourceTs: ts}), item("tie-b", b, {sourceKind: "manual", sourceTs: ts})]
+  assert.deepEqual(m.deriveProfile(sameTime, []), [])
+  seed([
+    item("a", a, {sourceTs: ts, sourceMessages: [{id: "earlier", ts}]}),
+    item("b", b, {sourceTs: ts + 1, sourceMessages: [{id: "replacement", ts: ts + 1}]}),
+    item("also", "我喜欢《星际穿越》", {sourceTs: ts + 2}),
+    item("cat", "我喜欢猫"),
+    item("dog", "我喜欢狗"),
+  ])
+  const active = () => m.listAll().memories.filter(memory => !memory.invalidAt).map(memory => memory.content)
+  assert.deepEqual(new Set(active()), new Set([b, "我喜欢《星际穿越》", "我喜欢猫", "我喜欢狗"]))
+  assert.equal(m.addMemoriesFromText(a, {role: "user", id: "earlier", ts, content: a}), 0)
+  assert.equal(m.addMemoriesFromText(a, {role: "user", id: "reaffirmed", ts: ts + 4, content: a}), 1)
+  assert.deepEqual(new Set(active()), new Set([a, "我喜欢《星际穿越》", "我喜欢猫", "我喜欢狗"]))
+  await m.flushMemoryPersist(); m.reloadMemory()
+  assert.equal(m.listInvalidMemories().length, 2)
+})
+
+await test("accepted memory work recovers without a reply and runs each completed purpose once", async m => {
+  const settings = {memoryRealtimeExtract: true, memoryLlmExtract: false}
+  const source = m.createChatMessage("user", "我喜欢爵士乐")
+  m.prepareChatMemoryWork(source, source.content, settings)
+  assert.ok(m.acceptChatMessage(source))
+  assert.deepEqual(m.loadChat().map(message => message.memoryWork.pending), [["extract"]])
+  let feedback = 0
+  const resume = () => m.resumeChatMemoryWork(() => settings, () => {feedback++})
+  await resume(); await resume()
+  assert.equal(feedback, 1)
+  assert.deepEqual(m.listAll().memories.map(memory => memory.content), ["喜欢爵士乐"])
+  assert.deepEqual(m.loadChat().map(message => [message.id, message.memoryWork.pending]), [[source.id, []]])
+})
+
+const workSettings = () => ({baseUrl: "https://example.invalid", apiKey: "fixture", model: "fixture",
+  memoryRealtimeExtract: true, memoryLlmExtract: true, trimHistory: false})
+
+const holdChat = async m => {
+  const cfg = workSettings()
+  const first = m.sendChat(cfg.baseUrl, cfg.apiKey, cfg.model, [m.createChatMessage("user", "hold")])
+  await setImmediate()
+  const release = window.__noriChatRes
+  assert.equal(typeof release, "function")
+  return async () => {
+    release(JSON.stringify({ok: true, content: "ok"}))
+    assert.ok((await first).ok)
+  }
+}
+
+await test("recovered extract and goal prompts keep only the independent fact after restoring a pre-deletion backup", async m => {
+  const old = m.createChatMessage("user", "我住杭州，也喜欢爵士乐。", Date.now() - 1000)
+  assert.ok(m.acceptChatMessage(old))
+  assert.equal(m.addMemoriesFromText(old.content, old), 2)
+  assert.ok(m.addGoal("复习日语"))
+  await m.flushMemoryPersist()
+  const home = m.listAll().memories.find(x => x.content === "我住在杭州")
+  assert.ok(m.backupMemoryNow())
+  assert.ok(m.deleteMemory(home.id))
+  await m.flushMemoryPersist()
+  assert.ok(m.restoreMemoryBackup())
+  await m.flushMemoryPersist()
+  m.__resetMemorySessionForTest()
+  const current = m.createChatMessage("user", "复习日语完成了")
+  m.prepareChatMemoryWork(current, current.content, workSettings())
+  assert.ok(m.acceptChatMessage(current))
+  const sent = []
+  window.NoriChat.memoryDispatchToken = () => "reviewed"
+  window.NoriChat.chatRequest = (id, base, key, model, json) => {
+    sent.push({prompt: JSON.parse(json)[0].content})
+    window.__noriChatRes(JSON.stringify({requestId: id, ok: true, content: "{}"}))
+  }
+  window.NoriChat.chatRequestWithMemory = (id, base, key, model, json, thinking, token) => {
+    sent.push({prompt: JSON.parse(json)[0].content, token})
+    window.__noriChatRes(JSON.stringify({requestId: id, ok: true, content: '{"done":[],"facts":[]}'}))
+  }
+  await m.resumeChatMemoryWork(workSettings, () => {})
+  assert.deepEqual(sent.map(x => x.prompt.includes("目标清单")), [false, true])
+  for (const {prompt, token} of sent) {
+    assert.doesNotMatch(prompt, /我住杭州/)
+    assert.match(prompt, /主人: 我喜欢爵士乐。/)
+    assert.equal(token, "reviewed")
+  }
+  assert.equal(m.loadChat()[0].content, old.content)
+  assert.deepEqual(m.loadChat()[1].memoryWork.pending, [])
+})
+
+for (const target of ["source", "recent", "goal"]) await test(`queued memory work rechecks a deleted ${target} and releases its lease`, async m => {
+  const old = m.createChatMessage("user", "我住杭州", Date.now() - 1000)
+  const current = m.createChatMessage("user", target === "source" ? "我住杭州" : "复习日语完成了")
+  const settings = {...workSettings(), memoryRealtimeExtract: target !== "goal"}
+  if (target === "recent") assert.ok(m.acceptChatMessage(old))
+  if (target === "goal") assert.ok(m.addGoal("复习日语"))
+  else {
+    const evidence = target === "source" ? current : old
+    assert.equal(m.addMemoriesFromText(evidence.content, evidence), 1)
+  }
+  await m.flushMemoryPersist()
+  m.prepareChatMemoryWork(current, current.content, settings)
+  assert.ok(m.acceptChatMessage(current))
+  const sent = []
+  window.NoriChat.chat = (base, key, model, raw) => {
+    const text = JSON.parse(raw)[0].content
+    if (text === "hold") return
+    sent.push(text)
+    window.__noriChatRes(JSON.stringify({ok: true, content: "{}"}))
+  }
+  const release = await holdChat(m)
+  const resume = () => m.resumeChatMemoryWork(() => settings, () => {})
+  const work = resume()
+  await setImmediate()
+  assert.ok(m.loadChat().at(-1).memoryWork.lease)
+  assert.ok(m.deleteMemory(m.listAll().memories[0].id))
+  await m.flushMemoryPersist()
+  await release()
+  await work
+  assert.equal(m.loadChat().at(-1).memoryWork.lease, undefined)
+  await resume()
+  assert.deepEqual(m.loadChat().at(-1).memoryWork.pending, [])
+  assert.equal(sent.length, target === "recent" ? 1 : 0)
+  assert.ok(sent.every(text => !text.includes("我住杭州")))
+  assert.equal(m.loadChat().at(-1).content, current.content)
+})
+
+await test("a competing window finishing extract before the lease leaves only goal work", async m => {
+  assert.ok(m.addGoal("复习日语"))
+  await m.flushMemoryPersist()
+  const source = m.createChatMessage("user", "复习日语完成了")
+  m.prepareChatMemoryWork(source, source.content, workSettings())
+  assert.ok(m.acceptChatMessage(source))
+  const original = window.NoriChat.writeFileIfUnchanged
+  let race = true
+  window.NoriChat.writeFileIfUnchanged = function(name, old, next) {
+    if (race && name === "chat.json") {
+      race = false
+      const latest = JSON.parse(old)
+      latest.msgs[0].memoryWork.pending = ["goal"]
+      files.set(name, JSON.stringify(latest))
+      return "conflict"
+    }
+    return original.call(this, name, old, next)
+  }
+  const sent = []
+  window.NoriChat.chat = (base, key, model, json) => {
+    sent.push(JSON.parse(json)[0].content)
+    window.__noriChatRes(JSON.stringify({ok: true, content: '{"done":[]}'}))
+  }
+  await m.resumeChatMemoryWork(workSettings, () => {})
+  assert.equal(race, false)
+  assert.deepEqual(sent.map(text => text.includes("目标清单")), [true])
+  assert.deepEqual(m.loadChat()[0].memoryWork.pending, [])
+})
+
+await test("a decision queued with a deleted candidate is no longer eligible for dispatch", async m => {
+  seed([item("walk", "我喜欢在公园散步")])
+  const checks = []
+  await m.applyLlmMemoryDecision([item("f", "我喜欢在公园散步")], async (prompt, available) => {
+    checks.push(prompt.includes("我喜欢在公园散步"), available())
+    m.deleteMemory("walk")
+    checks.push(available())
+    return "[]"
+  })
+  assert.deepEqual(checks, [true, true, false])
+})
+
+await test("automatic organization drops stale known facts outside the summary source range", async m => {
+  seed([item("home", "我住在杭州", {type: "fact"})])
+  const messages = Array.from({length: 45}, (_, i) => m.createChatMessage("user", "我喜欢种花。", 1000 + i))
+  files.set("chat.json", JSON.stringify(messages))
+  const sent = []
+  window.NoriChat.chat = (base, key, model, json) => {
+    const text = JSON.parse(json)[0].content
+    if (text === "hold") return
+    sent.push(text)
+    window.__noriChatRes(JSON.stringify({ok: true, content: "[1] 用户喜欢种花。\n===MEM===\n{\"items\":[]}"}))
+  }
+  const release = await holdChat(m)
+  const organize = () => m.organizeChatHistory(workSettings, () => true)
+  const pending = organize()
+  await setImmediate()
+  assert.ok(m.deleteMemory("home"))
+  await m.flushMemoryPersist()
+  await release()
+  await pending
+  assert.equal(sent.length, 0)
+  await organize()
+  assert.equal(sent.length, 1)
+  assert.doesNotMatch(sent[0], /我住在杭州/)
+})
+
+await test("automatic organization rechecks a mutable setting while queued and can resume with summary only", async m => {
+  const ts = Date.now() - 5000
+  const messages = Array.from({length: 45}, (_, i) => m.createChatMessage(i % 2 ? "assistant" : "user",
+    i ? "后续聊天" : "我喜欢种花。", ts + i))
+  files.set("chat.json", JSON.stringify(messages))
+  const live = workSettings()
+  const prompts = []
+  window.NoriChat.chat = (base, key, model, json) => {
+    const sent = JSON.parse(json)[0].content
+    if (sent === "hold") return
+    prompts.push(sent)
+    window.__noriChatRes(JSON.stringify({ok: true, content: "[1] 用户谈到种植花卉是自己的兴趣。"}))
+  }
+  const release = await holdChat(m)
+  const organize = () => m.organizeChatHistory(() => live, () => true)
+  const pending = organize()
+  await setImmediate()
+  live.memoryLlmExtract = false
+  await release()
+  await pending
+  assert.equal(prompts.length, 0)
+  await organize()
+  assert.equal(prompts.length, 1)
+  assert.doesNotMatch(prompts[0], /===MEM===/)
+  assert.equal(m.listAll().summaries.length, 1)
+  assert.equal(m.readChatTrimmedCount(), 0)
+  assert.equal(m.loadChat()[0].id, messages[0].id)
+})
+
+await test("trim commits an exact prefix, preserves a same-time neighbor and journals the cursor", async m => {
+  const ts = Date.now()
+  const first = m.createChatMessage("user", "同一时刻", ts)
+  const next = m.createChatMessage("user", first.content, ts)
+  const live = [first, next, ...Array.from({length: 19}, (_, i) => m.createChatMessage("assistant", "近期聊天", ts + i + 1))]
+  for (const message of live) assert.ok(m.acceptChatMessage(message))
+  seed([], {summarizedMsgCount: 1}); m.reloadMemory()
+  assert.equal(m.trimOrganizedChat(live, () => false), false)
+  assert.equal(m.readChatTrimmedCount(), 0)
+  window.NoriChat.writeFileIfUnchanged = function(name, old, data) {
+    return name === "chat.json" ? "err:test" : bridge.writeFileIfUnchanged.call(this, name, old, data)
+  }
+  assert.equal(m.trimOrganizedChat(live, () => true), false)
+  assert.equal(m.readChatTrimmedCount(), 0)
+  assert.equal(m.loadChat()[0].id, first.id)
+  window.NoriChat.writeFileIfUnchanged = bridge.writeFileIfUnchanged
+  assert.equal(m.trimOrganizedChat(live, () => true), true)
+  assert.equal(m.trimOrganizedChat(live, () => true), false)
+  m.__resetChatCutoffForTest()
+  assert.equal(m.readChatTrimmedCount(), 1)
+  assert.equal(m.safeTrimDrop(live.length), 0)
+  m.persistChat(live); assert.ok(m.flushChatPersist())
+  const retained = m.loadChat()
+  assert.equal(retained[0].role, "system")
+  assert.equal(retained[1].id, next.id)
+  assert.equal(retained.some(message => message.id === first.id), false)
+})
+
+await test("a trim retry buffers the shorter revised message after the first chat commit failed", async m => {
+  const ts = Date.now() - 10000
+  const old = m.createChatMessage("user", "我昨天在杭州待了很长时间，现在回来了。", ts)
+  const history = [old, ...Array.from({length: 20}, (_, i) => m.createChatMessage("assistant", "近期聊天", ts + i + 1))]
+  files.set("chat.json", JSON.stringify(history))
+  seed([], {summarizedMsgCount: 1})
+  m.reloadMemory()
+  const buffered = () => JSON.parse(files.get("nori-diary-src.json")).find(e => e.id === old.id)
+  window.NoriChat.writeFileIfUnchanged = function(name, raw, next) {
+    return name === "chat.json" ? "err:test" : bridge.writeFileIfUnchanged.call(this, name, raw, next)
+  }
+  assert.equal(m.trimOrganizedChat(history, () => true), false)
+  assert.equal(buffered().content, old.content)
+  window.NoriChat.writeFileIfUnchanged = bridge.writeFileIfUnchanged
+  const edit = {...old, content: "已经回家。", revision: 1}
+  assert.ok(m.acceptChatMessage(edit))
+  const latest = m.loadChat(false)
+  assert.equal(latest[0].content, edit.content)
+  assert.ok(m.trimOrganizedChat(latest, () => true))
+  assert.equal(m.readChatTrimmedCount(), 1)
+  assert.equal(buffered().content, edit.content)
+  assert.equal(buffered().revision, 1)
+})
+
+await test("same-ID explicit edits outrank old longer streaming snapshots", async m => {
+  const message = m.createChatMessage("assistant", "一段更长的旧回复")
+  assert.ok(m.acceptChatMessage(message))
+  m.persistChat([{...message, revision: 1, content: "更正"}])
+  assert.ok(m.flushChatPersist())
+  m.persistChat([message])
+  assert.ok(m.flushChatPersist())
+  assert.equal(m.loadChat()[0].content, "更正")
+})
 
 await test("profile shows only active preferences supported by a direct statement or manual correction", async m => {
   const user = (id, content, extra = {}) => ({id, content, role: "user", ts: 20, ...extra})
@@ -69,6 +778,87 @@ await test("profile shows verified address, background, active goals and shared 
   assert.ok(!m.deriveProfile(records, [source]).some(e => e.scope === "address"))
   assert.ok(!m.deriveProfile([named], [{...source, content: "我叫什么？"}]).length)
   assert.ok(!m.deriveProfile([named], [{...source, content: "朋友说：‘我叫青叶’"}]).length)
+})
+
+await test("organized experiences survive trimming and restart with only their verified source clause", async m => {
+  const ts = Date.now() - 10000
+  const clause = "我和你一起解决了时区问题"
+  const source = m.createChatMessage("user", `终于，${clause}。还有别的事情。`, ts)
+  const history = [source, ...Array.from({length: 44}, (_, i) => m.createChatMessage("assistant", "近期聊天", ts + i + 1))]
+  files.set("chat.json", JSON.stringify(history))
+  assert.ok(await m.summarizeIfNeeded(history, async () => '[1] 用户和 Nori 一起解决了时区问题。\n===MEM===\n{"items":[]}', true, false))
+  await m.flushMemoryPersist()
+  const [entry] = m.memoryProfileEntries(history)
+  assert.equal(entry.scope, "experience")
+  assert.equal(entry.source.content, source.content)
+  assert.equal(m.memoryProfileEntries([]).length, 0)
+  assert.ok(m.trimOrganizedChat(history, () => true))
+  assert.doesNotMatch(files.get("chat.json"), /时区问题|还有别的事情/)
+  files.delete("nori-diary-src.json")
+  const reader = await import(`${pathToFileURL(path.join(output, "test.mjs"))}?archive-${seq++}`)
+  const retained = reader.loadChat(false)
+  const entries = () => reader.memoryProfileEntries(retained)
+  assert.deepEqual(entries()[0].source, {id: source.id, ts, role: "user", content: clause, archived: true})
+  assert.ok(reader.acceptChatMessage(reader.createChatMessage("user", "聊点别的吧。")))
+  const journal = files.get("chat.json")
+  assert.equal(entries()[0].source.content, clause)
+  files.set("chat.json", JSON.stringify({...JSON.parse(journal), trimmedExperiences: undefined}))
+  assert.deepEqual(entries(), [])
+  files.set("chat.json", journal)
+  assert.equal(reader.chatProfileBlock("你怎么看我？", retained, [], []), "")
+  for (const change of [{origin: "touch"}, {role: "assistant"}, {ts: ts + 1}, {revision: 1},
+    {content: clause}, {content: "我和朋友一起解决了时区问题。"}]) {
+    assert.deepEqual(reader.memoryProfileEntries([{...source, ...change}]), [])
+  }
+  const [evidence] = entry.memory.sourceMessages
+  for (const change of [{ranges: []}, {textVersion: "conflict"}, {revision: 1}, {id: "other"}, {ts: ts + 1}]) {
+    assert.deepEqual(reader.memoryProfileEntries(retained, [{...entry.memory, sourceMessages: [{...evidence, ...change}]}]), [])
+  }
+  assert.ok(reader.backupMemoryNow())
+  assert.ok(reader.deleteMemory(entry.memory.id))
+  await reader.flushMemoryPersist()
+  assert.deepEqual(entries(), [])
+  assert.ok(reader.restoreMemoryBackup())
+  await reader.flushMemoryPersist()
+  assert.deepEqual(entries(), [])
+  reader.__resetMemorySessionForTest()
+})
+
+await test("clearing memory hides archived experiences from an already open panel", async m => {
+  const source = m.createChatMessage("user", "咱俩一起解决了时区问题。", Date.now() - 10000)
+  const history = [source, ...Array.from({length: 20}, (_, i) => m.createChatMessage("assistant", "近期聊天", source.ts + i + 1))]
+  files.set("chat.json", JSON.stringify(history))
+  seed([], {summarizedMsgCount: 1})
+  m.reloadMemory()
+  m.addMemoriesFromText(source.content, source)
+  await m.flushMemoryPersist()
+  assert.ok(m.trimOrganizedChat(history, () => true))
+  const before = m.listAll().memories
+  const retained = m.loadChat(false)
+  assert.equal(m.memoryProfileEntries(retained, before)[0].source.archived, true)
+  m.clearMemory()
+  await m.flushMemoryPersist()
+  m.reloadMemory()
+  assert.deepEqual(m.memoryProfileEntries(retained, before), [])
+  assert.deepEqual(m.memoryProfileEntries(retained), [])
+})
+
+await test("discarding a message or trimming an edited version cannot certify an earlier shared experience", async m => {
+  const ts = Date.now() - 10000
+  const source = m.createChatMessage("user", "我和你一起完成了水彩画。", ts)
+  const discarded = m.createChatMessage("user", "咱俩一起解决了时区问题。", ts + 1)
+  files.set("chat.json", JSON.stringify([source, discarded, ...Array.from({length: 20},
+    (_, i) => m.createChatMessage("assistant", "近期聊天", ts + i + 2))]))
+  seed([], {summarizedMsgCount: 1})
+  m.reloadMemory()
+  for (const msg of [source, discarded]) m.addMemoriesFromText(msg.content, msg)
+  await m.flushMemoryPersist()
+  assert.equal(m.memoryProfileEntries(m.loadChat(false)).length, 2)
+  assert.ok(m.discardChatMessages([discarded.id], []))
+  assert.ok(m.acceptChatMessage({...source, revision: 1, content: "我和你一起完成了水彩画。现在有新计划。"}))
+  assert.ok(m.trimOrganizedChat(m.loadChat(false), () => true))
+  m.reloadMemory()
+  assert.deepEqual(m.memoryProfileEntries(m.loadChat(false)), [])
 })
 
 await test("chat keeps private background and stored goals out of habitual injection and honors an address change", async m => {
@@ -140,7 +930,8 @@ await test("queue preparation rechecks profile consent and state, and budget dro
   const ready = options.prepareMessages()
   assert.equal(hasProfile(ready), true)
   assert.equal(options.memoryDispatchToken(ready), "profile:snapshot")
-  options.onDispatched(ready)
+  options.onAccepted(ready)
+  options.onReplyCompleted("您好")
   assert.equal(m.listAll().memories[0].accessCount, 0)
   const capped = m.budgetChatMessages(ready, 210, false, options.prioritySystemMessage, options.optionalSystemMessage)
   assert.equal(hasProfile(capped), false)
@@ -253,15 +1044,16 @@ await test("streaming drops oversized recall before the only user message when t
   assert.equal(m.listAll().memories[0].accessCount, 0)
 })
 
-await test("dispatch acknowledgment does not reinforce a replacement under the same ID", async m => {
+await test("reply completion does not reinforce a replacement under the same ID", async m => {
   const entry = item("exact", "我叫青叶", {type: "core"})
   seed([entry])
   const query = "我叫什么？"
   const options = m.memoryChatOptions(m.selectRecall(query), [{role: "user", content: query}], false)
   const ready = await options.prepareMessages()
   assert.ok(ready.some(message => message.content.includes("青叶")))
+  options.onAccepted(ready)
   seed([{...entry, content: "我叫小雨", updatedAt: entry.updatedAt + 1}], {revision: 1})
-  options.onDispatched(ready)
+  options.onReplyCompleted("青叶")
   assert.equal(m.listAll().memories[0].accessCount, 0)
 })
 
@@ -290,6 +1082,94 @@ await test("a native queue rejection does not count a recall as dispatched", asy
   assert.equal((await pending).ok, false)
   assert.equal(m.listAll().memories[0].accessCount, 0)
   assert.equal(globalThis.window.__noriChatDispatched, undefined)
+})
+
+await test("stream acceptance records exposure once and only a complete reply reinforces", async m => {
+  const before = Date.now() - 5 * 86400000
+  seed([item("exact", "我叫青叶", {type: "core"}),
+    item("goal", "复习日语", {type: "project", tags: ["goal"], createdAt: before, updatedAt: before})])
+  m.setDiagEnabled(true)
+  const user = {role: "user", content: "我叫什么？"}
+  const bridge = window.NoriChat
+  bridge.memoryDispatchToken = () => "snapshot"
+  bridge.chatStream = () => assert.fail("unguarded stream")
+  const count = () => m.listAll().memories.find(memory => memory.id === "exact").accessCount
+  let previousReceipt
+  let previousId
+  for (const [outcome, exposure, strength] of [["cancel-before", 0, 0], ["fail-after", 1, 0],
+    ["eof", 2, 0], ["complete", 3, 1]]) {
+    const abort = new AbortController()
+    let id, receipt, fail, finish
+    bridge.chatStreamWithMemoryReceipt = (requestId, _url, _key, _model, json) => {
+      assert.match(json, /青叶/)
+      id = requestId
+      receipt = window.__noriChatStreamAccepted
+      fail = window.__noriChatError
+      finish = window.__noriChatDone
+    }
+    const options = m.memoryChatOptions(m.selectRecall(user.content), [user], false)
+    const pending = m.sendChatStream("https://test.example", "key", "test", [user],
+      {onDelta() {}, onDone() {}, onError() {}}, false, abort.signal, options)
+    await setImmediate()
+    assert.ok(receipt)
+    previousReceipt?.(previousId)
+    receipt(previousId ?? "unrelated-id")
+    assert.equal(m.memoryHealth().injects, outcome === "cancel-before" ? 0 : exposure - 1)
+    if (outcome === "cancel-before") abort.abort()
+    else {
+      receipt(id); receipt(id)
+      assert.equal(m.memoryHealth().injects, exposure)
+      assert.equal(m.memoryHealth().lastInject.goalIncluded, true)
+      assert.equal(count(), 0)
+      assert.equal(m.listGoals()[0].lastGoalCareAt, undefined)
+      if (outcome === "fail-after") fail('{"message":"连接中断"}')
+      else finish(JSON.stringify({ok: true, content: "青叶", replyComplete: outcome === "complete"}))
+    }
+    await pending
+    receipt(id)
+    assert.equal(window.__noriChatStreamAccepted, undefined)
+    assert.equal(m.memoryHealth().injects, exposure)
+    assert.equal(count(), strength)
+    previousReceipt = receipt; previousId = id
+  }
+})
+
+await test("non-stream memory acceptance is request-scoped and separate from reinforcement", async m => {
+  seed([item("exact", "我叫青叶", {type: "core"})])
+  m.setDiagEnabled(true)
+  const user = {role: "user", content: "我叫什么？"}
+  const bridge = window.NoriChat
+  bridge.memoryDispatchToken = () => "snapshot"
+  bridge.chatRequest = () => assert.fail("unguarded request")
+  let id, receipt, result
+  bridge.chatRequestWithMemory = requestId => {
+    id = requestId; receipt = window.__noriChatAccepted; result = window.__noriChatRes
+  }
+  for (const ok of [false, true]) {
+    const options = m.memoryChatOptions(m.selectRecall(user.content), [user], false)
+    const pending = m.sendChat("https://test.example", "key", "test", [user], false, options)
+    await setImmediate()
+    assert.ok(receipt)
+    receipt("incorrect-id")
+    assert.equal(m.memoryHealth().injects, Number(ok))
+    receipt(id); receipt(id)
+    result(JSON.stringify({requestId: id, ok, content: ok ? "青叶" : undefined}))
+    assert.equal((await pending).ok, ok)
+    assert.equal(m.memoryHealth().injects, Number(ok) + 1)
+    assert.equal(m.listAll().memories[0].accessCount, Number(ok))
+    assert.equal(window.__noriChatAccepted, undefined)
+  }
+})
+
+await test("a completed recall receipt is deduplicated after reload and after another completion", async m => {
+  seed([item("exact", "我叫青叶", {type: "core"})])
+  const selection = m.selectRecall("我叫什么？")
+  const startedAt = Date.now()
+  m.reinforceRecall(selection, "original", ["exact"], startedAt)
+  m.reinforceRecall(selection, "another", ["exact"], startedAt + 1)
+  await m.flushMemoryPersist(); m.__resetMemorySessionForTest(); m.reloadMemory()
+  m.reinforceRecall(selection, "original", ["exact"], startedAt)
+  assert.equal(m.listAll().memories[0].accessCount, 2)
 })
 
 await test("25 ordinary deletions survive merge, reload and restore with combined state", async m => {
@@ -446,13 +1326,18 @@ await test("smart extraction cannot promote assistant context or compound unsupp
   assert.doesNotMatch(contents, /医生|杭州/)
 })
 await test("linked UPDATE preserves an independent fact and its own evidence time", async m => {
-  seed([item("old", "我喜欢散步")])
-  const r = await m.applyLlmMemoryDecision([item("walk", "我喜欢在公园散步", {sourceTs: 100}),
-    item("blue", "我偏爱靛蓝色", {sourceTs: 999})], async () =>
-    JSON.stringify({memory: [{id: "old", event: "UPDATE", text: "我喜欢在公园散步", factIds: ["walk"]}]}))
+  const walking = [{id: "new-walk", ts: 100}]
+  const blue = [{id: "new-blue", ts: 999}]
+  seed([item("old", "我喜欢散步", {sourceMessages: [{id: "old-walk", ts: 50}]})])
+  const r = await m.applyLlmMemoryDecision([item("walk", "我喜欢在公园散步", {sourceTs: 100, sourceMessages: walking}),
+    item("blue", "我偏爱靛蓝色", {sourceTs: 999, sourceMessages: blue})], async () =>
+    JSON.stringify({memory: [{id: "old", event: "UPDATE", text: "我喜欢在公园散步", factIds: ["walk", "blue"]}]}))
   assert.equal(r.updated, 1)
-  assert.equal(m.listAll().memories.find(x => x.id === "old").sourceTs, 100)
-  assert.ok(m.listAll().memories.some(x => x.content.includes("靛蓝")))
+  await m.flushMemoryPersist(); m.reloadMemory()
+  const memories = m.listAll().memories
+  assert.equal(memories.find(x => x.id === "old").sourceTs, 100)
+  assert.deepEqual(memories.find(x => x.id === "old").sourceMessages, walking)
+  assert.deepEqual(memories.find(x => x.id === "blue").sourceMessages, blue)
 })
 await test("a shorter UPDATE that is not stored cannot consume a new fact", async m => {
   const original = "我喜欢每天下班之后在公园散步"
@@ -661,26 +1546,443 @@ await test("completed goal stays in history after reload and does not trigger ca
   await m.flushMemoryPersist(); m.reloadMemory()
   assert.equal(m.listGoals().length, 0); assert.equal(m.listDeletedMemories().length, 0)
   const history = m.listInvalidMemories().find(x => x.id === "goal")
-  assert.equal(history.content, "考雅思七分"); assert.equal(history.goalOutcome, "completed"); assert.equal(m.goalCarePrompt(), "")
+  assert.equal(history.content, "考雅思七分"); assert.equal(history.goalOutcome, "completed"); assert.equal(m.selectGoalCare(), null)
 })
 await test("late goal completion cannot close a changed candidate", async m => {
   seed([item("goal", "考雅思七分", {type: "project", tags: ["goal"]})])
   await m.pruneDoneGoals("我雅思考完了", async () => {m.pinMemory("goal", true); return '{"done":[{"id":"goal"}]}'})
   assert.equal(m.listGoals().length, 1)
 })
-await test("goal preparation is read-only until dispatched", async m => {
+await test("completed and abandoned goals keep independent history and can be started again", async m => {
+  const goals = [["book", "读完小说"], ["exam", "考雅思"], ["site", "做网站"]]
+  seed(goals.map(([id, content]) => item(id, content, {type: "project", tags: ["goal"]})))
+  const text = "读完小说这个目标完成了，考雅思我放弃了，做网站快完成了。"
+  const decision = (id, outcome, quote) => ({id, outcome, quote})
+  const raw = done => async () => JSON.stringify({done})
+  assert.deepEqual(await m.pruneDoneGoals(text, raw([
+    decision("exam", "completed", "读完小说这个目标完成了"),
+    decision("site", "abandoned", "做网站我放弃了"),
+  ])), [])
+  assert.deepEqual(new Set(await m.pruneDoneGoals(text, raw([
+    decision("book", "completed", "读完小说这个目标完成了"),
+    decision("exam", "abandoned", "考雅思我放弃了"),
+    decision("site", "completed", "做网站快完成了"),
+  ]))), new Set(["读完小说", "考雅思"]))
+  m.reloadMemory()
+  assert.deepEqual(m.listGoals().map(x => x.id), ["site"])
+  assert.deepEqual(new Map(m.listInvalidMemories().map(x => [x.id, x.goalOutcome])),
+    new Map([["book", "completed"], ["exam", "abandoned"]]))
+  assert.equal(m.listDeletedMemories().length, 0)
+  assert.equal(m.restoreMemory("exam"), true)
+  assert.equal(m.addGoal("读完小说"), true)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  assert.equal(m.listGoals().find(x => x.id === "exam").goalOutcome, undefined)
+  assert.equal(m.deriveProfile(m.listGoals(), []).filter(x => x.scope === "goal").length, 3)
+  assert.equal(m.listInvalidMemories().find(x => x.id === "book").goalOutcome, "completed")
+})
+await test("reported, hypothetical, and unfinished goals never start a closure request", async m => {
+  seed([item("site", "做网站", {type: "project", tags: ["goal"]})])
+  let calls = 0
+  for (const text of ["我朋友的网站完成了", "网站还没做完了", "网站快完成了", "如果网站做完了", "网站完成了？", "朋友说：‘网站做完了’"]) {
+    assert.deepEqual(await m.pruneDoneGoals(text, async () => { calls++; return '{"done":["site"]}' }), [])
+  }
+  assert.equal(calls, 0)
+})
+await test("quoted preferences retain exact work titles, source offsets, and independent polarity", async m => {
+  const source = {role: "user", content: '我喜欢看《Hello, World?》。我喜欢看"Hello World?"。', id: "work-titles", ts: Date.now()}
+  const mentions = () => true
+  assert.ok(m.groundAutomaticFact("用户喜欢电影「Hello, World?」", [source], mentions))
+  assert.deepEqual(m.extractMemories("我最喜欢的电影是《星际穿越》").map(x => x.content), ["我最喜欢的电影是《星际穿越》"])
+  for (const fact of ['喜欢"Hello, World?"吗', '喜欢"Hello, World?"？', '喜欢"Hello, World?', '不喜欢《Hello, World?》', '喜欢《Hello! World?》', '最喜欢《Hello, World?》']) {
+    assert.equal(m.groundAutomaticFact(fact, [source], mentions), null, fact)
+  }
+  for (const content of ['朋友说：“我喜欢《沙丘》”', '如果我喜欢《沙丘》', '我朋友喜欢《沙丘》', '我喜欢《沙丘', '我喜欢《》']) {
+    assert.deepEqual(m.extractMemories(content), [], content)
+  }
+  await m.extractMemoriesSmart(source.content, null, [], source)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  const comma = m.listAll().memories.find(x => x.content.includes(","))
+  assert.ok(comma)
+  assert.deepEqual(comma.sourceMessages[0].ranges.map(({start, end}) => source.content.slice(start, end)), ["我喜欢看《Hello, World?》"])
+  assert.equal(m.listAll().memories.length, 2)
+  assert.equal(m.deriveProfile(m.listAll().memories, [source]).length, 2)
+  m.addMemoriesFromText("我不喜欢《Hello World?》了")
+  assert.ok(m.listAll().memories.some(x => x.id === comma.id))
+  assert.ok(m.listInvalidMemories().some(x => x.content === '我喜欢看"Hello World?"'))
+  assert.equal(m.deleteMemory(comma.id), true)
+  assert.deepEqual(m.memoryHistoryForAi([source], true).map(x => x.content), ['我喜欢看"Hello World?"。'])
+  assert.equal(m.addMemoriesFromText("我喜欢「Hello, World?」"), 0)
+  assert.equal(m.addMemoriesFromText("我喜欢《Hello World!》"), 1)
+})
+await test("history organizing preserves a quoted work preference with its original evidence", async m => {
+  const text = "我喜欢看《Hello, World?》"
+  const messages = [
+    {role: "user", id: "movie-title", content: `${text}。`},
+    ...Array.from({length: 43}, () => ({role: "user", content: "后续聊天"})),
+  ].map((message, index) => ({...message, ts: Date.now() + index}))
+  await m.summarizeIfNeeded(messages, async prompt => {
+    assert.match(prompt, /完整保留作品名/)
+    return '[1] 用户谈到电影偏好。\n===MEM===\n' + JSON.stringify({items: [
+      {type: "preference", content: "我喜欢电影《Hello, World?》", importance: .9},
+      {type: "preference", content: "我喜欢电影《Hello World?》", importance: .9},
+    ]})
+  }, true, true)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  const records = m.listAll().memories
+  assert.deepEqual(records.map(x => x.content), ["我喜欢电影《Hello, World?》"])
+  assert.deepEqual(records[0].sourceMessages[0].ranges, [{start: 0, end: text.length}])
+})
+await test("local midnight and Monday expire queued wishes even after reinforcement and reload", async m => {
+  const actual = Date.now
+  let clock = Date.parse("2026-10-11T23:59:00+05:30")
+  Date.now = () => clock
+  try {
+    const user = {...m.createChatMessage("user", "今天我不想游泳。这周我不想登山。最近我想休息。"), utcOffsetMinutes: 330}
+    assert.equal(m.addMemoriesFromText(user.content, user), 3)
+    const queued = m.selectRecall("游泳")
+    const opening = m.selectOpeningRecall("登山")
+    assert.match(m.materializeRecall(queued).text, /今天我不想游泳/)
+    assert.match(m.materializeRecall(opening).text, /这周我不想登山/)
+    m.reinforceRecall(queued, "delivered", m.materializeRecall(queued).ids)
+    await m.flushMemoryPersist(); m.reloadMemory()
+    clock += 60000
+    assert.equal(m.materializeRecall(queued).text, "")
+    assert.equal(m.materializeRecall(opening).text, "")
+    assert.equal(m.recallForQuery("游泳"), "")
+    assert.match(m.recallForQuery("休息"), /最近我想休息/)
+    await m.selectRecallSmart("登山", async prompt => {
+      assert.doesNotMatch(prompt, /不想登山|不想游泳/)
+      return "[]"
+    })
+    clock = user.ts + 7 * 86400000
+    assert.equal(m.recallForQuery("休息"), "")
+    assert.equal(m.listAll().memories.length, 3)
+  } finally { Date.now = actual }
+})
+
+await test("a model cannot change a temporary wish into a lasting dislike", async m => {
+  const preference = m.createChatMessage("user", "我喜欢游泳。")
+  m.addMemoriesFromText(preference.content, preference)
+  const user = m.createChatMessage("user", "今天我不喜欢游泳。")
+  await m.extractMemoriesSmart(user.content, async () => JSON.stringify({facts: [
+    {content: "我不喜欢游泳", type: "preference", importance: .9},
+    {content: "今天我不喜欢游泳", type: "core", importance: .9},
+  ]}), [], user)
+  assert.deepEqual(m.listAll().memories.map(x => [x.content, x.type, !!x.invalidAt]), [
+    ["喜欢游泳", "preference", false], ["今天我不喜欢游泳", "event", false]])
+})
+
+await test("shared events reject roleplay, assumptions, reported conversations and unverified participants", async m => {
+  for (const text of ["我和朋友一起解决了着色问题。", "如果我和你一起参加了露营就好了。", "咱俩一起去过海边吗？",
+    "朋友说，我和你一起完成了设计。", "我们一起完成了作业。", "角色扮演：我和你参加了社团。", "上次我和你聊过什么？"]) {
+    assert.equal(m.extractMemories(text).length, 0, text)
+  }
+  const source = m.createChatMessage("user", "我和你一起完成了水彩画。")
+  m.addMemoriesFromText(source.content, source)
+  assert.equal(m.memoryProfileEntries([{...source, content: "我和朋友一起完成了水彩画。"}]).length, 0)
+  assert.equal(m.memoryProfileEntries([{...source, origin: "touch"}]).length, 0)
+  assert.equal(m.memoryProfileEntries([{...source, role: "assistant"}]).length, 0)
+})
+
+await test("household pet wording preserves counts, other owners, and both sources", async m => {
+  const base = "养了两只仓鼠"
+  for (const different of ["我家养了一只仓鼠", "小晴家养了两只仓鼠", "我家养了两只小猫", "我家养了两只仓鼠和小猫"]) {
+    assert.equal(m.isSameContent(base, different), false)
+  }
+  seed([item("one", base, {type: "fact", sourceMessages: [{id: "a"}]}),
+    item("two", "我家" + base, {type: "fact", sourceMessages: [{id: "b"}]})])
+  m.reloadMemory()
+  const facts = m.listAll().memories
+  assert.equal(facts.length, 1)
+  assert.deepEqual(facts[0].sourceMessages.map(source => source.id).sort(), ["a", "b"])
+})
+
+await test("a preference question cannot drop its category when filling lexical recall", async m => {
+  seed([item("pet", "我喜欢猫"), item("coffee", "我喜欢咖啡"), item("film", "我喜欢电影《星夜》"), item("fur", "我喜欢猫毛")])
+  assert.deepEqual(m.materializeRecall(m.selectRecall("我喜欢什么动物？")).ids, ["pet"])
+  assert.deepEqual(m.materializeRecall(m.selectRecall("我喜欢什么恐怖电影？")).ids, [])
+})
+
+await test("indirect media queries require an unambiguous personal preference", async m => {
+  const game = item("g1", "我喜欢玩浮岛", {kw: ["游戏"]})
+  const film = item("f1", "我最喜欢的电影是回声", {kw: ["悬疑片"]})
+  seed([game, film])
+  const ids = query => m.materializeRecall(m.selectRecall(query)).ids
+  assert.deepEqual(ids("推荐一部有趣的影片"), ["f1"])
+  assert.deepEqual(ids("再聊聊回声这部电影"), ["f1"])
+  for (const q of ["朋友想看那部影片", "那个沙盒作品的版权", "不想看这部影片", "那个开放世界作品怎么开发", "剪辑影片的步骤",
+    "我常玩的回合制手游", "那个开放世界游戏", "木舟那个沙盒作品", "想看太空题材的电影", "推荐一部适合幼儿的影片"]) {
+    assert.deepEqual(ids(q), [], q)
+    const offline = await m.selectRecallSmart(q, async () => { throw new Error("offline") })
+    assert.deepEqual(m.materializeRecall(offline).ids, [], q)
+  }
+  seed([game, film, item("g2", "我喜欢玩森林", {kw: ["游戏"]}), item("f2", "我喜欢电影夜雨")], {revision: 1})
+  m.reloadMemory()
+  assert.deepEqual(ids("推荐一部有趣的影片"), [])
+  assert.deepEqual(ids("我常玩的回合制手游"), [])
+})
+
+await test("media qualifiers must be supported by the same record on local and failed smart lookup", async m => {
+  const other = item("g1", "我喜欢玩浮岛", {kw: ["游戏", "木舟", "沙盒"]})
+  seed([other, item("g2", "我喜欢玩森林", {kw: ["游戏", "露台", "开放世界"]}),
+    item("g3", "我爱玩星河", {kw: ["游戏", "木舟", "开放世界", "回合制", "手游"]}),
+    item("f1", "我最喜欢的电影是回声", {kw: ["悬疑片"]}), item("f2", "我爱看太空题材的电影《星夜》"),
+    item("f3", "同事喜欢的电影是《海岸》", {kw: ["幼儿"]})])
+  for (const [q, expected] of [
+    ["木舟那个开放世界作品", ["g3"]], ["我常玩的回合制手游", ["g3"]],
+    ["想看太空题材的电影", ["f2"]], ["想看《回声》这部电影", ["f1"]],
+    ["露台那个沙盒游戏", []], ["我想玩回合制网游", []], ["推荐一部适合幼儿的电影", []],
+    ["适合幼儿的电影有哪些？", []], ["沙盒游戏有推荐吗", ["g1"]], ["浮岛", ["g1"]],
+  ]) {
+    assert.deepEqual(m.materializeRecall(m.selectRecall(q)).ids, expected, q)
+    const offline = await m.selectRecallSmart(q, async () => "not-json")
+    assert.deepEqual(m.materializeRecall(offline).ids, expected, q)
+  }
+  const empty = await m.selectRecallSmart("木舟那个开放世界作品", async () => "[]")
+  assert.deepEqual(m.materializeRecall(empty).ids, [])
+  assert.deepEqual(m.recallMemories([other], "我喜欢玩浮岛这个开放世界游戏").hits.map(x => x.id), ["g1"])
+})
+
+await test("ordinary change of mind suppresses old advice only for the same activity", m => atMidnight(async (user, tick) => {
+  const first = user("我今天不想喝咖啡。", "initial")
+  m.addMemoriesFromText(first.content, first)
+  await m.flushMemoryPersist()
+  const queued = m.selectRecall("喝咖啡")
+  tick(2000)
+  const sent = change => {
+    const input = [first, user(change, "new"), user("那咖啡呢？", "ask")]
+    return m.memoryChatOptions(queued, input, false).prepareMessages().map(x => x.content).join("\n")
+  }
+  for (const change of ["算了，我还是想喝咖啡了。", "我改变主意了，想喝咖啡。", "还是想喝咖啡。", "我又想喝咖啡了。"]) {
+    assert.doesNotMatch(sent(change), /不想喝咖啡/, change)
+    assert.ok(sent(change).includes(change))
+  }
+  for (const change of ["我还是想喝茶。", "她说，我还是想喝咖啡了。", "我还是想喝咖啡吗？", "我还是想喝咖啡牛奶。"]) {
+    assert.match(sent(change), /不想喝咖啡/, change)
+  }
+}))
+
+for (const [split, punctuation] of [[false, "。"], [true, "。"], [true, "，"]]) {
+  await test("mixed summary references retain independent facts across midnight " + split + punctuation, m => atMidnight(async (user, tick) => {
+    const input = split ? [user("我今天不想喝咖啡。", "a"), user("我喜欢练字。", "b")] :
+      [user("我今天不想喝咖啡。我喜欢练字。", "a")]
+    const content = "用户今天不想喝咖啡" + punctuation + "用户喜欢练字。"
+    const history = [...input, ...Array.from({length:20}, (_, i) => m.createChatMessage("assistant", "最近的对话", Date.now() + i + 1))]
+    assert.ok(await m.summarizeIfNeeded(history, async () => JSON.stringify({
+      summary:[{refs:split ? [1,2] : [1], text:content}], items:[]}), true, true))
+    await m.flushMemoryPersist()
+    m.reloadMemory()
+    assert.match(m.summaryBlock(), /不想喝咖啡/)
+    tick(180000)
+    assert.doesNotMatch(m.summaryBlock(), /喝咖啡/)
+    assert.match(m.summaryBlock(), /喜欢练字/)
+    assert.equal(m.listAll().summaries[0].content, content)
+  }))
+}
+
+await test("day requests use the original midnight, including after journal compression", m => atMidnight(async (user, tick) => {
+  const first = user("今天别提醒我。", "day", -3600000)
+  assert.ok(m.acceptChatMessage(first))
+  assert.ok(m.acceptChatMessage(user("嗯", "ack")))
+  assert.ok(!m.allowAmbientFromChat())
+  assert.ok(m.trimChatPrefix([first], 0, () => true))
+  assert.ok(!m.allowAmbientFromChat())
+  tick(180000)
+  assert.ok(m.allowAmbientFromChat())
+}))
+
+await test("a lasting opt-out follows only the requested goal across compression, reload and selective consent", m => atMidnight(async (user, tick) => {
+  const before = Date.now() - 5 * 86400000
+  const opts = {type:"project", tags:["goal"], createdAt:before, updatedAt:before}
+  seed([item("a", "练习吉他", opts), item("b", "跑步", {...opts, updatedAt:before+1000})])
+  const first = user("以后别再提醒我练吉他了。", "stop")
+  const queued = m.memoryChatOptions(m.selectRecall("练习吉他"), [user("早啊", "ask")], false)
+  const prompts = () => queued.prepareMessages().filter(x => x.role === "system").map(x => x.content).join("\n")
+  assert.ok(m.acceptChatMessage(first))
+  assert.ok(m.acceptChatMessage(user("嗯", "ack")))
+  assert.ok(m.trimChatPrefix([first], 0, () => true))
+  assert.doesNotMatch(JSON.stringify(m.loadChat(false)[0]), /吉他/)
+  tick(86400000)
+  m.reloadMemory()
+  assert.equal(m.ambientGoalFromChat().id, "b")
+  assert.match(prompts(), /跑步/)
+  assert.doesNotMatch(prompts(), /吉他/)
+  assert.ok(m.acceptChatMessage(user("以后别再催我跑步了。", "stop2")))
+  assert.ok(m.acceptChatMessage(user("可以继续聊了。", "chat")))
+  assert.equal(m.ambientGoalFromChat(), null)
+  assert.ok(m.acceptChatMessage(user("现在可以提醒我练吉他了。", "yes")))
+  assert.equal(m.ambientGoalFromChat().id, "a")
+  assert.ok(m.acceptChatMessage(user("以后别再提醒我练吉他了。", "stop3")))
+  assert.equal(m.ambientGoalFromChat(), null)
+  assert.ok(m.listGoals().every(x => !x.lastGoalCareAt))
+}))
+
+await test("chat consent never reopens a day-long reminder restriction before local midnight", m => atMidnight(async (user, tick) => {
+  const before = Date.now() - 5 * 86400000
+  seed([item("music", "练吉他", {type:"project", tags:["goal"], createdAt:before, updatedAt:before})])
+  const stop = user("今天别催我。", "day", -7200000)
+  assert.ok(m.acceptChatMessage(stop))
+  assert.ok(m.acceptChatMessage(user("现在可以继续聊了。", "yes", -1000)))
+  assert.ok(m.trimChatPrefix(m.loadChat(false), 0, () => true))
+  const reader = await import(`${pathToFileURL(path.join(output, "test.mjs"))}?quiet-${seq++}`)
+  const next = user("在吗？", "ask")
+  const options = reader.memoryChatOptions(reader.selectRecall("练吉他"), [next], false)
+  const sent = () => options.prepareMessages().filter(x => x.role === "system").map(x => x.content).join("\n")
+  try {
+    assert.ok(reader.allowAmbientFromChat())
+    assert.equal(reader.ambientGoalFromChat(), null)
+    assert.doesNotMatch(sent(), /自然地关心|练吉他/)
+    tick(180000)
+    assert.equal(reader.ambientGoalFromChat()?.id, "music")
+    assert.match(sent(), /自然地关心/)
+  } finally { reader.__resetMemorySessionForTest() }
+}))
+
+await test("ordinary questions, reminder consent, per-goal and all-goal consent stay distinct", m => atMidnight(async (user, tick) => {
+  const before = Date.now() - 5 * 86400000
+  const opts = {type:"project", tags:["goal"], createdAt:before, updatedAt:before}
+  seed([item("music", "练吉他", opts), item("run", "跑步", {...opts, updatedAt:before+1})])
+  let id = 0
+  const say = text => { tick(100); assert.ok(m.acceptChatMessage(user(text, "turn-" + ++id))) }
+  const next = user("在吗？", "ask")
+  const options = m.memoryChatOptions(m.selectRecall("练吉他"), [next], false)
+  const sent = () => options.prepareMessages().filter(x => x.role === "system").map(x => x.content).join("\n")
+  say("以后别再提醒我练吉他了。")
+  say("以后不要再催我了。")
+  assert.ok(m.trimChatPrefix(m.loadChat(false), 0, () => true))
+  tick(86400000)
+  for (const text of ["你可以问我了", "现在可以继续聊了", "朋友说可以提醒我练吉他了", "“恢复全部提醒”怎么翻译",
+    "可以提醒我练吉他了吗？", "恢复所有提醒？", "先别恢复所有提醒"]) {
+    say(text)
+    say("嗯。")
+    assert.ok(m.allowAmbientFromChat(), text)
+    assert.equal(m.ambientGoalFromChat(), null, text)
+    assert.doesNotMatch(sent(), /自然地关心|练吉他/, text)
+  }
+  say("可以提醒我了。")
+  assert.equal(m.ambientGoalFromChat()?.id, "run")
+  assert.doesNotMatch(sent(), /练吉他/)
+  say("以后别再催我跑步。")
+  say("可以问我了。")
+  assert.equal(m.ambientGoalFromChat(), null)
+  say("恢复练吉他的提醒。")
+  assert.equal(m.ambientGoalFromChat()?.id, "music")
+  say("今后不用提醒我练吉他。")
+  assert.equal(m.ambientGoalFromChat(), null)
+  say("请恢复所有目标提醒。")
+  assert.equal(m.ambientGoalFromChat()?.id, "music")
+  say("以后不要再问我练吉他了。")
+  assert.equal(m.ambientGoalFromChat()?.id, "run")
+  assert.ok(m.listGoals().every(x => !x.lastGoalCareAt))
+}))
+
+await test("requests for space and distress skip due reminders without consuming cooldown", async m => {
+  const before = Date.now() - 5 * 86400000
+  const goal = {type: "project", tags: ["goal"], createdAt: before, updatedAt: before}
+  seed([item("private", "复诊做手术", goal), item("due", "练习吉他", goal)])
+  assert.equal(m.selectGoalCare().id, "due")
+  for (const query of ["我想静一静", "请不要再追问", "我好累", "别催我了", "我今天很难过"]) {
+    const user = m.createChatMessage("user", query)
+    const ready = m.memoryChatOptions(m.selectRecall(query), [user], false).prepareMessages()
+    assert.ok(!ready.some(x => x.content.includes("自然地关心")))
+    assert.equal(m.allowAmbientAfterChat([user, m.createChatMessage("assistant", "好的")]), false)
+    assert.equal(m.allowAmbientAfterChat([{...user, ts: before}]), true)
+  }
+  assert.equal(m.selectGoalCare("下午好").id, "due")
+  assert.ok(m.listGoals().every(x => !x.lastGoalCareAt))
+})
+
+await test("quiet requests outlive acknowledgments but explicit consent and expiry release them", async m => {
+  const before = Date.now() - 5 * 86400000
+  const goal = {type: "project", tags: ["goal"], createdAt: before, updatedAt: before}
+  seed([item("private", "复诊做手术", goal), item("due", "练习吉他", goal)])
+  const user = text => m.createChatMessage("user", text)
+  const reminder = messages => m.memoryChatOptions(m.selectRecall(messages.at(-1).content), messages, false)
+    .prepareMessages().some(x => x.role === "system" && x.content.includes("自然地关心"))
+  for (const query of ["我想静一静", "不要再提我的目标了", "别再提醒我练习吉他了", "请不要再追问", "先别打扰我"]) {
+    const first = user(query)
+    const rest = [m.createChatMessage("assistant", "可以继续聊了"), {...user("可以继续聊了"), origin: "touch"},
+      user("她说可以继续聊了"), user("“现在可以提醒我了”"), user("嗯")]
+    assert.equal(reminder([first, ...rest]), false, query)
+    assert.equal(m.allowAmbientAfterChat([first, ...rest]), false)
+    assert.equal(reminder([first, ...rest, user("现在可以继续聊了")]), true)
+    assert.equal(m.allowAmbientAfterChat([first, ...rest, user("可以提醒我了")]), true)
+    assert.equal(reminder([{...first, ts: Date.now() - 30 * 60000}, ...rest]), true)
+    assert.deepEqual(m.materializeRecall(m.selectRecall(query)).ids, [])
+  }
+  for (const report of ["朋友说我想静一静", "他说，别再催我了", "“我想静一静”是什么意思", "我不想提高音量"]) {
+    assert.equal(reminder([user(report), user("嗯")]), true, report)
+  }
+  assert.ok(m.listGoals().every(x => !x.lastGoalCareAt))
+})
+
+await test("dispatch and ambient respect a newer shared quiet request, including after a journal trim", async m => {
+  const before = Date.now() - 5 * 86400000
+  seed([item("due", "练习吉他", {type: "project", tags: ["goal"], createdAt: before, updatedAt: before})])
+  const stale = m.createChatMessage("user", "我练习吉他的目标是什么？")
+  const request = m.memoryChatOptions(m.selectRecall(stale.content), [stale], false)
+  const reminder = () => request.prepareMessages().some(x => x.role === "system" && x.content.includes("自然地关心"))
+  const recalled = () => request.prepareMessages().some(x => x.role === "system" && x.content.includes("练习吉他"))
+  assert.ok(m.acceptChatMessage(stale))
+  assert.ok(reminder())
+  assert.ok(recalled())
+  assert.ok(m.acceptChatMessage(m.createChatMessage("user", "别再提醒我练习吉他了")))
+  assert.ok(m.acceptChatMessage(m.createChatMessage("user", "嗯")))
+  assert.equal(reminder(), false)
+  assert.equal(recalled(), false)
+  assert.equal(m.allowAmbientFromChat(), false)
+  const ask = m.createChatMessage("user", "你还记得我练习吉他的目标吗？")
+  assert.ok(m.acceptChatMessage(ask))
+  const direct = m.memoryChatOptions(m.selectRecall(ask.content), [ask], false).prepareMessages()
+  assert.ok(direct.some(x => x.role === "system" && x.content.includes("练习吉他")))
+  assert.ok(!direct.some(x => x.content.includes("自然地关心")))
+  assert.ok(m.trimChatPrefix(m.loadChat(false).slice(0, 2), 0, () => true))
+  assert.equal(m.loadChat(false)[0].placeholder, true)
+  assert.equal(reminder(), false)
+  assert.equal(recalled(), false)
+  assert.equal(m.allowAmbientFromChat(), false)
+  assert.ok(m.acceptChatMessage(m.createChatMessage("user", "现在可以提醒我了")))
+  assert.ok(reminder())
+  assert.ok(m.allowAmbientFromChat())
+  assert.ok(m.listGoals().every(x => !x.lastGoalCareAt))
+  files.set("chat.json", "{")
+  assert.equal(reminder(), false)
+  assert.equal(m.allowAmbientFromChat(), false)
+})
+
+await test("goal preparation is read-only and replayed display receipts do not restart cooldown", async m => {
   const before = Date.now() - 5 * 86400000
   seed([item("goal", "考雅思七分", {type: "project", tags: ["goal"], createdAt: before, updatedAt: before})])
   const first = m.selectGoalCare(); assert.ok(first)
-  assert.equal(m.goalCarePrompt(), first.prompt); assert.equal(m.goalCarePrompt(), first.prompt)
+  assert.deepEqual(m.selectGoalCare(), first)
   assert.equal(m.listGoals()[0].updatedAt, before)
   assert.equal(m.commitGoalCare(first), true); assert.equal(m.selectGoalCare(), null)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  assert.equal(m.commitGoalCare(first), false)
+  assert.equal(m.selectGoalCare(), null)
 })
 await test("live user evidence retains message identity and original offset", async m => {
-  const source = {role: "user", content: "我喜欢猫", id: "submitted-user", ts: 1731000000000, utcOffsetMinutes: 480, origin: "input"}
+  const source = {role: "user", content: "先聊聊。  其实我喜欢猫。", id: "submitted-user", ts: 1731000000000, utcOffsetMinutes: 480, origin: "input"}
   await m.extractMemoriesSmart(source.content, null, [], source); await m.flushMemoryPersist(); m.reloadMemory()
   const fact = m.listAll().memories.find(x => x.content.includes("猫"))
-  assert.deepEqual(fact.sourceMessages, [{id: source.id, ts: source.ts, utcOffsetMinutes: 480}])
+  const start = source.content.indexOf("我喜欢猫")
+  assert.deepEqual(fact.sourceMessages, [{id: source.id, ts: source.ts, utcOffsetMinutes: 480,
+    textVersion: m.textFingerprint(source.content), ranges: [{start, end: start + "我喜欢猫".length}]}])
+})
+await test("extraction drops mismatched sources and results from an edited source", async m => {
+  const source = {role: "user", content: "我的书架上有三本园艺书", id: "submitted-user", ts: Date.now()}
+  const llmReply = JSON.stringify({facts: [{content: source.content, type: "fact"}]})
+  await m.extractMemoriesSmart("我叫小白", async () => assert.fail("mismatch reached model"), [], source)
+  assert.deepEqual(m.listAll().memories, [])
+  seed([item("cabinet", "我的书架上有两本园艺书", {type: "fact"})]); m.reloadMemory()
+  let calls = 0
+  await m.extractMemoriesSmart(source.content, async () => {
+    if (++calls === 1) return llmReply
+    source.content = "我的书架上只有工具"
+    return JSON.stringify({memory: []})
+  }, [], source)
+  assert.equal(calls, 2)
+  assert.deepEqual(m.listAll().memories.map(x => x.id), ["cabinet"])
 })
 await test("repeated confirmations and concurrent views preserve all source identities", async m => {
   const first = {id: "source-1", ts: 100, utcOffsetMinutes: 480}
@@ -914,9 +2216,33 @@ await test("an unusable summary can still save memories with usable original evi
   assert.equal(calls, 2)
   const memories = m.listAll().memories
   assert.deepEqual(memories.map(memory => memory.content), ["我喜欢种花"])
-  assert.equal(memories[0].sourceMessages[0].id, "good-source")
+  assert.deepEqual(memories[0].sourceMessages, [{id: "good-source", ts: start, utcOffsetMinutes: undefined,
+    textVersion: m.textFingerprint(messages[0].content), ranges: [{start: 0, end: "我喜欢种花".length}]}])
   assert.equal(m.listAll().summaries.length, 0)
   assert.equal(m.safeTrimDrop(messages.length), 0)
+})
+
+await test("split organization only grounds facts in the part the model saw", async m => {
+  const firstPart = "闲聊。".repeat(3000)
+  const offeredText = "我喜欢爵士乐"
+  const source = {role: "user", id: "long-source", ts: Date.now(), content: firstPart + offeredText + "。"}
+  const messages = [source, ...Array.from({length: 20}, (_, i) => ({
+    role: "assistant", content: "最近的聊天", ts: source.ts + i + 1,
+  }))]
+  const raw = fact => '[99] 聊到主题。\n===MEM===\n' +
+    JSON.stringify({items: [{type: "preference", content: fact, importance: .9}]})
+  let calls = 0
+  const summarize = secondFact => m.summarizeIfNeeded(messages, async () => raw(calls++ === 0 ? offeredText : secondFact), true, true)
+  assert.equal(await summarize("我喜欢小提琴"), false)
+  assert.equal(calls, 2)
+  assert.deepEqual(m.listAll().memories, [])
+  calls = 0
+  assert.equal(await summarize(offeredText), false)
+  assert.equal(calls, 2)
+  const [saved] = m.listAll().memories
+  assert.equal(saved.content, offeredText)
+  assert.deepEqual(saved.sourceMessages[0].ranges, [{start: firstPart.length, end: firstPart.length + offeredText.length}])
+  assert.equal(saved.sourceMessages[0].textVersion, m.textFingerprint(source.content))
 })
 
 for (const [reply, expected] of [
@@ -1198,7 +2524,8 @@ for (const fallback of [false, true]) for (const legacy of [false, true]) {
     const beijing = m.listAll(true).memories.find(x => x.content === "我住在北京")
     assert.ok(beijing); assert.equal(beijing.sourceTs, 100)
     assert.ok(beijing.invalidAt); assert.ok(!m.listAll(true).memories.find(x => x.id === known.id).invalidAt)
-    assert.deepEqual(beijing.sourceMessages ?? [], legacy ? [] : [{id: "message-0", ts: 100, utcOffsetMinutes: 480}])
+    assert.deepEqual(beijing.sourceMessages ?? [], legacy ? [] : [{id: "message-0", ts: 100, utcOffsetMinutes: 480,
+      textVersion: m.textFingerprint(messages[0].content), ranges: [{start: 0, end: messages[0].content.length}]}])
   })
 }
 await test("generated touch descriptions are not user fact sources", async m => {

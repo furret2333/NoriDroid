@@ -16,15 +16,18 @@ export interface PomodoroOptions {
     showPanel: (panel: "pomo" | "pomoStats") => void
     persistSettings: () => string
     applyQuiet: () => void
+    studyOpen?: () => boolean
 }
 
 /** The native engine owns timing; this controller owns its main-window presentation. */
-export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}: PomodoroOptions) => {
+export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet, studyOpen = () => false}: PomodoroOptions) => {
     const pomoFocusMuteOn = ref(false)
 	type PomoPhase = "idle" | "focus" | "break" | "countUp"
-	interface PomoStateT {now?: number; days?: Record<string, number>; sessionId?: string; revision?: number; eventSeq?: number; goal?: string; rounds?: number; longEvery?: number; cycleEnabled?: boolean; isLongBreak?: boolean; rebootPending?: boolean; durationMs?: number; autoFocus?: boolean; phase: PomoPhase; paused: boolean; endAt: number; remainMs: number; focusMin: number; breakMin: number; autoBreak: boolean; startedAt: number; elapsedMs?: number; remainingMs?: number}
+	type StudyCommand = "start" | "pause" | "resume" | "stop"
+	interface PomoStateT {study?: boolean; now?: number; days?: Record<string, number>; sessionId?: string; revision?: number; eventSeq?: number; goal?: string; rounds?: number; longEvery?: number; cycleEnabled?: boolean; isLongBreak?: boolean; rebootPending?: boolean; durationMs?: number; autoFocus?: boolean; phase: PomoPhase; paused: boolean; endAt: number; remainMs: number; focusMin: number; breakMin: number; autoBreak: boolean; startedAt: number; elapsedMs?: number; remainingMs?: number}
 	interface PomoDay {focusMin: number; done: number; abort: number; countUpMin: number}
 	interface PomoBridgeT {
+	    pomoStudyAction?: (action: StudyCommand, sessionId: string, revision: number) => string
 	    pomoDashboard?: () => string
 	    pomoStartPlan?: (options: string) => string
 	    pomoStartFree?: (goal: string) => string
@@ -60,6 +63,15 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	const pomoConfigError = ref("")
 	const pomoMessage = ref("")
 	const pomoBusy = ref(false)
+	const studyReady = ref(false)
+	const studyMessage = ref("")
+	let studyReceipt: {elapsedMs: number; seq: number} | undefined
+	const recordedDuration = (ms: number): string => {
+		const min = Math.floor(ms / 60000)
+		const sec = Math.floor(ms / 1000) % 60
+		if (!min) return sec ? `${sec} 秒` : "不足 1 秒"
+		return `${min} 分钟${sec ? " " + sec + " 秒" : ""}`
+	}
 	const pomoSyncedAt = ref(0)
 	const pomoSyncPending = ref(false)
 	const pomoReminder = ref<{permission: boolean; channel: boolean; controlChannel?: boolean; exact: boolean; scheduleError?: string} | null>(null)
@@ -79,7 +91,7 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 		{label: "15+3", focus: 15, break: 3},
 	]
 	// 音效不再打进包 (2026-10-02): 全部走本地目录 /sfx-local/ 供流 (设置里「下载音效」下到本机)
-	const POMO_SFX = {start: "/sfx-local/start.m4a", complete: "/sfx-local/complete.m4a", ret: "/sfx-local/return.m4a", abandon: "/sfx-local/abandon.m4a"}
+	const POMO_SFX = {start: "/sfx-local/start.m4a", complete: "/sfx-local/complete.m4a", ret: "/sfx-local/return.m4a"}
 	// PomoStatsFile 类型: 多了可选的 celebrated (里程碑) 与 total/best (终身累计/最佳记录)。
 	// **必须是 reactive**: 模板直接读 pomoStats.total / .best, 而 pomoDay/addToStore/migrateStats
 	// 都是原地改这个对象 —— 用普通 let 时改动不触发重渲染 (统计页的"累计"会一直显示加载前的 0)。
@@ -154,11 +166,15 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	let pomoSnapshotAt = performance.now()
 
 	const pomoStateSet = (json: string): boolean => {
+		studyReady.value = false
 		try {
 			const s = JSON.parse(json)
 			if (!s || !["idle", "focus", "break", "countUp"].includes(s.phase)) { pomoError.value = s?.message || "计时状态读取失败，请重试"; return false }
 			const finiteMs = (v: unknown): number => Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0
-			pomo.value = {now: finiteMs(s.now) || Date.now(), days: s.days || {}, sessionId: s.sessionId, revision: finiteMs(s.revision), eventSeq: finiteMs(s.eventSeq), goal: String(s.goal || ""), rounds: finiteMs(s.rounds), longEvery: finiteMs(s.longEvery), cycleEnabled: !!s.cycleEnabled, isLongBreak: !!s.isLongBreak, rebootPending: !!s.rebootPending, durationMs: finiteMs(s.durationMs), autoFocus: !!s.autoFocus, phase: s.phase, paused: !!s.paused, endAt: finiteMs(s.endAt), remainMs: finiteMs(s.remainMs), focusMin: finiteMs(s.focusMin), breakMin: finiteMs(s.breakMin), autoBreak: !!s.autoBreak, startedAt: finiteMs(s.startedAt),
+			studyReady.value = !!noriB()?.pomoStudyAction && Number.isSafeInteger(s.revision) && s.revision >= 0 &&
+				(s.phase === "idle" || !!s.sessionId)
+			if (s.phase !== "idle") studyReceipt = undefined
+			pomo.value = {study: s.study === true && s.phase === "focus", now: finiteMs(s.now) || Date.now(), days: s.days || {}, sessionId: s.sessionId, revision: finiteMs(s.revision), eventSeq: finiteMs(s.eventSeq), goal: String(s.goal || ""), rounds: finiteMs(s.rounds), longEvery: finiteMs(s.longEvery), cycleEnabled: !!s.cycleEnabled, isLongBreak: !!s.isLongBreak, rebootPending: !!s.rebootPending, durationMs: finiteMs(s.durationMs), autoFocus: !!s.autoFocus, phase: s.phase, paused: !!s.paused, endAt: finiteMs(s.endAt), remainMs: finiteMs(s.remainMs), focusMin: finiteMs(s.focusMin), breakMin: finiteMs(s.breakMin), autoBreak: !!s.autoBreak, startedAt: finiteMs(s.startedAt),
 				...(s.elapsedMs !== undefined ? {elapsedMs: finiteMs(s.elapsedMs), remainingMs: finiteMs(s.remainingMs)} : {})}
 			pomoSnapshotAt = performance.now()
 	        pomoDisplayAt.value = pomoSnapshotAt
@@ -167,11 +183,11 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	}
 	const pomoSyncFocus = (): void => {
 	    const active = pomo.value.phase !== "idle"
-	    if (active && !pomoFocus.value) pomoFocusMuteStart()
+	    if (active && !pomoFocus.value && !(pomo.value.study && pomoSulk?.stage === "sulk")) pomoFocusMuteStart()
 	    else if (!active && pomoFocus.value) pomoFocusMuteEnd()
 	    pomoFocus.value = active
 	    if (active) pomoWidgetOn.value = true
-	    pomoFocusMuteOn.value = !pomoQuietUser && (pomoSulk?.stage === "sulk" || active && (pomo.value.paused ? pomoCfg.quietPaused : pomo.value.phase === "break" ? pomoCfg.quietBreak : pomoCfg.quietFocus))
+	    pomoFocusMuteOn.value = !pomoQuietUser && (pomoSulk?.stage === "sulk" || !!pomo.value.study || active && (pomo.value.paused ? pomoCfg.quietPaused : pomo.value.phase === "break" ? pomoCfg.quietBreak : pomoCfg.quietFocus))
 	    pomoQuietHeld.value = pomoFocusMuteOn.value
 	    applyQuiet()
 	}
@@ -186,24 +202,31 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 			if (e.seq) pomoLastAnnounced = e.seq
 			const b = noriB()
 			if (b?.pomoState) pomoStateSet(b.pomoState())
-			pomoSyncFocus()
 			pomoStatsLoad()
+			pomoSyncFocus()
 			pomoUpdateDisplay()
 			// 已结束很久的后台事件只补账，避免重新打开时连续播报旧提示。
 			if (e.reason && e.reason !== "complete" || e.endedAt && Date.now() - e.endedAt > 15000) return
+			if (e.study) {
+				if (pomo.value.phase === "idle" && !document.hidden) studyEnded(e.elapsedMs, e.seq)
+				return
+			}
 			pomoMessage.value = e.phase === "focus" ? `本段 ${Math.round((e.elapsedMs || pomo.value.focusMin * 60000) / 60000)} 分钟已记录，做得很好。今天已积累 ${pomoSummary.value.todayMin} 分钟。` : "休息结束了，准备好再继续。"
 			if (e.phase === "focus") {
 				// 专注到点后进入休息 —— 仍在一个番茄周期内, 保持静音, 不在这里还原
-				if (!b?.pomoStats) {
+				if (!b?.pomoStats && !b?.pomoDashboard) {
 					const day = pomoDay()
 					day.done++; day.focusMin += pomo.value.focusMin
 					addToStore(pomoStats, {focusMin: pomo.value.focusMin, done: 1})
 					pomoStatsSave()
 				}
+				if (pomoError.value) pomoMessage.value = "计时已结束，统计待更新。"
+				if (studyOpen()) return
 				if (pomoCfg.feedback !== "silent") playSfxFile(POMO_SFX.complete)
 				if (pomoCfg.feedback !== "silent" && isTtsReady(cfg)) { try { void speakTTS(cfg, "专注完成，做得很好。休息一下吧，我看着时间。") } catch { /* 忽略 */ } }
 			} else {
 				// 休息结束 = 一个完整番茄跑完 → 还原进专注前的安静设置 (BGM 恢复)
+				if (studyOpen()) return
 				if (pomoCfg.feedback !== "silent") playSfxFile(POMO_SFX.ret)
 				if (pomoCfg.feedback !== "silent" && isTtsReady(cfg)) { try { void speakTTS(cfg, "休息够了？回来吧，我陪着你。") } catch { /* 忽略 */ } }
 			}
@@ -306,7 +329,10 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	    if (pomoSulk.timer) clearTimeout(pomoSulk.timer)
 	    const left = pomoSulk.until - Date.now()
 	    if (left <= 0) { pomoSulkRestore(); return }
-	    pomoSulk.timer = window.setTimeout(pomoSulkRestore, left)
+	    pomoSulk.timer = window.setTimeout(() => {
+	        if (pomo.value.study) pomoFocusMuteStart()
+	        else pomoSulkRestore()
+	    }, left)
 	}
 	const pomoSulkStart = (): void => {
 	    if (pomoQuietUser || !pomoCfg.quietFocus) return
@@ -332,6 +358,58 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	    pomoArmSulk(); pomoSyncFocus()
 	}
 
+	// 自习室和普通面板共用原生快照。结束后仅依据私有账本的处理进度反馈，
+	// 公共副本待同步不影响入账，重试也不会再次结束同一段。
+	const studyEnded = (elapsedMs: number, seq: number): void => {
+		const confirmed = !pomoError.value && seq > 0 && (pomoStats.lastEventSeq || 0) >= seq
+		studyReceipt = confirmed ? undefined : {elapsedMs, seq}
+		studyMessage.value = confirmed ? `已记录 ${recordedDuration(elapsedMs)}` : "计时已结束，统计待更新。"
+		pomoMessage.value = studyMessage.value
+	}
+	const studyAction = (kind: StudyCommand | "refresh", expected: Pick<PomoStateT, "sessionId" | "revision"> = pomo.value): void => {
+		const bridge = noriB()
+		studyMessage.value = ""
+		if (kind === "refresh") {
+			studyReady.value = false
+			pomoRefresh()
+			if (!studyReady.value) studyMessage.value = "计时暂时不可用，可以先坐一会儿。"
+			else if (studyReceipt && pomo.value.phase === "idle") studyEnded(studyReceipt.elapsedMs, studyReceipt.seq)
+			return
+		}
+		if (kind !== "start" && !pomo.value.study) {
+			pomoRefresh()
+			studyMessage.value = "计时状态已变化，已显示当前计时。"
+			return
+		}
+		if (!bridge?.pomoStudyAction || !studyReady.value || expected.revision === undefined ||
+			(kind !== "start" && !expected.sessionId)) {
+			studyReady.value = false
+			studyMessage.value = "计时暂时不可用，请刷新后重试。"
+			return
+		}
+		try {
+			const raw = bridge.pomoStudyAction(kind, kind === "start" ? "" : expected.sessionId ?? "", expected.revision)
+			const result = JSON.parse(raw)
+			if (!pomoStateSet(raw)) throw new Error("计时未确认")
+			if (result.conflict) {
+				studyMessage.value = "计时状态已变化，已显示当前计时。"
+			} else if (kind === "stop") {
+				if (!result.endedStudy || !Number.isFinite(result.elapsedMs) || !Number.isSafeInteger(result.eventSeq)) throw new Error("结束未确认")
+				pomoStatsLoad()
+				studyEnded(result.elapsedMs, result.eventSeq)
+			} else if (kind === "start") {
+				studyReceipt = undefined
+				pomoMessage.value = ""
+				if (pomoCfg.notify && pomoReminder.value?.permission === false) studyMessage.value = "系统通知未开启，计时照常进行。"
+			}
+			pomoSyncFocus()
+			pomoUpdateDisplay()
+		} catch {
+			pomoRefresh()
+			studyMessage.value = kind === "stop" ? "结束未确认，请核对当前计时。" : "操作未确认，请核对当前计时。"
+		}
+	}
+
 	/* 操作 */
 	const pomoStartImpl = (f: number, b: number): void => {
 		const b2 = noriB()
@@ -344,21 +422,22 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 		pomoSyncFocus()
 		pomoStatsLoad()
 		pomoUpdateDisplay()
-		if (pomoCfg.feedback !== "silent") playSfxFile(POMO_SFX.start)
+		if (!studyOpen() && pomoCfg.feedback !== "silent") playSfxFile(POMO_SFX.start)
 		if (pomoCfg.notify && pomoReminder.value?.permission === false) pomoMessage.value = "计时已开始；系统通知未开启，可在循环与提醒中开启。"
 	}
-	const pomoCountUpImpl = (): void => {
+	const pomoCountUpImpl = (preserveAudio = false): void => {
 		const b = noriB()
 		if (!b?.pomoStartCountUp) return
 		pomoQuietUser = false
 		b.pomoSetNotify?.(pomoCfg.notify)
-		if (!pomoStateSet(b.pomoStartFree ? b.pomoStartFree(pomoCfg.goal) : b.pomoStartCountUp())) return
+		if (!pomoStateSet(b.pomoStartFree ? b.pomoStartFree(preserveAudio ? "" : pomoCfg.goal) : b.pomoStartCountUp())) return
+		if (preserveAudio) pomoSulkCancelByUser()
 		pomoWidgetOn.value = true
 		pomoFocusMuteStart()
 		pomoSyncFocus()
 		pomoStatsLoad()
 		pomoUpdateDisplay()
-		if (pomoCfg.feedback !== "silent") playSfxFile(POMO_SFX.start)
+		if (!studyOpen() && pomoCfg.feedback !== "silent") playSfxFile(POMO_SFX.start)
 		if (pomoCfg.notify && pomoReminder.value?.permission === false) pomoMessage.value = "计时已开始；系统通知未开启，可在循环与提醒中开启。"
 	}
 	const pomoPauseBtn = (): void => {
@@ -381,19 +460,17 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 		if (r.endedPhase === "focus") pomoSulkStart()
 		pomoSyncFocus()
 		pomoUpdateDisplay()
-		if (b.pomoStats) pomoStatsLoad()
+		if (b.pomoStats || b.pomoDashboard) pomoStatsLoad()
 		if (r.endedPhase === "focus") {
-			if (!b.pomoStats) {
+			if (!b.pomoStats && !b.pomoDashboard) {
 				const day = pomoDay()
 				const elMin = (r.elapsedMs || 0) / 60000
 				day.abort++; day.focusMin += elMin
 				addToStore(pomoStats, {focusMin: elMin})
 				pomoStatsSave()
 			}
-			if (pomoCfg.feedback === "character") playSfxFile(POMO_SFX.abandon)
-			if (pomoCfg.feedback !== "silent" && isTtsReady(cfg)) { try { void speakTTS(cfg, pomoCfg.feedback === "character" ? "……好吧。" : "这段时间已经记下了，需要时再继续。") } catch { /* 忽略 */ } }
 		} else if (r.endedPhase === "countUp") {
-			if (!b.pomoStats) {
+			if (!b.pomoStats && !b.pomoDashboard) {
 				const day = pomoDay()
 				const elMin = (r.elapsedMs || 0) / 60000
 				day.countUpMin += elMin
@@ -428,7 +505,7 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	const pomoGoLabel = computed((): string => {
 		const p = pomo.value.phase
 		if (p === "countUp") return "保存并转倒计时"
-		if (p === "focus") return "放弃当前"
+		if (p === "focus") return "结束并保存"
 		if (p === "break") return "结束休息"
 		return `开始专注 ${pomoCfg.focusMin} 分钟`
 	})
@@ -553,7 +630,7 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 		(() => { try { return localStorage.getItem(POMO_HINT_DAY_KEY) || "" } catch { return "" } })(),
 	)
 	/** 清掉过期的"已提过"标记 (跨天自动重置, 无需定时器) */
-	const focusHintFresh = (): boolean => focusHintDay.value !== pomoStatDayKey()
+	const focusHintFresh = (): boolean => !studyOpen() && !pomo.value.study && focusHintDay.value !== pomoStatDayKey()
 	const markFocusHinted = (): void => {
 		focusHintDay.value = pomoStatDayKey()
 		try { localStorage.setItem(POMO_HINT_DAY_KEY, focusHintDay.value) } catch { /* 忽略 */ }
@@ -626,11 +703,31 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	    if (pomoBusy.value) return
 	    pomoBusy.value = true; pomoMessage.value = ""
 	    try {
-	        const before = pomo.value.phase, elapsed = Math.floor((pomo.value.elapsedMs || 0) / 60000)
-	        if (kind === "start") pomoStartImpl(pomoCfg.focusMin, pomoCfg.breakMin)
+	        const before = pomo.value.phase, elapsed = recordedDuration(pomo.value.elapsedMs || 0)
+	        if (pomo.value.study && (kind === "pause" || kind === "stop")) {
+	            pomoConfirmEnd.value = false
+	            studyAction(kind === "stop" ? kind : pomo.value.paused ? "resume" : "pause", pomo.value)
+	            pomoMessage.value = studyMessage.value
+	            return
+	        }
+	        if (kind === "quick25" || kind === "free") {
+	            const bridge = noriB()
+	            if (!bridge?.pomoState || !(kind === "free" ? bridge.pomoStartCountUp : bridge.pomoStart) || !pomoStateSet(bridge.pomoState())) throw new Error("请先刷新计时")
+	            if (pomo.value.phase !== "idle") { pomoMessage.value = "已有计时，未开启新一轮。"; return }
+	            if (kind === "free") pomoCountUpImpl(true)
+	            else pomoStartImpl(25, pomoCfg.breakMin)
+	        }
+	        else if (kind === "start") pomoStartImpl(pomoCfg.focusMin, pomoCfg.breakMin)
 	        else if (kind === "countUp") pomoCountUpImpl()
 	        else if (kind === "pause") pomoPauseBtn()
-	        else if (kind === "stop") { pomoConfirmEnd.value = false; const saved = pomoStopBtn(); if (saved !== undefined && pomo.value.phase === "idle") pomoMessage.value = `本段 ${Math.floor(saved / 60000)} 分钟已记录。每一段投入都算数。` }
+	        else if (kind === "stop") {
+	            pomoConfirmEnd.value = false
+	            const saved = pomoStopBtn()
+	            if (saved !== undefined && pomo.value.phase === "idle") {
+	                pomoMessage.value = before === "break" ? "休息已结束。" : pomoError.value ?
+	                    "计时已结束，统计待更新。" : `本段 ${recordedDuration(saved)} 已记录。`
+	            }
+	        }
 	        else if (kind === "notify") pomoOnNotifyChange()
 	        else if (kind === "stats") openPomoStats()
 	        else if (kind === "retry") { pomoRefresh(); if (!pomoSettingsReadable) pomoCfgLoad(); if (pomoSettingsReady && pomoSettingsReadable) { const result = persistSettings(); pomoConfigError.value = result === "ok" ? "" : "设置保存失败，请检查存储权限" } }
@@ -644,7 +741,7 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	            const raw = noriB()?.pomoRestoreBackup?.(pomoBackupContent); if (!raw) throw new Error("恢复接口不可用")
 	            pomoAcceptDashboard(raw); pomoRestorePreview.value = ""; pomoBackupContent = ""; pomoMessage.value = "记录已恢复；恢复前副本保存在 pomo-before-restore.json。"
 	        }
-	        if ((kind === "start" || kind === "countUp") && before !== "idle" && before !== pomo.value.phase) pomoMessage.value = `已保存上一段 ${elapsed} 分钟，新的计时已开始。`
+	        if ((kind === "start" || kind === "countUp") && before !== "idle" && before !== pomo.value.phase) pomoMessage.value = pomoError.value ? "新的计时已开始，上一段统计待更新。" : `已保存上一段 ${elapsed}，新的计时已开始。`
 	        else if ((kind === "start" || kind === "countUp") && before === "idle" && pomo.value.phase !== "idle" && !pomoMessage.value && pomoCfg.feedback !== "silent") pomoMessage.value = "这一段，Nori 陪你一起。按自己的节奏就好。"
 	    } catch(e) { pomoError.value = `操作未完成：${(e as Error).message}` }
 	    finally { window.setTimeout(() => { pomoBusy.value = false }, 250) }
@@ -777,6 +874,7 @@ export const usePomodoro = ({cfg, panel, showPanel, persistSettings, applyQuiet}
 	return {
 	    pomo, pomoCfg, pomoWidgetOn, pomoMini, pomoPos, pomoFocusMuteOn, openFocusFromChat, chatGoalChoices,
 	    pomoStats, pomoStatsReady, pomoError, pomoConfigError, pomoMessage,
+	    studyReady, studyMessage, studyAction,
 	    pomoBusy, pomoQuietHeld, pomoRestorePreview, pomoConfirmEnd,
 	    pomoFmt, pomoPct, pomoPhaseText, pomoEndText, pomoLiveMin,
 	    pomoSummary, pomoRange, pomoRangeBars, pomoRangeSummary, pomoSelectedDay,

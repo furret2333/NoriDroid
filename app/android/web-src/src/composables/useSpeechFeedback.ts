@@ -36,6 +36,8 @@ export const useSpeechFeedback = (options: SpeechFeedbackOptions) => {
 
 	// 竖屏回复独立于历史展开状态；只保存本次展示，不改聊天持久化。
 	const portraitReply = ref("")
+	const portraitReplySource = ref<string>()
+	const aiBubbleSource = ref<string>()
 	let portraitReplyTimer: ReturnType<typeof setTimeout> | null = null
 	const clearPortraitReplyTimer = (): void => {
 		if (portraitReplyTimer) clearTimeout(portraitReplyTimer)
@@ -49,8 +51,9 @@ export const useSpeechFeedback = (options: SpeechFeedbackOptions) => {
 			portraitReplyTimer = null
 		}, ms ?? Math.min(16000, Math.max(9000, portraitReply.value.length * 80)))
 	}
-	const showPortraitReply = (text: string, ms?: number): void => {
+	const showPortraitReply = (text: string, ms?: number, sourceId?: string): void => {
 		portraitReply.value = text
+		portraitReplySource.value = sourceId
 		if (options.touchStreaming() && options.panel() === "touch") options.updateTouchReplyPreview(text)
 		schedulePortraitReplyClear(ms)
 	}
@@ -59,9 +62,10 @@ export const useSpeechFeedback = (options: SpeechFeedbackOptions) => {
 	 *  `ms` 默认 9s（AI 回复 / ambient 搭话沿用原行为）。
 	 *  摸头台词传更长的值：它的收尾自己做（说完即收 + 兜底），**必须**保证这里的定时器
 	 *  不会更早把字抹掉（否则"她还没说完，字就没了"）。 */
-	const showAiBubble = (t: string, ms = 9000) => {
+	const showAiBubble = (t: string, ms = 9000, sourceId?: string) => {
 		aiBubble.value = t
-		showPortraitReply(t, ms)
+		aiBubbleSource.value = sourceId
+		showPortraitReply(t, ms, sourceId)
 		if (aiBubbleTimer) clearTimeout(aiBubbleTimer)
 		aiBubbleTimer = setTimeout(() => { aiBubble.value = "" }, ms)
 	}
@@ -173,6 +177,7 @@ export const useSpeechFeedback = (options: SpeechFeedbackOptions) => {
 	const registerSpeakingHandler = (): void => {
 		onSpeakingChange((playing) => {
 			speaking.value = playing
+			if (speaking.value !== playing) return // 原生拒绝焦点时同步停播，丢弃旧的“开口”通知。
 			// TTS 闪避: Nori 开口朗读时背景音乐自动压低到 20%, 说完恢复
 			setBgmDucking(playing)
 			/* 摸头台词的气泡"说完即收" —— ⚠ `onSpeakingChange` 是**单槽赋值**
@@ -212,7 +217,7 @@ export const useSpeechFeedback = (options: SpeechFeedbackOptions) => {
 	}
 
 	return {
-		touchBubble, aiBubble, portraitReply, speaking,
+		touchBubble, aiBubble, aiBubbleSource, portraitReply, portraitReplySource, speaking,
 		triggerBubble, showAiBubble, showPortraitReply, clearPortraitReplyTimer,
 		schedulePortraitReplyClear, maybeSpeakPetLine, clearPetLineBubble, speakSideLine,
 		registerSpeakingHandler, bindReplyWatcher, clearReplyTimers, clearTouchBubbleTimer,

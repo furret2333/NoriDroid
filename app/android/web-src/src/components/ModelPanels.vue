@@ -1,12 +1,12 @@
 <template>
 <template v-if="panel === 'model'">
 	<div v-if="listError" class="empty">{{ listError }}</div>
-	<div v-else-if="!modelList.length" class="empty">正在获取模型列表…</div>
-	<div v-else class="grid">
-		<div v-for="m in modelList" :key="m.id" class="mc" :class="{on: m.id === currentModelId}" @click="emit('pick', m.id)">
-			<div class="thumb"><img :src="coverUrl(m.id)" @error="hideThumb" /></div>
+	<div v-if="!listError && !modelList.length" class="empty">正在获取形象列表…</div>
+	<div v-if="modelList.length" class="grid">
+		<button type="button" v-for="m in modelList" :key="m.id" class="mc" :class="{on: m.id === currentModelId}" @click="emit('pick', m.id)">
+			<div class="thumb"><img alt="" :src="coverUrl(m.id)" @error="hideThumb" /></div>
 			<div class="mname">{{ m.name }}</div>
-		</div>
+		</button>
 	</div>
 </template>
 

@@ -47,7 +47,8 @@ object PomodoroEngine {
             for (k in d.keys()) days[k] = d.getLong(k)
             val t = PomodoroTimeline(o.getString("phase"), o.getBoolean("paused"), o.getInt("focusMin"),
                 o.getInt("breakMin"), o.getBoolean("autoBreak"), o.getLong("accumulated"),
-                o.getLong("segmentWall"), o.getLong("segmentMono"), o.getInt("boot"), days)
+                o.getLong("segmentWall"), o.getLong("segmentMono"), o.getInt("boot"), days,
+                study = o.optBoolean("study"))
             t.sessionId = o.optString("sessionId").ifBlank { "legacy-${t.segmentWall}" }
             t.autoFocus = o.optBoolean("autoFocus")
             t.cycleEnabled = o.optBoolean("cycleEnabled")
@@ -83,7 +84,7 @@ object PomodoroEngine {
 
     /** 状态转移与事件追加同一次同步提交，避免进程被回收后只剩状态没有记录。 */
     private fun persist(ctx: Context, t: PomodoroTimeline, event: JSONObject? = null) {
-        val o = JSONObject().put("phase", t.phase).put("paused", t.paused)
+        val o = JSONObject().put("phase", t.phase).put("paused", t.paused).put("study", t.study)
             .put("focusMin", t.focusMin).put("breakMin", t.breakMin).put("autoBreak", t.autoBreak)
             .put("accumulated", t.accumulated).put("segmentWall", t.segmentWall)
             .put("segmentMono", t.segmentMono).put("boot", t.boot).put("days", JSONObject(t.days as Map<*, *>))
@@ -104,7 +105,7 @@ object PomodoroEngine {
 
     private fun event(t: PomodoroTimeline, now: PomoClock, reason: String, endedWall: Long = now.wall): JSONObject {
         t.checkpoint(now)
-        return JSONObject().put("type", "end").put("phase", t.phase).put("reason", reason)
+        return JSONObject().put("type", "end").put("phase", t.phase).put("reason", reason).put("study", t.study)
             .put("elapsedMs", t.accumulated).put("endedAt", endedWall).put("sessionId", t.sessionId).put("goal", t.goal)
             .put("endedDay", PomodoroTimeline.dayKey(endedWall)).put("days", JSONObject(t.days as Map<*, *>))
     }
@@ -112,7 +113,7 @@ object PomodoroEngine {
     private fun snapshot(t: PomodoroTimeline, now: PomoClock): JSONObject {
         val elapsed = t.elapsed(now)
         val remaining = if (t.phase == "idle" || t.phase == "countUp") 0 else t.remaining(now)
-        return JSONObject().put("phase", t.phase).put("paused", t.paused).put("elapsedMs", elapsed)
+        return JSONObject().put("phase", t.phase).put("paused", t.paused).put("elapsedMs", elapsed).put("study", t.study)
             .put("remainingMs", remaining).put("now", now.wall)
             .put("endAt", if (remaining > 0) now.wall + remaining else 0)
             .put("remainMs", if (t.phase == "countUp") elapsed else remaining)
@@ -141,6 +142,23 @@ object PomodoroEngine {
         return snapshot(t, now).toString()
     }
 
+    /** 在同一把锁、同一时刻处理到点与用户操作，冲突时只回传当前状态。 */
+    @Synchronized fun studyAction(ctx: Context, action: String, sessionId: String, revision: Long): String {
+        val now = clock(ctx)
+        completeIfDueAt(ctx.applicationContext, now)
+        val current = load(ctx, now)
+        if (!current.acceptsAction(action, sessionId, revision, p(ctx).getLong("revision", 0))) {
+            return snapshot(current, now).put("conflict", true).toString()
+        }
+        return when (action) {
+            "start" -> startFocus(ctx, current.startStudy(now), now)
+            "pause" -> pauseCurrent(ctx, current, now)
+            "resume" -> resumeCurrent(ctx, current, now)
+            "stop" -> stopCurrent(ctx, current, now)
+            else -> error("不支持的计时操作")
+        }
+    }
+
     @Synchronized fun start(ctx: Context, focusMin: Int, breakMin: Int, autoBreak: Boolean): String {
         return startPlan(ctx, JSONObject().put("focusMin", focusMin).put("breakMin", breakMin).put("autoBreak", autoBreak))
     }
@@ -154,6 +172,10 @@ object PomodoroEngine {
             autoFocus = options.optBoolean("autoFocus"), cycleEnabled = options.optBoolean("cycleEnabled"),
             longEvery = options.optInt("longEvery", 4).coerceIn(2, 12), longBreakMin = options.optInt("longBreakMin", 15).coerceIn(1, 60),
             rounds = previous.rounds, goal = options.optString("goal").take(100))
+        return startFocus(ctx, t, now)
+    }
+
+    private fun startFocus(ctx: Context, t: PomodoroTimeline, now: PomoClock): String {
         persist(ctx, t)
         schedule(ctx, t, now)
         updateRunningNotification(ctx, t)
@@ -177,16 +199,19 @@ object PomodoroEngine {
         cancelTickAndAlarm(ctx)
         if (t.phase != "idle") {
             val e = event(t, now, "switch")
-            t.phase = "idle"; t.paused = false
-            persist(ctx, t, e)
+            persist(ctx, t.stopped(), e)
         }
     }
 
     @Synchronized fun pause(ctx: Context, expectedSession: String? = null): String {
-        completeIfDue(ctx)
         val now = clock(ctx)
+        completeIfDueAt(ctx.applicationContext, now)
         val t = load(ctx, now)
         t.requireSession(expectedSession)
+        return pauseCurrent(ctx, t, now)
+    }
+
+    private fun pauseCurrent(ctx: Context, t: PomodoroTimeline, now: PomoClock): String {
         if (t.phase != "idle" && !t.paused) {
             t.pause(now)
             persist(ctx, t)
@@ -198,7 +223,10 @@ object PomodoroEngine {
 
     @Synchronized fun resume(ctx: Context): String {
         val now = clock(ctx)
-        val t = load(ctx, now)
+        return resumeCurrent(ctx, load(ctx, now), now)
+    }
+
+    private fun resumeCurrent(ctx: Context, t: PomodoroTimeline, now: PomoClock): String {
         require(!t.rebootPending) { "请先选择是否计入离线时段" }
         if (t.phase != "idle" && t.paused) {
             t.resume(now)
@@ -210,20 +238,25 @@ object PomodoroEngine {
     }
 
     @Synchronized fun stop(ctx: Context, expectedSession: String? = null): String {
-        completeIfDue(ctx)
         val now = clock(ctx)
+        completeIfDueAt(ctx.applicationContext, now)
         val t = load(ctx, now)
         t.requireSession(expectedSession)
+        return stopCurrent(ctx, t, now)
+    }
+
+    private fun stopCurrent(ctx: Context, t: PomodoroTimeline, now: PomoClock): String {
         val ended = t.phase
         val e = if (ended != "idle") event(t, now, "stop") else null
         val elapsed = t.accumulated
-        cancelTickAndAlarm(ctx)
-        val idle = t.copy(phase = "idle", paused = false, accumulated = 0, days = linkedMapOf(), rebootPending = false)
+        val idle = t.stopped()
         persist(ctx, idle, e)
+        cancelTickAndAlarm(ctx)
         updateRunningNotification(ctx, idle)
         (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_ID)
         push(JSONObject().put("type", "state").toString())
-        return snapshot(idle, now).put("endedPhase", ended).put("elapsedMs", elapsed).toString()
+        return snapshot(idle, now).put("endedPhase", ended).put("endedStudy", t.study)
+            .put("elapsedMs", elapsed).toString()
     }
 
     private val tickRunnable = Runnable { appCtx?.let { completeIfDue(it) } }
@@ -253,8 +286,11 @@ object PomodoroEngine {
 
     @Synchronized fun completeIfDue(ctx0: Context) {
         val ctx = ctx0.applicationContext
+        completeIfDueAt(ctx, clock(ctx))
+    }
+
+    private fun completeIfDueAt(ctx: Context, now: PomoClock) {
         ensure(ctx)
-        val now = clock(ctx)
         var t = load(ctx, now)
         // 正向计时跨开机无法证明真实专注：保留已确认段，暂停等待用户选择。
         if (t.phase == "countUp" && !t.paused && t.boot != now.boot) {
@@ -277,7 +313,7 @@ object PomodoroEngine {
             val next = t.nextAfterCompletion(ended, fresh)
             persist(ctx, next, e)
             cancelTickAndAlarm(ctx)
-            if (fresh) {
+            if (fresh && !t.study) {
                 if (focus) notify(ctx, "番茄完成 🍅", "专注 ${t.focusMin} 分钟完成。")
                 else notify(ctx, "休息结束", "回来继续吧，我陪着你。")
             }
@@ -366,10 +402,16 @@ object PomodoroEngine {
     }
 
     @Synchronized fun notificationAction(ctx: Context, session: String, revision: Long, action: String) {
-        completeIfDue(ctx)
-        val t = load(ctx, clock(ctx))
-        if (session != t.sessionId || revision != p(ctx).getLong("revision", 0)) return
-        when (action) { "pause" -> pause(ctx, session); "resume" -> if (!t.rebootPending) resume(ctx); "stop" -> stop(ctx, session) }
+        if (action != "pause" && action != "resume" && action != "stop") return
+        val now = clock(ctx)
+        completeIfDueAt(ctx.applicationContext, now)
+        val t = load(ctx, now)
+        if (!t.acceptsAction(action, session, revision, p(ctx).getLong("revision", 0))) return
+        when (action) {
+            "pause" -> pauseCurrent(ctx, t, now)
+            "resume" -> resumeCurrent(ctx, t, now)
+            "stop" -> { stopCurrent(ctx, t, now); return }
+        }
         push(JSONObject().put("type", "state").toString())
     }
 
@@ -407,9 +449,9 @@ object PomodoroEngine {
         if (!p(ctx).getBoolean("notifyEnabled", true) || !reminderStatus(ctx).optBoolean("permission")) { nm.cancel(NOTIF_ID + 2); return }
         runCatching {
             val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(ctx, "pomodoro-running") else @Suppress("DEPRECATION") Notification.Builder(ctx)
-            val title = when(t.phase) { "focus" -> "专注中"; "break" -> if (t.isLongBreak) "长休息" else "休息中"; else -> "正向计时" }
+            val title = when(t.phase) { "focus" -> if (t.study) "五分钟自习" else "专注中"; "break" -> if (t.isLongBreak) "长休息" else "休息中"; else -> "正向计时" }
             b.setSmallIcon(R.drawable.ic_stat_nori).setContentTitle(if(t.paused) "已暂停 · $title" else title)
-                .setContentText(t.goal.ifBlank { "Nori 陪你，慢慢来" }).setOnlyAlertOnce(true).setOngoing(true)
+                .setOnlyAlertOnce(true).setOngoing(true)
             ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.let {
                 it.putExtra("nori_pomo", true)
                 b.setContentIntent(PendingIntent.getActivity(ctx, NOTIF_ID, it, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))

@@ -29,6 +29,7 @@ internal data class PomodoroTimeline(
     var isLongBreak: Boolean = false,
     var goal: String = "",
     var rebootPending: Boolean = false,
+    val study: Boolean = false,
 ) {
     val duration: Long get() = (if (phase == "focus") focusMin else if (isLongBreak) longBreakMin else breakMin) * 60_000L
     /** 必须在 checkpoint 改写 boot 前冻结完成来源，重启补偿永远不是及时完成。 */
@@ -43,9 +44,33 @@ internal data class PomodoroTimeline(
     fun requireSession(expected: String?) {
         require(expected == null || expected == sessionId && phase != "idle") { "计时阶段已变化，请确认当前计时后重试" }
     }
+
+    /** 新入口按用户看见的会话与版本执行，避免重复点击、旧页面或过期通知改变新计时。 */
+    fun acceptsAction(action: String, expectedSession: String, expectedRevision: Long, revision: Long): Boolean {
+        if (expectedRevision != revision) return false
+        if (action == "start") return phase == "idle" && expectedSession.isEmpty()
+        if (phase == "idle" || expectedSession != sessionId) return false
+        return when (action) {
+            "pause" -> !paused
+            "resume" -> paused && !rebootPending
+            "stop" -> true
+            else -> false
+        }
+    }
+
+    fun startStudy(now: PomoClock): PomodoroTimeline {
+        check(phase == "idle") { "已有计时，请先查看当前进度" }
+        return PomodoroTimeline(phase = "focus", focusMin = 5, autoBreak = false,
+            segmentWall = now.wall, segmentMono = now.mono, boot = now.boot, study = true, rounds = rounds)
+    }
+
+    fun stopped(): PomodoroTimeline = if (study) PomodoroTimeline(rounds = rounds)
+        else copy(phase = "idle", paused = false, accumulated = 0, days = linkedMapOf(), rebootPending = false)
+
     /** 已保存的暂停前区间和当前区间一起投影，调用方不能修改真实 timeline。 */
     fun liveDays(now: PomoClock): Map<String, Long> = copy(days = LinkedHashMap(days)).also { it.checkpoint(now) }.days
     fun nextAfterCompletion(ended: PomoClock, allowAutoFocus: Boolean): PomodoroTimeline {
+        if (study) return stopped()
         val focus = phase == "focus"
         val count = rounds + if (focus) 1 else 0
         val nextPhase = if (focus && autoBreak) "break" else if (!focus && autoFocus && allowAutoFocus) "focus" else "idle"

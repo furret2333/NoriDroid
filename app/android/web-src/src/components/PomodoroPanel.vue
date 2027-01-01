@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {computed, ref, watch} from "vue"
 import type {PomoConfig} from "../services/pomodoro"
-import {saveContinuationNote} from "../services/chat/continuation"
+import {peekContinuationNote, saveContinuationNote} from "../services/chat/continuation"
 const props = defineProps<{
   config: PomoConfig; phase: string; paused: boolean; time: string; percent: number; phaseText: string
   endText: string; goal: string; sessionId: string; rounds: number; longEvery: number; cycleEnabled: boolean
@@ -17,13 +17,17 @@ const emit = defineEmits<{
 const confirmEnd = ref(props.confirmStop)
 const idea = ref("")
 const ideaMessage = ref("")
+const savedIdea = ref<string | null>(peekContinuationNote())
 const saveIdea = (): void => {
   const result = saveContinuationNote(idea.value)
   ideaMessage.value = result.feedback
-  if (result.draft === "") idea.value = ""
+  if (result.draft === "") {
+    idea.value = ""
+    savedIdea.value = peekContinuationNote()
+  }
 }
 watch(() => props.confirmStop, value => { confirmEnd.value = value })
-watch(() => [props.sessionId, props.phase], () => { confirmEnd.value = false })
+watch(() => [props.sessionId, props.phase], () => { confirmEnd.value = false; savedIdea.value = peekContinuationNote() })
 const selectedBar = ref("")
 const active = computed(() => props.phase !== "idle")
 const goalPct = computed(() => props.config.dailyGoal ? Math.min(100, (props.savedMin + props.liveMin) / props.config.dailyGoal * 100) : 0)
@@ -36,7 +40,8 @@ const stop = () => { if (props.phase === "focus") confirmEnd.value = true; else 
     <section class="focus-clock" :class="{'is-rest': phase === 'break', 'is-paused': paused}">
       <div class="focus-clock-top">
         <span class="focus-status" role="status"><i aria-hidden="true"></i>{{ phaseText }}</span>
-        <span v-if="cycleEnabled" class="focus-round">已完成 {{ rounds }} 段 · 每 {{ longEvery }} 段长休息</span>
+        <span v-if="quietHeld" class="focus-cabin-tag">☾ 安静伴随中</span>
+        <span v-else-if="cycleEnabled" class="focus-round">已完成 {{ rounds }} 段 · 每 {{ longEvery }} 段长休息</span>
       </div>
       <div class="focus-time" role="timer">{{ active ? time : String(config.focusMin).padStart(2, '0') + ':00' }}</div>
       <div class="focus-end">{{ endText || (active ? '' : `倒计时 ${config.focusMin} 分钟 · 休息 ${config.breakMin} 分钟`) }}</div>
@@ -58,10 +63,11 @@ const stop = () => { if (props.phase === "focus") confirmEnd.value = true; else 
       </div>
       <div v-if="confirmEnd && phase === 'focus'" class="focus-confirm" role="alertdialog" aria-label="结束专注"><b>结束这一段？</b><p>已经专注的时间会保留，本次不计完整番茄。</p><div class="focus-actions"><button @click="confirmEnd = false">继续专注</button><button :disabled="busy" @click="confirmEnd = false; emit('action', 'stop')">确认结束并保存</button></div></div>
       <button v-if="active && !rebootPending" class="focus-switch" :disabled="busy" @click="emit('action', phase === 'countUp' ? 'start' : 'countUp')">{{ phase === 'countUp' ? '保存本段，转倒计时' : '保存本段，转正向计时' }} ↗</button>
-      <details v-if="phase === 'focus' || phase === 'countUp'" class="focus-idea">
-        <summary>暂存灵感</summary>
+      <details class="focus-idea">
+        <summary>{{ phase === 'focus' || phase === 'countUp' ? '暂存灵感' : '给下次留一句（接续留言）' }}</summary>
+        <p v-if="savedIdea" class="focus-saved-idea">当前已留：「{{ savedIdea }}」</p>
         <form class="focus-goal-input" @submit.prevent="saveIdea">
-          <input v-model="idea" maxlength="500" aria-label="想留到下次的事" placeholder="想到什么，先留一句…" />
+          <input v-model="idea" maxlength="500" aria-label="想留到下次的事" placeholder="想到什么或本段小结，先留一句给下次…" />
           <div class="focus-actions"><button type="submit" :disabled="!idea.trim()">留到下次</button></div>
         </form>
         <span v-if="ideaMessage" role="status">{{ ideaMessage }}</span>
@@ -115,6 +121,8 @@ const stop = () => { if (props.phase === "focus") confirmEnd.value = true; else 
 .focus-clock-actions{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:8px;margin:12px 0 0}.focus-clock-actions button{font-size:13px;min-height:48px;line-height:1.4}
 .focus-clock .focus-goal-input{margin:0}.focus-clock .focus-switch{width:100%;margin:4px 0 0;font-size:12px}
 .focus-idea{margin-top:6px;border-top:1px solid var(--px-line);font-size:13px}.focus-idea summary{box-sizing:border-box;min-height:44px;padding:12px 0;color:var(--px-text);cursor:pointer}.focus-idea .focus-actions{justify-content:flex-end;margin-top:8px}.focus-idea .focus-actions button{flex:0 1 auto;padding-inline:14px}.focus-idea > span{display:block;margin-top:8px;color:var(--px-grey);overflow-wrap:anywhere}
+.focus-cabin-tag{font-size:11px;color:var(--px-cyan);padding:2px 8px;border:1px solid color-mix(in srgb,var(--px-cyan) 45%,transparent);border-radius:var(--ui-radius-pill);background:color-mix(in srgb,var(--px-cyan) 10%,var(--px-bg))}
+.focus-saved-idea{margin:0 0 8px;padding:8px 10px;font-size:12px;line-height:1.5;color:var(--fg-2);background:var(--px-bg);border-left:2px solid var(--px-cyan);border-radius:0 var(--ui-radius-ctl) var(--ui-radius-ctl) 0;overflow-wrap:anywhere}
 @media(max-width:380px){.focus-clock{padding:16px}.focus-time{font-size:44px}.focus-options summary>span{display:none}.focus-metrics strong{font-size:23px}}
 @media(prefers-reduced-motion:reduce){.focus-track i{transition:none}}
 </style>

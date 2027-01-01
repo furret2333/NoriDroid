@@ -1,12 +1,13 @@
 /* E2E: 真实浏览器里验证模型面板 —— 列表是否渲染、封面是否真的加载出来。
    验的是"UI 实际表现", 源码正确不等于跑起来正确。
    运行: node tmp-memcheck/e2e-models.mjs  (需 harness 在 8123) */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9366
 const profile = mkdtempSync(join(tmpdir(), "nori-models-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,

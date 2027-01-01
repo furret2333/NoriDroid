@@ -2,12 +2,13 @@
  * 前置: node tmp-memcheck/_serve-nori-os.mjs 8199
  * 运行: node tmp-memcheck/_probe-webver-ui.mjs [等待秒数=90]
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join, resolve} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9445
 const WAIT = Number(process.argv[2]) || 90
 const profile = mkdtempSync(join(tmpdir(), "nori-webver2-"))

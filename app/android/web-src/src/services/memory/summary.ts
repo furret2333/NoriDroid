@@ -1,6 +1,7 @@
 import {genericSummaryTopic, memoryContentKey, MEM_SENTINEL, normalizeContent, parseBlockOutput, summaryIdFor, withoutGenericSummaryLines,
 	type BlockOutput, type MemorySummary, type SummaryEvidence} from "./core"
 import type {EvidenceMessage} from "./evidence"
+import {citeTemporary} from "./temporaryContext"
 import {summaryFactKeys} from "./lifecycle"
 
 // The memory-block separator can split a fence that surrounds the whole reply.
@@ -64,19 +65,20 @@ export const needsSummaryRewrite = (text: string): boolean =>
 
 export const summaryRepairRange = (summary: MemorySummary, messages: readonly EvidenceMessage[]): {start: number; batch: number} | null => {
 	if (!needsSummaryRewrite(summary.content)) return null
-	const match = /^sum-(\d+)-(\d+)$/.exec(summary.id)
+	const match = /^sum-(\d+)-(\d+)(~[\w-]+)?$/.exec(summary.id)
 	const batch = summary.msgCount
 	if (!match || !Number.isInteger(batch) || batch < 1) return null
 	const first = Number(match[1])
 	const last = Number(match[2])
 	if (first <= 0 || last < first) return null
-	const start = messages.findIndex((message, index) => message.ts === first &&
-		messages[index + batch - 1]?.ts === last && message.role !== "system")
-	if (start < 0) return null
-	const range = messages.slice(start, start + batch)
-	if (range.some(message => !message.ts || message.ts < first || message.ts > last || message.role === "system") ||
-		summaryIdFor(range, start) !== summary.id ||
-		messages.slice(start + 1).some((message, index) => message.ts === first && messages[start + index + batch]?.ts === last)) return null
+	const candidates = messages.flatMap((message, index) => {
+		if (message.ts !== first || messages[index + batch - 1]?.ts !== last || message.role === "system") return []
+		const range = messages.slice(index, index + batch)
+		if (range.some(source => !source.ts || source.ts < first || source.ts > last || source.role === "system")) return []
+		return !match[3] || summaryIdFor(range, index) === summary.id ? [index] : []
+	})
+	if (candidates.length !== 1) return null
+	const start = candidates[0]!
 	return {start, batch}
 }
 
@@ -150,14 +152,16 @@ export const validateSummary = (raw: string, messages: readonly (EvidenceMessage
 		const text = verified.text
 		if (!text || (verified.omitted && isExcerpt(text))) continue
 		const topic = /^话题[：:]\s*(.+)$/.exec(text)
+		let rendered = text
 		if (topic) {
 			const terms = topic[1]!.replace(/[。.]$/, "").split(/[、，,]/).map(term => term.trim())
 			const specific = terms.filter(term => !!term && !genericSummaryTopic(term))
 			if (!specific.length) continue
-			result.add(`聊到${specific.join("、")}。`)
-		} else {
-			result.add(text)
+			rendered = `聊到${specific.join("、")}。`
 		}
+		result.add(rendered)
+		const temporary = citeTemporary(rendered, cited)
+		if (temporary.length) (evidence.temporary ??= []).push(...temporary)
 		for (const source of cited) {
 			if (source.id) evidence.ids.push(source.id)
 			evidence.keys.push(...summaryFactKeys(source.content), ...source.content.split(/[。！？!?；;\n]+/).filter(Boolean).map(memoryContentKey))

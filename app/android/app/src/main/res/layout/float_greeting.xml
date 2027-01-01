@@ -27,4 +27,15 @@
         android:text="@string/float_greeting_chat"
         android:textColor="#A1E9E4"
         android:textSize="14sp" />
+    <Button
+        android:id="@+id/greeting_look"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:minWidth="92dp"
+        android:minHeight="48dp"
+        android:textAllCaps="false"
+        android:background="?android:attr/selectableItemBackgroundBorderless"
+        android:text="@string/float_greeting_look"
+        android:textColor="#A1E9E4"
+        android:textSize="14sp" />
 </LinearLayout>

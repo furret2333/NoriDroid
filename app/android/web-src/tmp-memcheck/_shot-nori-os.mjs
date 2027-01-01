@@ -2,12 +2,13 @@
  * 运行: 先 node tmp-memcheck/_serve-nori-os.mjs 8199, 再 node tmp-memcheck/_shot-nori-os.mjs
  * 产物: tmp-memcheck/_shot-webver-*.png
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, writeFileSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join, resolve} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9444
 const profile = mkdtempSync(join(tmpdir(), "nori-webver-"))
 const W = Number(process.argv[2]) || 1280

@@ -63,10 +63,10 @@ const SUITES = [
 	{name: "probe-time-context", kind: "probe-h"},         // Nori 看得到当前时间 (payload 里有人格+时间块, 顺序对)
 	{name: "probe-pomodoro", kind: "probe-h"},             // 真页面计时按钮/静音重开/通知开关/统计日期联动；原生算法另有 JVM 测试
 	{name: "probe-clone-gate", kind: "probe-h"},
-	{name: "probe-model-download-gate", kind: "probe-h"},  // 下载模型前的同一道答题门: 没答对不许下载/取消也不下载 + 克隆那道门没被搞坏
-	{name: "probe-bubble-place", kind: "probe-h"},   // float bubble initial placement (below model)           // 一键克隆的答题门 + 引导里的 Steam 愿望单
+	{name: "probe-model-download-gate", kind: "probe-h"},  // 模型选择与资源中心直接下载
+	{name: "probe-bubble-place", kind: "probe-h"},   // float bubble initial placement (below model)
 	{name: "probe-persona-import", kind: "probe-h"},       // 设置顶部导入自定义人设 (替代内置提示词) + payload 真的换了
-	{name: "probe-persona-download-gate", kind: "probe-h"}, // 下载官方人设前的同一道答题门: 答对才拉 .md / 错误页拒收 / 下完直接生效
+	{name: "probe-persona-download-gate", kind: "probe-h"}, // 官方人设直接下载 / 错误页拒收 / 下完直接生效
 	{name: "probe-ui-font", kind: "probe-h"},              // 设置「基础设置 → 界面字体」: 三选项 / 真生效(逐像素) / 落盘 / 启动读取
 	{name: "probe-chat-image-poke", kind: "probe-h"},      // 聊天图片/戳戳的真实页面与发送 payload
 	{name: "probe-sfx-download", kind: "probe-h"},         // 音效改为联网下载: 设置里「下载音效」+ 未下载时静默不报错

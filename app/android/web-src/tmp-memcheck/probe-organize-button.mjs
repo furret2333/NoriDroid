@@ -13,12 +13,13 @@
  *
  * 运行: cd web-src && node tmp-memcheck/probe-organize-button.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9420
 const profile = mkdtempSync(join(tmpdir(), "nori-orgbtn-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
@@ -108,14 +109,14 @@ try {
 	await evalJs(FAKE_MODEL)
 
 	const openChat = async () => {
-		await evalJs(`(() => { if (document.querySelector(".chat-input input")) return "already";
+		await evalJs(`(() => { if (document.querySelector(".chat-input textarea")) return "already";
 			const fab = [...document.querySelectorAll(".fab")].find(x => /聊天|对话/.test(x.textContent)); fab && fab.click(); return "clicked" })()`)
-		for (let i = 0; i < 12; i += 1) { if (await evalJs(`!!document.querySelector(".chat-input input")`)) return true; await sleep(200) }
+		for (let i = 0; i < 12; i += 1) { if (await evalJs(`!!document.querySelector(".chat-input textarea")`)) return true; await sleep(200) }
 		return false
 	}
 	const closePanels = async () => { await evalJs(`document.querySelector(".sheet-mask")?.click()`); await sleep(400) }
 	const sendOne = async (text) => {
-		await evalJs(`(() => { const inp = document.querySelector(".chat-input input") || document.querySelector(".chat-input textarea");
+		await evalJs(`(() => { const inp = document.querySelector(".chat-input textarea");
 			inp.value = ${JSON.stringify(text)}; inp.dispatchEvent(new Event("input", {bubbles: true})); return true })()`)
 		await sleep(160)
 		await evalJs(`(() => { const b = document.querySelector(".chat-input .send"); if (b && !b.disabled) { b.click(); return "SENT" } return "SKIP" })()`)

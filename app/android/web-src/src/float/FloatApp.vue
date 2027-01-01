@@ -44,6 +44,7 @@ declare global {
 		__noriPlayByText?: (text: string) => void
 		__noriTouchActive?: () => void
 		/** 暂停/恢复渲染 (原生 FloatService.ACTION_SET_PAUSED 调用; 见 window.__noriSetPaused 说明) */
+		__noriFollow?: (x?: number, y?: number) => void
 		__noriSetPaused?: (paused: boolean) => void
 	}
 }
@@ -230,6 +231,11 @@ onMounted(async () => {
 		window.__noriPlayByText = (text: string) => {
 			playResolved(detectExpressionByRules(text, exprNames), detectMotionByRules(text, motionNames), false)
 		}
+		window.__noriFollow = (x, y) => {
+			if (x == null || y == null || renderPaused) { l2d.resetLook(); return }
+			const scale = normalizeRenderScale(window.__noriRenderScale, floatRenderScale) / (window.devicePixelRatio || 1)
+			l2d.lookAt(x * window.innerWidth * scale, y * window.innerHeight * scale)
+		}
 		window.__noriTouchActive = () => { scheduleIdle() }
 		// 模型脚底: 等渲染稳定后上报 (对话框贴脚底用)
 		onWinResize()
@@ -258,6 +264,7 @@ onBeforeUnmount(() => {
 	delete window.__noriSetRenderScale
 	delete window.__noriPlayMarker
 	delete window.__noriPlayByText
+	delete window.__noriFollow
 	delete window.__noriTouchActive
 	void l2d.destroy()
 })

@@ -53,6 +53,7 @@ const DUCK_FADE_OUT_MS = 220   // 说完: 升回来
 let ducked = false // TTS 闪避: Nori 说话时背景音乐自动压低
 
 let stateHandler: ((s: BgmState, pct: number) => void) | null = null
+let playingHandler: ((playing: boolean) => void) | null = null
 let errorHandler: ((msg: string) => void) | null = null
 let busyPoller: ReturnType<typeof setInterval> | null = null
 
@@ -85,6 +86,10 @@ const pollBusyReady = (): void => {
 
 export const setBgmStateHandler = (cb: ((s: BgmState, pct: number) => void) | null): void => {
 	stateHandler = cb
+}
+
+export const setBgmPlayingHandler = (cb: ((playing: boolean) => void) | null): void => {
+	playingHandler = cb
 }
 
 export const setBgmErrorHandler = (cb: ((msg: string) => void) | null): void => {
@@ -142,7 +147,19 @@ const ensureAudio = (): HTMLAudioElement => {
 		audioEl = new Audio()
 		audioEl.loop = true
 		audioEl.preload = "auto"
+		audioEl.muted = !!window.NoriAudioFocus
+		audioEl.onplaying = () => {
+			if (playbackHeld || !enabled || !wantPlay) { audioEl?.pause(); return }
+			playingHandler?.(true)
+			if (audioEl && !playbackHeld && enabled) audioEl.muted = false
+		}
+		audioEl.onpause = () => {
+			if (!audioEl?.paused) return
+			audioEl.muted = !!window.NoriAudioFocus
+			playingHandler?.(false)
+		}
 		audioEl.onerror = () => {
+			playingHandler?.(false)
 			if (enabled) {
 				try { errorHandler?.("音频读取失败, 请尝试重新下载背景音乐资源") } catch { /* 忽略 */ }
 			}
@@ -270,7 +287,9 @@ export const syncBgm = (s: Settings): string | null => {
 	if (!s.bgmEnabled) {
 		enabled = false
 		wantPlay = false
+		if (audioEl) audioEl.muted = !!window.NoriAudioFocus
 		audioEl?.pause()
+		playingHandler?.(false)
 		return null
 	}
 	enabled = true
@@ -341,7 +360,9 @@ export const setBgmVolume = (v: number): void => {
 
 export const pauseBgm = (): void => {
 	playbackHeld = true
+	if (audioEl) audioEl.muted = !!window.NoriAudioFocus
 	audioEl?.pause()
+	playingHandler?.(false)
 }
 
 export const resumeBgm = (): void => {

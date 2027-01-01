@@ -4,6 +4,7 @@ import {spawn} from "node:child_process"
 import {closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync} from "node:fs"
 import net from "node:net"
 import path from "node:path"
+import {requireEdgeBinary} from "./testing/edge-path.mjs"
 import {fastSuites, uiSuites, groups} from "./testing/suites.mjs"
 
 const root = path.resolve(import.meta.dirname, "..")
@@ -47,7 +48,7 @@ const usage = `Usage: node scripts/run-regression.mjs [--fast|--ui|--all] [--lis
   --list       show the selected suites and prerequisites; do not run or write files
 Groups: ${groups.join(", ")}
 PowerShell: quote comma arguments, e.g. "--group=chat,audio".
-UI requires Windows + Microsoft Edge at its standard Program Files (x86) path.
+UI requires Microsoft Edge. Set EDGE_BIN if it is installed outside a standard location.
 The harness uses fake native bridges and requires no external model directory.
 Filters select a partial run. In --all, selecting only Node suites skips the build.
 Quick checks do not include browser regression; run pnpm test:ui or pnpm test:all.`
@@ -60,7 +61,7 @@ const results = [], cleanupErrors = [], snapshots = new Map(), pendingStops = ne
 const protectedFiles = [
 	"memory-bundle.mjs", "core-bundle.mjs", "diary-bundle.mjs",
 	"chat-bundle-for-tests.mjs", "chat-bundle.mjs", "modelstore-bundle.mjs",
-	"pomostats-bundle.mjs", "framecap-bundle.mjs", "clone-gate-bundle.mjs",
+	"pomostats-bundle.mjs", "framecap-bundle.mjs",
 	"bgm-bundle.mjs", "cosy-models-bundle.mjs", "lipsync-bundle.mjs",
 	"markerRules-bundle.mjs", "motionReturn-bundle.mjs", "petEffect-bundle.mjs",
 	"petStroke-bundle.mjs", "petAudio-bundle.mjs", "petHeadZone-bundle.mjs",
@@ -190,7 +191,8 @@ try {
 			const logPrefix = path.join(memDir, `_regression-${new Date().toISOString().replaceAll(/[:.]/g, "-")}-${process.pid}`)
 			reportFile = `${logPrefix}-results.txt`
 			if (hasBrowser) {
-				if (process.platform !== "win32" || !existsSync("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")) throw new Error("Browser suites currently require Windows and Microsoft Edge at C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")
+				// Use the same resolved executable in every child, even if its cwd differs.
+				process.env.EDGE_BIN = requireEdgeBinary()
 				const ports = [...new Set(selected.flatMap(suite => [...(suite.ports ?? []), ...(suite.harness ? [8123] : [])]))]
 				await Promise.all(ports.map(ensureFree))
 			}

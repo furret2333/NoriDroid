@@ -1,5 +1,6 @@
 // Real Vue and production stage code, with synthetic model geometry and native bridge.
 // --baseline loads the frozen App from before stage6 without changing working files.
+import {requireEdgeBinary} from "./testing/edge-path.mjs"
 import assert from "node:assert/strict"
 import {spawn} from "node:child_process"
 import {mkdtempSync, readFileSync} from "node:fs"
@@ -65,7 +66,7 @@ try {
   transformIndexHtml(){return [{tag:"script",children:shim,injectTo:"head-prepend"}]},
  }]})
  await server.listen()
- edge=spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",["--headless=new",`--remote-debugging-port=${debugPort}`,`--user-data-dir=${profile}`,"--no-first-run","--no-default-browser-check","--disable-gpu","about:blank"],{stdio:"ignore",windowsHide:true})
+ edge=spawn(requireEdgeBinary(),["--headless=new",`--remote-debugging-port=${debugPort}`,`--user-data-dir=${profile}`,"--no-first-run","--no-default-browser-check","--disable-gpu","about:blank"],{stdio:"ignore",windowsHide:true})
  let debugUrl
  await until(async()=>{try{debugUrl=(await(await fetch(`http://127.0.0.1:${debugPort}/json/version`)).json()).webSocketDebuggerUrl;return !!debugUrl}catch{return false}},"Edge")
  ws=new WebSocket(debugUrl);await new Promise((resolve,reject)=>{ws.onopen=resolve;ws.onerror=reject})

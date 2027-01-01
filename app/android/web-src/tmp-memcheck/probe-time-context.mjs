@@ -1,4 +1,5 @@
 /* 真 Vue 主界面/戳戳/悬浮窗 + 假原生桥，检查时间和记忆实际发送，不评价真实模型回复。 */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
@@ -80,7 +81,7 @@ try {
 		harness = spawn(process.execPath, [".harness/server.mjs"], {cwd: path.resolve(root, ".."), stdio: "ignore", windowsHide: true})
 		await until(serverReady, "harness")
 	}
-	edge = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", [
+	edge = spawn(requireEdgeBinary(), [
 		"--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
 		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=360,780", "about:blank"
 	], {stdio: "ignore", windowsHide: true})
@@ -109,18 +110,18 @@ try {
 	const open = async (timeAware, bubble = false) => {
 		const seed = {apiKey: "fake-time-test", baseUrl: "https://api.probe.test", model: "fake", timeAware, smartRecall: false, memoryLlmExtract: false, emotionLlm: false, ambientEnabled: false, dataseaBg: false}
 		await send("Page.navigate", {url: `http://127.0.0.1:8123/assets/web/${bubble ? "bubble" : "index"}.html?shim=1&seed=${Buffer.from(JSON.stringify(seed)).toString("base64url")}`}, sessionId)
-		await until(() => evalJs(`!!document.querySelector(${JSON.stringify(bubble ? ".bubble-input" : ".chat-input input")}) && !!window.NoriChat`), "页面输入框")
+		await until(() => evalJs(`!!document.querySelector(${JSON.stringify(bubble ? ".bubble-input" : ".chat-input textarea")}) && !!window.NoriChat`), "页面输入框")
 	}
 	const sendText = async (text, bubble = false, beforeReply) => {
 		const count = await evalJs("window.__payloads.length")
-		const input = bubble ? ".bubble-input" : ".chat-input input", button = bubble ? ".bubble-send" : ".chat-input .send"
+		const input = bubble ? ".bubble-input" : ".chat-input textarea", button = bubble ? ".bubble-send" : ".chat-input .send"
 		await evalJs(`(() => { const input = document.querySelector(${JSON.stringify(input)}); input.value = ${JSON.stringify(text)}; input.dispatchEvent(new Event("input", {bubbles: true})); })()`)
 		await until(() => evalJs(`!document.querySelector(${JSON.stringify(button)}).disabled`), "发送按钮")
 		await evalJs(`document.querySelector(${JSON.stringify(button)}).click()`)
 		await until(() => evalJs(`window.__payloads.length > ${count}`), "聊天请求")
 		if (beforeReply) await beforeReply()
-		// 悬浮窗生成中按钮是可点击的“停止”，以输入框恢复可用判断完成。
-		await until(() => evalJs(`!document.querySelector(${JSON.stringify(bubble ? ".bubble-input" : ".poke")}).disabled`), "回复完成")
+		// 悬浮窗可在生成中继续输入，以 busy 状态判断完成。
+		await until(() => evalJs(bubble ? 'document.querySelector(".bubble-panel")?.getAttribute("aria-busy")==="false"' : '!document.querySelector(".poke").disabled'), "回复完成")
 		return evalJs("window.__payloads.at(-1)")
 	}
 	await open(true)

@@ -1,8 +1,9 @@
 ﻿import {spawn} from "node:child_process"
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9409
 const profile = mkdtempSync(join(tmpdir(), "nori-dbg-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`, "--no-first-run", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})

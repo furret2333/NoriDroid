@@ -19,12 +19,23 @@ export const formatMessageTime = (ts: number, utcOffsetMinutes?: number): string
 	return `${date.getUTCFullYear()}-${p(date.getUTCMonth() + 1)}-${p(date.getUTCDate())} ${p(date.getUTCHours())}:${p(date.getUTCMinutes())}（${zone}${known ? "" : "，原时区未记录"}）`
 }
 
-export interface MessageTimeRange {fromTs: number; toTs: number}
+export type MessageTime = {ts?: number; utcOffsetMinutes?: number}
+
+export const originalMessageTime = (message?: MessageTime): string =>
+	isValidTimestamp(message?.ts) ? formatMessageTime(message.ts, message.utcOffsetMinutes) : "原发送时间未记录"
+
+export interface MessageTimeRange {
+	fromTs: number
+	toTs: number
+	fromUtcOffsetMinutes?: number
+	toUtcOffsetMinutes?: number
+}
 
 /** 缺少原始时间时不猜测，也不拿摘要创建时间充当对话时间。 */
-export const messageTimeRange = (messages: readonly {role?: string; ts?: number}[]): MessageTimeRange | undefined => {
+export const messageTimeRange = (messages: readonly (MessageTime & {role?: string})[]): MessageTimeRange | undefined => {
 	const source = messages.filter(m => m.role !== "system")
 	if (!source.length || source.some(m => !isValidTimestamp(m.ts))) return undefined
-	const times = source.map(m => m.ts as number)
-	return {fromTs: Math.min(...times), toTs: Math.max(...times)}
+	const sorted = source.sort((a, b) => a.ts! - b.ts!)
+	const first = sorted[0]!, last = sorted[sorted.length - 1]!
+	return {fromTs: first.ts!, toTs: last.ts!, fromUtcOffsetMinutes: first.utcOffsetMinutes, toUtcOffsetMinutes: last.utcOffsetMinutes}
 }

@@ -3,7 +3,7 @@
  * 现象（用户）: BGM 明明下载过了, 关掉 App 再打开, 设置里**又显示「下载背景音乐资源」按钮**。
  * 根因: `services/bgm.ts` 的 `syncBgm()` 把"问原生要状态"放在了 `if (!s.bgmEnabled) return` **之后**
  *   —— 开关关着时状态永远停在模块初始值 `missing`, 与磁盘上有没有文件无关。
- *   于是设置面板按 `bgmState !== 'ready'` 渲染出「音频资源未下载 + 下载按钮」。
+ *   于是设置面板按 `bgmState !== 'ready'` 渲染出「首次播放需下载 + 下载按钮」。
  *
  * 这条探针**假的原生桥**就是"磁盘": `bgmStatus()` 直接对应 filesDir/bgm 里三个音频文件在不在,
  * 用一个 localStorage 标记模拟"文件已经躺在磁盘上"(跨页面重载 = 关掉 App 再打开)。
@@ -19,27 +19,26 @@
  *
  * 运行: node tmp-memcheck/probe-bgm-state.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
+import {createCdpReplies} from "../scripts/testing/cdp-replies.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9467
 const profile = mkdtempSync(join(tmpdir(), "nori-bgm-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
 	"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 let id = 0
-const pending = new Map()
+const replies = createCdpReplies(25000)
 let ws
 const send = (method, params = {}, sid) => {
 	const m = ++id
 	ws.send(JSON.stringify({id: m, method, params, ...(sid ? {sessionId: sid} : {})}))
-	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
-	})
+	return replies.wait(m, method)
 }
 const results = []
 const check = (name, cond, detail = "") => {
@@ -101,28 +100,22 @@ const INIT = `(() => {
 const bgmRow = () => evalJs(`(() => {
 	const body = document.querySelector(".sheet .sheet-body")
 	if (!body) return {ok: false}
-	const rows = [...body.querySelectorAll(".settings-row")]
-	const row = rows.find(r => {
-		const l = r.querySelector(":scope > label")
-		return l && /^背景音乐$/.test(l.textContent.trim())
-	})
-	if (!row) return {ok: false, why: "没找到「背景音乐」行", rows: rows.length}
-	const hints = [...row.querySelectorAll(".hint")]
+	const row = body.querySelector(".settings-basic-group-music")
+	if (!row) return {ok: false, why: "没找到音乐设置"}
+	const player = document.querySelector(".sheet-head .sheet-title + .settings-bgm-player")
 	const btns = [...row.querySelectorAll("button")].map(b => b.textContent.trim())
 	return {
-		ok: true,
-		title: (row.querySelector(".mem-sec-title") || {}).textContent ? row.querySelector(".mem-sec-title").textContent.trim() : "",
-		status: hints.length ? hints[0].textContent.trim() : "",
+		ok: !!player?.offsetWidth && player.querySelectorAll("button").length === 2,
+		status: row.querySelector(".settings-basic-heading small")?.textContent.trim(),
 		hasDownload: btns.includes("下载背景音乐资源"),
-		hasRedownload: btns.includes("重新下载"),
+		hasRedownload: btns.includes("重新下载背景音乐"),
 		btns
 	}
 })()`)
 const clickBtn = (label) => evalJs(`(() => {
 	const body = document.querySelector(".sheet .sheet-body")
 	if (!body) return "no-panel"
-	const rows = [...body.querySelectorAll(".settings-row")]
-	const row = rows.find(r => { const l = r.querySelector(":scope > label"); return l && /^背景音乐$/.test(l.textContent.trim()) })
+	const row = body.querySelector(".settings-basic-group-music")
 	if (!row) return "no-row"
 	const b = [...row.querySelectorAll("button")].find(x => x.textContent.trim() === ${JSON.stringify(label)})
 	if (!b || b.disabled) return "skip"
@@ -139,7 +132,7 @@ try {
 		if (m.method === "Runtime.exceptionThrown") {
 			jsErrors.push(m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || "?")
 		}
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+		replies.receive(m)
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
 	const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true})
@@ -153,10 +146,7 @@ try {
 	const openSettings = async () => {
 		await evalJs(`[...document.querySelectorAll(".fab")].find(x => /设置/.test(x.textContent))?.click()`)
 		await sleep(800)
-		// v2.4.0 起设置面板分成「基础设置 / 进阶设置」两个 tab (默认基础设置),
-		// 「背景音乐」那一行在进阶设置的「声音与陪伴」里 —— 不切 tab 只会看到基础设置的分组卡片。
-		await evalJs(`[...document.querySelectorAll(".settings-tabs [role=tab]")].find(x => /进阶设置/.test(x.textContent))?.click()`)
-		await sleep(500)
+
 	}
 	const boot = async (seed) => {
 		await send("Page.navigate", {url: `http://127.0.0.1:8123/assets/web/index.html?seed=${b64(seed)}`}, sessionId)
@@ -175,14 +165,14 @@ try {
 	check("①-a 开关关着时, 启动也会问原生要一次状态 (证明状态不再依赖开关)", (asks || 0) >= 1, `calls=${asks}`)
 	await openSettings()
 	const r1 = await bgmRow()
-	check("①-b 设置面板打得开且找得到「背景音乐」行", r1.ok === true, JSON.stringify(r1))
+	check("①-b 设置面板打得开且标题右侧有音乐播放器和两个控件", r1.ok === true, JSON.stringify(r1))
 	check("①-c 磁盘上有资源 ⇒ 状态行 =「资源已就绪，随开关播放」", /资源已就绪/.test(r1.status || ""), `status=${r1.status}`)
 	check("①-d 不再显示「下载背景音乐资源」按钮 (这就是用户看到的那个 bug)", r1.hasDownload === false, `btns=${JSON.stringify(r1.btns)}`)
 
 	/* ================= ⑤ 已就绪时仍有「重新下载」的出口 ================= */
 	check("⑤-a 已就绪时给的是「重新下载」按钮 (下载出口没被修法拿走)", r1.hasRedownload === true, `btns=${JSON.stringify(r1.btns)}`)
 	const dlBefore = await evalJs(`window.__bgmDlCalls`)
-	const clicked5 = await clickBtn("重新下载")
+	const clicked5 = await clickBtn("重新下载背景音乐")
 	await sleep(900)
 	const dlAfter = await evalJs(`window.__bgmDlCalls`)
 	check("⑤-b 「重新下载」点了真的又下了一次 (force 语义, 不是空转)",
@@ -206,7 +196,7 @@ try {
 	await boot({apiKey: "sk-llm", baseUrl: "https://api.probe.test", model: "m", bgmEnabled: false})
 	await openSettings()
 	const r3 = await bgmRow()
-	check("②-a 磁盘上没有资源 ⇒ 状态行是「音频资源未下载」", /音频资源未下载/.test(r3.status || ""), `status=${r3.status}`)
+	check("②-a 磁盘上没有资源 ⇒ 状态行是「首次播放需下载」", /首次播放需下载/.test(r3.status || ""), `status=${r3.status}`)
 	check("②-b 「下载背景音乐资源」按钮在 (首次下载的路没被堵)",
 		r3.hasDownload === true && r3.hasRedownload === false, `btns=${JSON.stringify(r3.btns)}`)
 
@@ -237,6 +227,7 @@ try {
 	const passed = results.filter(r => r.cond).length
 	console.log(`\n${passed}/${results.length} passed`)
 	if (passed !== results.length) process.exitCode = 1
+	replies.clear()
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
 }

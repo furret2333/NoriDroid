@@ -25,6 +25,14 @@ export function useRadioIdeas(settings:()=>Settings, run:Run, interacting:()=>bo
 		if (!first) throw Error("未能整理话题，请重试")
 		proposal.value = {title:first.replace(/^(标题|主题)[：:]\s*/,"").slice(0,120),summary:(rest.join(" ") || text).replace(/^摘要[：:]\s*/,"").slice(0,600)}
 	})
+	const seed = (title: string, summary: string) => {
+		const cleanTitle = title.trim().slice(0, 120)
+		const cleanSummary = summary.trim().slice(0, 600)
+		if (!cleanTitle || !cleanSummary) return
+		turns.value = []
+		draft.value = ""
+		proposal.value = {title: cleanTitle, summary: cleanSummary}
+	}
 	const reset = () => { turns.value=[]; draft.value=""; proposal.value=undefined }
-	return {turns,draft,proposal,reply,summarize,reset}
+	return {turns,draft,proposal,reply,summarize,seed,reset}
 }

@@ -70,7 +70,8 @@ internal object PomodoroLedger {
                     d.put(msKey, ms).put(key, ms / 60000.0)
                 }
                 total.put(key, total.optDouble(key, 0.0) + e.getLong("elapsedMs") / 60000.0)
-                if (phase == "focus") {
+                // 自习室只累计真实时长，保留普通番茄的完成均值、轮数和中断统计。
+                if (phase == "focus" && !e.optBoolean("study")) {
                     val date = e.getString("endedDay")
                     val d = days.optJSONObject(date) ?: newDay().also { days.put(date, it) }
                     if (e.getString("reason") == "complete") {

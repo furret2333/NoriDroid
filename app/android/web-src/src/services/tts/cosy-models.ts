@@ -9,18 +9,46 @@
  * 对应地: 改动本文件后**必须**跑 `node tmp-memcheck/run-tts-tests.mjs`。
  */
 
-/** 可选模型清单 (下拉顺序即此处顺序)。三族都走同一套 SpeechSynthesizer + 复刻接口, 故可直接列在这里。
- *  音色策略: 本项目一律使用"用户自己克隆的专属音色", 不用任何系统音色。
- *  依据 (官方音色列表文档原文): "每个模型仅支持一组特定的音色, 不能将一个模型的音色与另一个模型混用。
- *  如果所填音色不在当前模型支持的音色列表中, 服务将返回 InvalidParameter 错误"。
- *  踩过的坑: 曾在音色留空时兜底成裸的 `longxiaochun`, 但各模型的"龙小淳"实际是
- *  `longxiaochun_v3`(v3-flash) / `longxiaochun_v2`(v2), qwen-audio 系更是 `longanhuan_v3.1` 这种写法,
- *  所以那个兜底对清单里每个模型都无效 —— 留空必然失败, 服务端只回一句 Engine error [411], 不点明原因。
- *
- *  ⚠️ 往这里加模型时必须保证: 不存在两个模型互为"带横线前缀"的关系
- *     (即 `a + "-"` 不是 `b` 的开头), 否则 cosyModelFromVoiceId 会有歧义。
- *     run-tts-tests.mjs 里有一条属性测试专门守这个不变量。 */
-export const COSY_MODELS = ["cosyvoice-v3.5-plus", "cosyvoice-v3.5-flash", "cosyvoice-v3-plus", "cosyvoice-v3-flash", "cosyvoice-v2", "qwen-audio-3.1-tts-flash", "qwen-audio-3.0-tts-plus", "qwen-audio-3.0-tts-flash"]
+// https://help.aliyun.com/zh/model-studio/qwen-audio-tts-voice-list
+export const QWEN4 = "qwen-audio-4-tts"
+export const QWEN4_VOICES: Readonly<Record<string, string>> = {
+	longanlingxin_v4: "龙安灵心",
+	longanlingxi_v4: "龙安灵希",
+	longanfengyue_v4: "龙安风悦",
+	tangxiaoning_v4: "唐小柠",
+	longanhuan_v4: "龙安欢",
+	xunanchuan_v4: "许南川",
+	fangqingyue_v4: "方清越",
+	hanjinzhou_v4: "韩劲舟",
+	heyaochen_v4: "贺曜辰",
+	zhouzhiheng_v4: "周知衡",
+	chenganhe_v4: "程安和",
+	linyujia_v4: "林语嘉",
+	qiaoqingyou_v4: "乔晴悠",
+	suyuan_v4: "苏予安",
+	fangtinglan_v4: "方庭岚",
+	chenzhaoyang_v4: "陈昭阳",
+	liangmoheng_v4: "梁墨衡",
+	suhuaining_v4: "苏怀宁",
+	chengshuyan_v4: "程书晏",
+	Ethan_v4: "Ethan",
+	Claire_v4: "Claire",
+	Beth_v4: "Beth",
+	Cally_v4: "Cally",
+	Abby_v4: "Abby",
+	xuyanchu_v4: "许言初",
+	wenhuaizhi_v4: "闻怀之",
+	huozhuoshi_v4: "霍拙石",
+	longxiaoxia_v4: "龙小夏",
+	yuxiaoyun_v4: "于小云",
+	anmingyuan_v4: "安明远",
+	longling_v4: "龙铃",
+	longniuniu_v4: "龙牛牛",
+	longxiu_v4: "龙修",
+}
+
+// 只列 SpeechSynthesizer 支持的型号。语音对话 Live 使用不同的会话协议。
+export const COSY_MODELS = [QWEN4, "qwen-audio-3.1-tts-plus", "cosyvoice-v3.5-plus", "cosyvoice-v3.5-flash", "cosyvoice-v3-plus", "cosyvoice-v3-flash", "cosyvoice-v2", "qwen-audio-3.1-tts-flash", "qwen-audio-3.0-tts-plus", "qwen-audio-3.0-tts-flash"]
 
 /** 一个用户克隆出来的音色, 以及它是为哪个模型克隆的。
  *  model 为空字符串 = 未知 (旧版本数据没存且前缀也认不出), 此时不做"跨模型"判断, 宁可少提示也不误报。 */
@@ -40,11 +68,12 @@ export interface CosyCloneVoice {
  *
  * 用途: 旧版本克隆的音色没有记录所属模型。靠这条规则把它们认出来,
  * 否则它们会永远停在"归属未知 → 不做跨模型判断", 白丢一层保护。
- * 认不出来 (不属于这 8 个模型, 例如手工填的其它 id) 返回 "", 调用方据此保持"未知"。
+ * 认不出来 (不属于清单中的模型, 例如手工填的其它 id) 返回 "", 调用方据此保持"未知"。
  */
 export const cosyModelFromVoiceId = (id: string): string => {
 	const v = (id ?? "").trim()
 	if (!v) return ""
+	if (Object.prototype.hasOwnProperty.call(QWEN4_VOICES, v)) return QWEN4
 	for (const m of COSY_MODELS) {
 		if (v.startsWith(m + "-")) return m
 	}

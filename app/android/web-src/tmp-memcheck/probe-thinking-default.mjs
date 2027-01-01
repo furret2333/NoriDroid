@@ -15,27 +15,26 @@
  *
  * 运行: node tmp-memcheck/probe-thinking-default.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
+import {createCdpReplies} from "../scripts/testing/cdp-replies.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9468
 const profile = mkdtempSync(join(tmpdir(), "nori-think-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
 	"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 let id = 0
-const pending = new Map()
+const replies = createCdpReplies(25000)
 let ws
 const send = (method, params = {}, sid) => {
 	const m = ++id
 	ws.send(JSON.stringify({id: m, method, params, ...(sid ? {sessionId: sid} : {})}))
-	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
-	})
+	return replies.wait(m, method)
 }
 const results = []
 const check = (name, cond, detail = "") => {
@@ -84,7 +83,7 @@ try {
 		if (m.method === "Runtime.exceptionThrown") {
 			jsErrors.push(m.params?.exceptionDetails?.exception?.description || m.params?.exceptionDetails?.text || "?")
 		}
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+		replies.receive(m)
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
 	const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true})
@@ -103,16 +102,16 @@ try {
 		await evalJs(`document.querySelector(".intro-mask")?.remove()`)
 		await evalJs(FAKE)
 		const opened = await evalJs(`(() => {
-			if (document.querySelector(".chat-input input")) return "already"
+			if (document.querySelector(".chat-input textarea")) return "already"
 			const fab = [...document.querySelectorAll(".fab")].find(x => /聊天|对话/.test(x.textContent));
 			if (!fab) return "NO_FAB"; fab.click(); return "CLICKED"
 		})()`)
 		for (let i = 0; i < 12; i += 1) {
-			if (await evalJs(`!!document.querySelector(".chat-input input")`)) break
+			if (await evalJs(`!!document.querySelector(".chat-input textarea")`)) break
 			await sleep(250)
 		}
 		await evalJs(`(() => {
-			const inp = document.querySelector(".chat-input input") || document.querySelector(".chat-input textarea");
+			const inp = document.querySelector(".chat-input textarea");
 			if (!inp) return false;
 			inp.value = "在吗"; inp.dispatchEvent(new Event("input", {bubbles: true})); return true
 		})()`)
@@ -183,6 +182,7 @@ try {
 	const passed = results.filter(r => r.cond).length
 	console.log(`\n${passed}/${results.length} passed`)
 	if (passed !== results.length) process.exitCode = 1
+	replies.clear()
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
 }

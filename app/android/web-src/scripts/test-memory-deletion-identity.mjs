@@ -30,7 +30,12 @@ async function test(name, fn) {
   finally {await m.flushMemoryPersist(); m.__resetMemorySessionForTest(); m.__resetDiaryCacheForTest(); m.flushChatPersist()}
 }
 const disk = () => JSON.parse(files.get("memory.json"))
-const authorize = (m, message = source("source-B", "记住：我喜欢猫", Date.now() + 1)) => m.addMemoriesFromText(message.content, message)
+const authorize = (m, message) => {
+  // Consecutive deletion actions can advance past the current wall clock by a millisecond.
+  const nextTs = () => Math.max(Date.now(), ...(disk().contentActions ?? []).map(action => action.at)) + 1
+  const evidence = message ?? source("source-B", "记住：我喜欢猫", nextTs())
+  return m.addMemoriesFromText(evidence.content, evidence)
+}
 
 for (const permanent of [false, true]) await test(`new authorization preserves old ${permanent ? "purged" : "deleted"} identity across merge and restart`, async m => {
   const stale = disk()
@@ -102,6 +107,29 @@ await test("preparation rechecks a deletion accepted after selection", async m =
   const options = m.memoryChatOptions(m.selectRecall(question.content), [old, question], false)
   m.deleteMemory("A"); await m.flushMemoryPersist()
   assert.ok(!(await options.prepareMessages()).some(x => x.id === old.id))
+})
+await test("a versioned source keeps the independent fact in the sent request after partial deletion", async m => {
+  const old = source("two-facts", "我住杭州，也喜欢爵士乐。")
+  seed([]); files.set("chat.json", JSON.stringify([old]))
+  const chatBefore = files.get("chat.json")
+  assert.equal(m.addMemoriesFromText(old.content, old), 2)
+  const home = m.listAll().memories.find(record => record.content === "我住在杭州")
+  assert.ok(home?.sourceMessages[0].ranges?.length)
+  assert.equal(m.deleteMemory(home.id), true)
+  assert.equal(m.deleteMemoryForever(home.id), true)
+  await m.flushMemoryPersist(); m.reloadMemory()
+  const current = source("current", "把之前聊过的话题接下去", Date.now() + 10)
+  const payload = [old, current]
+  window.NoriChat.chat = (_base, _key, _model, json) => {
+    const sent = JSON.parse(json)
+    assert.ok(sent.some(message => message.role === "user" && message.content === "我喜欢爵士乐。"))
+    assert.doesNotMatch(json, /杭州/)
+    window.__noriChatRes('{"ok":true,"content":"好。"}')
+  }
+  const options = m.memoryChatOptions(m.selectRecall(current.content), payload, false)
+  assert.equal((await m.sendChat("https://example.test", "key", "model", payload, false, options)).ok, true)
+  assert.equal(m.memoryHistoryForAi([{...old, content: `${old.content} `}], true).length, 0)
+  assert.equal(files.get("chat.json"), chatBefore)
 })
 await test("unmatched legacy formatting remains byte-for-byte intact", async m => {
   m.deleteMemory("A"); await m.flushMemoryPersist()

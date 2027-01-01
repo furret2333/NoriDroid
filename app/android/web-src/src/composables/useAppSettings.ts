@@ -1,5 +1,6 @@
-import {reactive} from "vue"
+import {reactive, ref} from "vue"
 import {saveSettingsRaw, normalizeCloneVoices, type BackgroundMode, type DeepseaQuality, type CosyCloneVoice, type Settings} from "../services/chat"
+import {DEFAULT_CHAT_BASE_URL} from "../services/serviceEndpoint"
 import {normalizeFps} from "../services/live2d/frameCap"
 import {normalizeRenderScale} from "../services/live2d/renderScale"
 import {normalizeUiFont, type UiFontChoice} from "../services/ui-font"
@@ -7,7 +8,7 @@ import {normalizePomo, type PomoConfig} from "../services/pomodoro"
 
 const createSettingsState = () => ({
 	apiKey: "",
-	baseUrl: "https://api.openai.com/v1",
+	baseUrl: DEFAULT_CHAT_BASE_URL,
 	model: "",
 	/** 上次选的 Live2D 模型 id (空 = 没选过 ⇒ 启动用已装列表第一个)。
 	 *  2026-09-30 修：以前没存这个，换模型后重启会回到列表第一个。 */
@@ -77,6 +78,7 @@ const createSettingsState = () => ({
 })
 
 export type AppSettings = ReturnType<typeof createSettingsState>
+export type VoiceConnection = Pick<AppSettings, "ttsApiKey" | "ttsBaseUrl" | "cosyApiKey" | "cosyBaseUrl">
 export type ChatConnection = Pick<AppSettings, "baseUrl" | "apiKey" | "model">
 
 export interface AppSettingsOptions {
@@ -90,7 +92,7 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 
 	const hydrateSettings = (s: Settings): void => {
 		cfg.apiKey = s.apiKey
-		cfg.baseUrl = s.baseUrl || "https://api.openai.com/v1"
+		cfg.baseUrl = s.baseUrl || DEFAULT_CHAT_BASE_URL
 		cfg.model = s.model
 		// 上次选的 Live2D 模型 (旧设置文件没有这个字段 → 空串 ⇒ 启动走"已装列表第一个")
 		cfg.live2dModel = s.live2dModel ?? ""
@@ -160,7 +162,7 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 		cfg.presenceEnabled = s.presenceEnabled !== false
 	}
 
-	const writeSettings = (connection: ChatConnection): string => {
+	const writeSettings = (connection: ChatConnection, voice: VoiceConnection = cfg): string => {
 		const raw = saveSettingsRaw({
 	        pomo: normalizePomo(options.pomo()),
 			apiKey: connection.apiKey,
@@ -180,15 +182,15 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 			bgmEnabled: !!cfg.bgmEnabled,
 			bgmTrack: cfg.bgmTrack || "random",
 			ttsProvider: cfg.ttsProvider === "cosyvoice" ? "cosyvoice" : "fish",
-			ttsApiKey: cfg.ttsApiKey,
-			ttsBaseUrl: cfg.ttsBaseUrl,
+			ttsApiKey: voice.ttsApiKey,
+			ttsBaseUrl: voice.ttsBaseUrl,
 			ttsReferenceId: cfg.ttsReferenceId,
 			ttsModel: cfg.ttsModel,
 			ttsFormat: cfg.ttsFormat,
 			ttsChunkLength: Number(cfg.ttsChunkLength) || 120,
 			ttsLatency: cfg.ttsLatency,
-			cosyApiKey: cfg.cosyApiKey,
-			cosyBaseUrl: cfg.cosyBaseUrl,
+			cosyApiKey: voice.cosyApiKey,
+			cosyBaseUrl: voice.cosyBaseUrl,
 			cosyModel: cfg.cosyModel,
 			cosyVoice: cfg.cosyVoice,
 			cosyRate: Number(cfg.cosyRate) || 1,
@@ -229,11 +231,27 @@ export const useAppSettings = (options: AppSettingsOptions) => {
 		return raw
 	}
 
-	const persistSettings = (): string => writeSettings(cfg)
-	const saveChatConnection = (connection: ChatConnection): string => {
-		const result = writeSettings(connection)
-		if (result === "ok") Object.assign(cfg, connection)
+	const saveFailed = ref(false)
+	const persistSettings = (): string => {
+		const result = writeSettings(cfg)
+		saveFailed.value = result !== "ok"
 		return result
 	}
-	return {cfg, hydrateSettings, persistSettings, saveChatConnection}
+	const saveChatConnection = (connection: ChatConnection): string => {
+		const result = writeSettings(connection)
+		if (result === "ok") {
+			Object.assign(cfg, connection)
+			saveFailed.value = false
+		}
+		return result
+	}
+	const saveVoiceConnection = (connection: VoiceConnection): string => {
+		const result = writeSettings(cfg, connection)
+		if (result === "ok") {
+			Object.assign(cfg, connection)
+			saveFailed.value = false
+		}
+		return result
+	}
+	return {cfg, saveFailed, hydrateSettings, persistSettings, saveChatConnection, saveVoiceConnection}
 }

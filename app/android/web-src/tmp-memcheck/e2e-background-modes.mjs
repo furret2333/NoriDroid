@@ -1,6 +1,7 @@
 /** Background mode UI/lifecycle regression against the local Android WebView harness.
  * Build first (`pnpm build`); start `node ../.harness/server.mjs` from web-src.
  * Edge uses software WebGL here: these are behavior checks, not phone performance measurements. */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from 'node:child_process'
 import {mkdtempSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -8,7 +9,7 @@ import {join} from 'node:path'
 
 const PORT = 9467
 const profile = mkdtempSync(join(tmpdir(), 'nori-background-'))
-const edge = spawn('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', [
+const edge = spawn(requireEdgeBinary(), [
   '--headless=new', `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--use-gl=angle', '--use-angle=swiftshader',
   '--enable-unsafe-swiftshader', '--window-size=360,640', 'about:blank',

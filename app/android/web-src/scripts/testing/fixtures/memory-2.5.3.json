@@ -1,0 +1,165 @@
+{
+  "memories": [
+    {
+      "id": "m_mvnrzpc2_66x7a",
+      "content": "我喜欢弹钢琴",
+      "type": "core",
+      "importance": 0.85,
+      "confidence": 0.95,
+      "createdAt": 1792929600001,
+      "updatedAt": 1792929600043,
+      "lastAccessedAt": 0,
+      "accessCount": 0,
+      "tags": [
+        "explicit",
+        "pinned"
+      ],
+      "decayDays": null,
+      "sourceTs": 1792929600000,
+      "sourceKind": "rule"
+    },
+    {
+      "id": "m_mvnrzpck_2qymec",
+      "content": "我喜欢看海",
+      "type": "core",
+      "importance": 0.85,
+      "confidence": 0.95,
+      "createdAt": 1792929600019,
+      "updatedAt": 1792929600048,
+      "lastAccessedAt": 0,
+      "accessCount": 0,
+      "tags": [
+        "explicit"
+      ],
+      "decayDays": null,
+      "sourceTs": 1792929600018,
+      "sourceKind": "rule",
+      "fadedAt": 1792929600048,
+      "fadedReason": "manual"
+    },
+    {
+      "id": "m_mvnrzpct_old1y",
+      "content": "我喜欢游泳",
+      "type": "core",
+      "importance": 0.85,
+      "confidence": 0.95,
+      "createdAt": 1792929600028,
+      "updatedAt": 1792929600047,
+      "lastAccessedAt": 0,
+      "accessCount": 0,
+      "tags": [
+        "explicit"
+      ],
+      "decayDays": null,
+      "sourceTs": 1792929600027,
+      "sourceKind": "rule",
+      "invalidAt": 1792929600047
+    },
+    {
+      "id": "g_mvnrzpd0_75al31",
+      "content": "学会做抹茶蛋糕",
+      "type": "project",
+      "importance": 0.85,
+      "confidence": 0.9,
+      "createdAt": 1792929600037,
+      "updatedAt": 1792929600042,
+      "lastAccessedAt": 0,
+      "accessCount": 0,
+      "tags": [
+        "goal"
+      ],
+      "decayDays": null
+    }
+  ],
+  "summaries": [
+    {
+      "id": "sum-1792929550049-1792929574049",
+      "content": "[1] 用户周末去了天文馆。",
+      "createdAt": 1792929600049,
+      "msgCount": 25,
+      "tokenCount": 4,
+      "fromTs": 1792929550049,
+      "toTs": 1792929574049
+    }
+  ],
+  "summarizedMsgCount": 25,
+  "trimmedMsgCount": 0,
+  "meta": [],
+  "tombstones": [
+    {
+      "id": "m_mvnrzpcb_d7hzxb",
+      "at": 1792929600044
+    }
+  ],
+  "blocks": [],
+  "deletedBin": [
+    {
+      "id": "m_mvnrzpcb_d7hzxb",
+      "content": "我喜欢吃葡萄",
+      "type": "core",
+      "importance": 0.85,
+      "confidence": 0.95,
+      "createdAt": 1792929600010,
+      "updatedAt": 1792929600010,
+      "lastAccessedAt": 0,
+      "accessCount": 0,
+      "tags": [
+        "explicit"
+      ],
+      "decayDays": null,
+      "sourceTs": 1792929600009,
+      "sourceKind": "rule",
+      "deletedAt": 1792929600046
+    }
+  ],
+  "schemaVersion": 2,
+  "contentActions": [
+    {
+      "id": "m_mvnrzpc2_66x7a",
+      "key": "5-5a730de8-d94751b4",
+      "state": "restored",
+      "at": 1792929600005,
+      "summaryKeys": [
+        "15-935cb4e3-6fb3b28b",
+        "17-480b9daa-fadbfae8"
+      ]
+    },
+    {
+      "id": "m_mvnrzpck_2qymec",
+      "key": "4-40254125-923e6ba7",
+      "state": "restored",
+      "at": 1792929600023,
+      "summaryKeys": [
+        "14-333d6fe8-12e385b8",
+        "16-7b67ed5f-7bf4f4fb"
+      ]
+    },
+    {
+      "id": "m_mvnrzpct_old1y",
+      "key": "4-5254bfe-923f5eb0",
+      "state": "restored",
+      "at": 1792929600032,
+      "summaryKeys": [
+        "14-b064f8f3-12e563af",
+        "16-d1e91814-7bf1c5ec"
+      ]
+    },
+    {
+      "id": "m_mvnrzpcb_d7hzxb",
+      "key": "5-be0f31bd-d99421dd",
+      "state": "deleted",
+      "at": 1792929600045,
+      "summaryKeys": [
+        "15-c28e8e82-6fd33362",
+        "17-2f8755af-fb2d1881"
+      ]
+    }
+  ],
+  "organizeRetry": {
+    "id": "sum-1792929550049-1792929574049",
+    "attempts": 1,
+    "at": 1792929600050,
+    "ok": true
+  },
+  "revision": 1
+}

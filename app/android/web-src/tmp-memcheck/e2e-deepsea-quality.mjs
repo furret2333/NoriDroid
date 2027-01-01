@@ -1,6 +1,7 @@
 /** Deep-sea quality through the actual settings UI and WebGL draw calls.
  * Build first (`pnpm build`) and start `node ../.harness/server.mjs`.
  * SwiftShader checks functionality, not phone frame rate or power consumption. */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from 'node:child_process'
 import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -8,7 +9,7 @@ import {join} from 'node:path'
 
 const PORT = 9468
 const profile = mkdtempSync(join(tmpdir(), 'nori-quality-'))
-const edge = spawn('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', [
+const edge = spawn(requireEdgeBinary(), [
   '--headless=new', `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--use-gl=angle', '--use-angle=swiftshader',
   '--enable-unsafe-swiftshader', '--window-size=360,640', 'about:blank',

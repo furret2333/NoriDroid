@@ -97,16 +97,27 @@ export const useStageRendering = ({l2d, ready, loading, layoutVersion, canvasVie
 	}
 	const retryBackground = (): void => { background.setMode(settings().backgroundMode) }
 
+	let appPaused = true
+	let display: "stage" | "still" | "reading" = "stage"
 	const setStageRenderPaused = (paused: boolean): void => {
-		footlightStagePaused.value = paused
-		try { l2d.pauseRender(paused) } catch { /* 忽略 */ }
-		try { background.setPaused(paused) } catch { /* 忽略 */ }
+		appPaused = paused
+		footlightStagePaused.value = paused || display !== "stage"
+		try { l2d.pauseRender(paused || display === "still") } catch { /* 忽略 */ }
+		try { background.setPaused(footlightStagePaused.value) } catch { /* 忽略 */ }
+	}
+
+	const setStageDisplay = (next: typeof display) => {
+		if (next === display) return
+		const fps = l2dFpsNum.value
+		display = next
+		l2d.applyFrameCap(next === "reading" ? Math.min(fps || 20, 20) : fps)
+		setStageRenderPaused(appPaused)
 	}
 
 	return {
 		dataseaCanvas, deepseaCanvas, visibleBackground, backgroundError, footlight,
 		background, renderScaleNum, nativeDpr, l2dFpsNum,
 		bindFootlightSampling, applyRenderScale, applyL2dFps, setL2dFps,
-		onBackgroundModeChange, onDeepseaQualityChange, retryBackground, setStageRenderPaused,
+		onBackgroundModeChange, onDeepseaQualityChange, retryBackground, setStageRenderPaused, setStageDisplay,
 	}
 }

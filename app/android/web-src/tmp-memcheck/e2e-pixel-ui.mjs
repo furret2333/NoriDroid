@@ -14,12 +14,13 @@
  *
  * 运行: node tmp-memcheck/e2e-pixel-ui.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync, rmSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9408
 const profile = mkdtempSync(join(tmpdir(), "nori-px-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
@@ -160,7 +161,7 @@ try {
 				return root ? getComputedStyle(root).getPropertyValue("--ui-blur-" + k).trim() : null
 			}),
 			tagBlur: g(q(".topbar .tag") || q(".tag"), "backdropFilter"),
-			// 2026-09-30 底栏图标化: 6 个 <img> 必须**真的加载出来** (路径错/没打进包 ⇒ naturalWidth=0)
+			// 路径或打包出错时，底栏图标的 naturalWidth 会是 0。
 			fabIcons: [...document.querySelectorAll(".fab .fab-ico")].map(i => ({
 				src: i.getAttribute("src"), w: i.naturalWidth, done: i.complete,
 			})),
@@ -168,10 +169,10 @@ try {
 		}
 	})()`)
 	console.log(`   底栏: ${JSON.stringify(look.fabIcons)} · 文字 ${JSON.stringify(look.fabLabels)}`)
-	check("底栏 5 个图标都真的加载出来了 (naturalWidth>0 ⇒ 路径/打包没问题)",
-		look.fabIcons.length === 5 && look.fabIcons.every(i => i.done && i.w > 0), JSON.stringify(look.fabIcons))
-	check("底栏 5 个图标下方都有文字 (日记/模型/番茄/设置/对话)",
-		JSON.stringify(look.fabLabels) === JSON.stringify(["日记", "模型", "番茄", "设置", "对话"]),
+	check("底栏 7 个图标都真的加载出来了",
+		look.fabIcons.length === 7 && look.fabIcons.every(i => i.done && i.w > 0), JSON.stringify(look.fabIcons))
+	check("底栏 7 个图标下方都有文字 (电台/日记/模型/陪学/番茄/设置/对话)",
+		JSON.stringify(look.fabLabels) === JSON.stringify(["电台", "日记", "模型", "陪学", "番茄", "设置", "对话"]),
 		JSON.stringify(look.fabLabels))
 	console.log(`   渲染值(柔和): ${JSON.stringify(look)}`)
 	const panel = hexToRgb(px["--px-panel"])

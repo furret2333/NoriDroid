@@ -12,27 +12,26 @@
  *
  * 运行: node tmp-memcheck/probe-persona-import.mjs   (需 harness 在 8123)
  */
+import {requireEdgeBinary} from "../scripts/testing/edge-path.mjs"
+import {createCdpReplies} from "../scripts/testing/cdp-replies.mjs"
 import {spawn} from "node:child_process"
 import {mkdtempSync} from "node:fs"
 import {tmpdir} from "node:os"
 import {join} from "node:path"
 
-const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+const EDGE = requireEdgeBinary()
 const PORT = 9455
 const profile = mkdtempSync(join(tmpdir(), "nori-persona-"))
 const edge = spawn(EDGE, ["--headless=new", `--remote-debugging-port=${PORT}`, `--user-data-dir=${profile}`,
 	"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--window-size=520,900", "about:blank"], {stdio: "ignore"})
 const sleep = (ms) => new Promise(r => setTimeout(r, ms))
 let id = 0
-const pending = new Map()
+const replies = createCdpReplies(25000)
 let ws
 const send = (method, params = {}, sid) => {
 	const m = ++id
 	ws.send(JSON.stringify({id: m, method, params, ...(sid ? {sessionId: sid} : {})}))
-	return new Promise((res, rej) => {
-		pending.set(m, {res, rej})
-		setTimeout(() => { if (pending.has(m)) { pending.delete(m); rej(new Error("超时 " + method)) } }, 25000)
-	})
+	return replies.wait(m, method)
 }
 const results = []
 const check = (name, cond, detail = "") => {
@@ -84,7 +83,7 @@ try {
 	await new Promise((res, rej) => { ws.onopen = res; ws.onerror = rej })
 	ws.onmessage = (ev) => {
 		const m = JSON.parse(ev.data)
-		if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.rej(new Error(JSON.stringify(m.error))) : p.res(m.result) }
+		replies.receive(m)
 	}
 	const {targetId} = await send("Target.createTarget", {url: "about:blank"})
 	const {sessionId} = await send("Target.attachToTarget", {targetId, flatten: true})
@@ -113,10 +112,10 @@ try {
 	}
 	/** 发一条消息 (与 probe-time-context 同一套操作) */
 	const sendMain = async (text) => {
-		await evalJs(`(() => { if (document.querySelector(".chat-input input")) return "already";
+		await evalJs(`(() => { if (document.querySelector(".chat-input textarea")) return "already";
 			const fab = [...document.querySelectorAll(".fab")].find(x => /聊天|对话/.test(x.textContent)); fab && fab.click(); return "clicked" })()`)
-		for (let i = 0; i < 12; i += 1) { if (await evalJs(`!!document.querySelector(".chat-input input")`)) break; await sleep(200) }
-		await evalJs(`(() => { const inp = document.querySelector(".chat-input input") || document.querySelector(".chat-input textarea");
+		for (let i = 0; i < 12; i += 1) { if (await evalJs(`!!document.querySelector(".chat-input textarea")`)) break; await sleep(200) }
+		await evalJs(`(() => { const inp = document.querySelector(".chat-input textarea");
 			inp.value = ${JSON.stringify(text)}; inp.dispatchEvent(new Event("input", {bubbles: true})); return true })()`)
 		await sleep(200)
 		await evalJs(`(() => { const b = document.querySelector(".chat-input .send"); if (b && !b.disabled) { b.click(); return "SENT" } return "SKIP" })()`)
@@ -220,6 +219,7 @@ try {
 	const passed = results.filter(r => r.cond).length
 	console.log(`\n${passed}/${results.length} passed`)
 	if (passed !== results.length) process.exitCode = 1
+	replies.clear()
 	try { ws?.close() } catch { /* 忽略 */ }
 	edge.kill()
 }

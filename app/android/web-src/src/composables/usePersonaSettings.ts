@@ -3,7 +3,6 @@ import {loadCustomPersona, pickPersonaFile, saveCustomPersona, downloadOfficialP
 
 interface PersonaSettingsOptions {
 	notify: (message: string, duration?: number) => void
-	openGate: (onPass: () => void) => void
 }
 
 export const usePersonaSettings = (options: PersonaSettingsOptions) => {
@@ -12,9 +11,7 @@ export const usePersonaSettings = (options: PersonaSettingsOptions) => {
 	const personaChars = ref(0)
 	const personaMsg = ref("")
 	const personaMsgOk = ref(false)
-	/* 官方人设下载（2026-10-14 用户要求）: 与「下载模型」同一道答题门，答对才真的去下拉 .md。
-	 *  `personaOfficial` 只用来把状态行写成「当前：官方人设」—— 与文件名一样只在内存里，
-	 *  重启后回落显示成「自定义 · N 字」（内容本身是落盘的，不影响功能）。 */
+	// 官方标记仅用于本次会话展示。重启后仍按已保存的人设文本加载。
 	const personaOfficial = ref(false)
 	const personaDlMsg = ref("")
 	const personaDlOk = ref(false)
@@ -55,7 +52,7 @@ export const usePersonaSettings = (options: PersonaSettingsOptions) => {
 			personaMsg.value = "这个文件是空的, 没有可当人设的内容"
 			return
 		}
-		saveCustomPersona(text)
+		if (!saveCustomPersona(text)) { options.notify("人设未保存，请检查存储权限"); return }
 		personaName.value = r.name ?? ""
 		personaOfficial.value = false
 		refreshPersonaState()
@@ -66,7 +63,7 @@ export const usePersonaSettings = (options: PersonaSettingsOptions) => {
 
 	/** 清除自定义人设: 把 `persona.md` 内容清空（文件留着, 不删；没有内置人设可回落） */
 	const doResetPersona = () => {
-		saveCustomPersona("")
+		if (!saveCustomPersona("")) { options.notify("人设未清除，请检查存储权限"); return }
 		personaOfficial.value = false
 		personaDlMsg.value = ""
 		refreshPersonaState()
@@ -75,19 +72,9 @@ export const usePersonaSettings = (options: PersonaSettingsOptions) => {
 		options.notify("已清除自定义人设")
 	}
 
-	/* ---------------- 官方人设下载（2026-10-14 用户要求）----------------
-	 * 入口在设置 → 连接与人设 →「官方人设」行（就排在「人设文案（提示词）」正下方）。
-	 * 和「下载模型」完全同一套：点按钮 → 开「人设授权验证」那道题 → **答对才**去下载（答错/取消都不下）。
-	 * 下载源在 services/chat（PERSONA_DOWNLOAD_URL, PinMe/IPFS 静态托管，与模型/音效同一套）。
-	 * 下完直接 saveCustomPersona（= `persona.md`）→ 下一轮对话就按这份人设走。 */
-	const openPersonaGate = (): void => {
+	/** 校验通过后才替换本机人设，下载失败时保留原文。 */
+	const doDownloadOfficialPersona = async (onlyIfEmpty = false): Promise<void> => {
 		if (personaDlBusy.value) return
-		personaDlMsg.value = ""
-		options.openGate( () => { void doDownloadOfficialPersona() })
-	}
-
-	/** 答题门放行之后真正去下载；文本校验在 services/chat 里做（空/超大/HTML/不是 Nori 的都不写盘） */
-	const doDownloadOfficialPersona = async (): Promise<void> => {
 		personaDlBusy.value = true
 		personaDlOk.value = false
 		personaDlMsg.value = "下载中…"
@@ -98,7 +85,11 @@ export const usePersonaSettings = (options: PersonaSettingsOptions) => {
 				personaDlMsg.value = r.message ?? "下载失败"
 				return
 			}
-			saveCustomPersona(r.text)
+			if (!saveCustomPersona(r.text, onlyIfEmpty)) {
+				refreshPersonaState()
+				personaDlMsg.value = onlyIfEmpty && personaCustom.value ? "保留了本机已有的人设" : "人设未保存，请检查存储权限"
+				return
+			}
 			personaOfficial.value = true
 			personaName.value = ""
 			refreshPersonaState()
@@ -112,5 +103,11 @@ export const usePersonaSettings = (options: PersonaSettingsOptions) => {
 			personaDlBusy.value = false
 		}
 	}
-	return {personaName, personaCustom, personaChars, personaMsg, personaMsgOk, personaOfficial, personaDlMsg, personaDlOk, personaDlBusy, personaStateText, refreshPersonaState, doImportPersona, doResetPersona, openPersonaGate}
+	const downloadMissingPersona = async () => {
+		if (loadCustomPersona()) return
+		if (personaDlBusy.value) throw Error("人设正在下载")
+		await doDownloadOfficialPersona(true)
+		if (!loadCustomPersona()) throw Error(personaDlMsg.value)
+	}
+	return {downloadMissingPersona, personaName, personaCustom, personaChars, personaMsg, personaMsgOk, personaOfficial, personaDlMsg, personaDlOk, personaDlBusy, personaStateText, refreshPersonaState, doImportPersona, doResetPersona, doDownloadOfficialPersona}
 }

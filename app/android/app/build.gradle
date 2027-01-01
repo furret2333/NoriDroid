@@ -11,8 +11,8 @@ android {
         applicationId "com.noridroid"
         minSdk 24
         targetSdk 34
-        versionCode 10
-        versionName "2.5.3"
+        versionCode 11
+        versionName "3.0.0"
     }
 
     /* 2026-10-02 鐢ㄦ埛瑕佹眰鍒囨寮忕鍚嶃€俴eystore.properties 鍦?.gitignore 閲岋紙涓嶈繘浠撳簱/鍏紑浠撳簱锛夛紱
@@ -33,6 +33,13 @@ android {
     }
 
     buildTypes {
+        smoke {
+            initWith debug
+            applicationIdSuffix ".smoke"
+            debuggable true
+            signingConfig signingConfigs.debug
+            matchingFallbacks = ['debug']
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -66,7 +73,31 @@ dependencies {
     implementation 'androidx.core:core-ktx:1.12.0'
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.11.0'
+    implementation 'org.jsoup:jsoup:1.21.2'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'androidx.webkit:webkit:1.10.0'
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.json:json:20240303'
+}
+
+// Only the public certificate fingerprint crosses the Gradle process boundary.
+// Standalone verification must never generate a missing key or depend on an APK's signer.
+tasks.register('smokeVerificationInfo') {
+    mustRunAfter ':app:assembleSmoke'
+    doLast {
+        def variant = android.buildTypes.getByName('smoke')
+        def debugIdentity = android.signingConfigs.getByName('debug')
+        if (!variant.debuggable || variant.signingConfig != debugIdentity ||
+                android.buildTypes.getByName('release').debuggable) {
+            throw new GradleException('Unexpected smoke signing or release debugging configuration.')
+        }
+        if (!debugIdentity.storeFile?.isFile()) {
+            throw new GradleException('Missing local Android debug certificate. Build smoke first.')
+        }
+        def store = java.security.KeyStore.getInstance(debugIdentity.storeFile, debugIdentity.storePassword.toCharArray())
+        def certificate = store.getCertificate(debugIdentity.keyAlias)
+        if (certificate == null) throw new GradleException('Missing local Android debug certificate.')
+        def digest = java.security.MessageDigest.getInstance('SHA-256').digest(certificate.encoded)
+        println "NORI_SMOKE_CERT=${digest.encodeHex()}"
+    }
 }
